@@ -56,6 +56,43 @@ object SubtitleTranslator {
         }
     }
 
+    /** Whether the ML Kit translation model for the current target is on device. */
+    suspend fun isTranslateModelDownloaded(context: Context): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val model = com.google.mlkit.nl.translate.TranslateRemoteModel
+                    .Builder(targetLanguage(context)).build()
+                com.google.android.gms.tasks.Tasks.await(
+                    com.google.mlkit.common.model.RemoteModelManager.getInstance()
+                        .isModelDownloaded(model)
+                )
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+    /** Downloads the ML Kit translation model, reporting stages (no silent wait). */
+    suspend fun downloadTranslateModel(
+        context: Context,
+        onStage: (String) -> Unit = {}
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            onStage("正在下载翻译模型…")
+            val model = com.google.mlkit.nl.translate.TranslateRemoteModel
+                .Builder(targetLanguage(context)).build()
+            val conditions = DownloadConditions.Builder().build()
+            com.google.android.gms.tasks.Tasks.await(
+                com.google.mlkit.common.model.RemoteModelManager.getInstance()
+                    .download(model, conditions)
+            )
+            onStage("翻译模型已下载")
+            true
+        } catch (e: Exception) {
+            onStage("翻译模型下载失败")
+            false
+        }
+    }
+
     /**
      * Translates cues in place (fills `translated`). Downloads the ML Kit model
      * on first use. Returns true on success.
@@ -63,7 +100,8 @@ object SubtitleTranslator {
     suspend fun translateCues(
         context: Context,
         cues: List<SubtitleCue>,
-        onProgress: (Float) -> Unit = {}
+        onProgress: (Float) -> Unit = {},
+        onStage: (String) -> Unit = {}
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             val target = targetLanguage(context)
@@ -77,8 +115,12 @@ object SubtitleTranslator {
                 .setTargetLanguage(target)
                 .build()
             val translator = Translation.getClient(options)
+            if (!isTranslateModelDownloaded(context)) {
+                onStage("正在下载翻译模型…")
+            }
             val conditions = DownloadConditions.Builder().build()
             Tasks.await(translator.downloadModelIfNeeded(conditions))
+            onStage("翻译中")
             cues.forEachIndexed { idx, cue ->
                 if (cue.translated == null) {
                     cue.translated = try {

@@ -157,6 +157,9 @@ dependencies {
     // tar.bz2 extraction for SenseVoice model package
     implementation("org.apache.commons:commons-compress:1.27.1")
 
+    // Background model downloads (foreground worker + notification)
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
+
     // Coil image loading
     implementation("io.coil-kt:coil-compose:2.7.0")
 

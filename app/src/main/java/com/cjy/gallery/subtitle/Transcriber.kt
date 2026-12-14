@@ -8,36 +8,52 @@ import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.json.JSONArray
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
 enum class AsrModel(
     val id: String,
     val label: String,
     val sizeLabel: String,
-    val downloadUrl: String,
+    /** Download sources in preference order: China-friendly mirror first. */
+    val urls: List<String>,
     val fileName: String,
-    val isSherpa: Boolean
+    val isSherpa: Boolean,
+    val sizeBytes: Long,
+    val sha256: String
 ) {
     TURBO(
-        "turbo", "高质量（默认）", "约 550MB",
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-        "ggml-large-v3-turbo-q5_0.bin", false
+        "turbo", "高质量（效果最好）", "约 547MB",
+        listOf(
+            "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+        ),
+        "ggml-large-v3-turbo-q5_0.bin", false,
+        574_041_195L,
+        "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
     ),
     SENSEVOICE(
-        "sensevoice", "中文优先", "约 230MB",
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
-        "sense-voice-int8", true
+        "sensevoice", "中文优先（推荐）", "约 155MB",
+        listOf(
+            "https://ghfast.top/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+            "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
+        ),
+        "sense-voice-int8", true,
+        163_002_883L,
+        "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e"
     ),
     BASE(
-        "base", "省空间", "约 140MB",
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-        "ggml-base.bin", false
+        "base", "省空间（下载最快）", "约 141MB",
+        listOf(
+            "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
+        ),
+        "ggml-base.bin", false,
+        147_951_465L,
+        "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
     )
 }
 
@@ -59,8 +75,14 @@ object ModelManager {
 
     fun selectedModel(context: Context): AsrModel {
         val prefs = context.getSharedPreferences("subtitle_settings", Context.MODE_PRIVATE)
-        val id = prefs.getString("asr_model", AsrModel.TURBO.id)
-        return AsrModel.entries.firstOrNull { it.id == id } ?: AsrModel.TURBO
+        val id = prefs.getString("asr_model", null)
+        if (id != null) {
+            return AsrModel.entries.firstOrNull { it.id == id } ?: AsrModel.SENSEVOICE
+        }
+        // First run (never chosen): prefer an already-downloaded model,
+        // otherwise suggest the small Chinese-first model as quick start.
+        return listOf(AsrModel.SENSEVOICE, AsrModel.BASE, AsrModel.TURBO)
+            .firstOrNull { isDownloaded(context, it) } ?: AsrModel.SENSEVOICE
     }
 
     fun selectModel(context: Context, model: AsrModel) {
@@ -68,63 +90,31 @@ object ModelManager {
             .edit().putString("asr_model", model.id).apply()
     }
 
+    /**
+     * Downloads via the resumable parallel engine (mirror-first).
+     * The settings UI normally goes through DownloadController/WorkManager
+     * so the download survives leaving the screen; this direct entry is
+     * kept for in-process callers.
+     */
     suspend fun download(
         context: Context,
         model: AsrModel,
         onProgress: (Float) -> Unit
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            val http = OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)
-                .build()
-            val target = modelFile(context, model)
-            val tmp = File(modelDir(context), model.fileName + ".download")
-            val req = Request.Builder().url(model.downloadUrl).build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw Exception("下载失败 HTTP ${resp.code}")
-                val body = resp.body ?: throw Exception("空响应")
-                val total = body.contentLength()
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = 0L
-                    val input = body.byteStream()
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val r = input.read(buf)
-                        if (r < 0) break
-                        out.write(buf, 0, r)
-                        done += r
-                        if (total > 0) onProgress(done.toFloat() / total)
-                    }
-                }
-            }
-            if (model.isSherpa) {
-                // extract tar.bz2 (contains model.int8.onnx + tokens.txt)
-                target.mkdirs()
-                val pb = ProcessBuilder(
-                    "tar", "-xjf", tmp.absolutePath, "-C", target.absolutePath,
-                    "--strip-components=1"
-                )
-                // Android has no tar binary; fall back to manual note
-                val proc = try {
-                    pb.start()
-                } catch (e: Exception) {
-                    null
-                }
-                if (proc == null || proc.waitFor() != 0) {
-                    // Use Apache Commons Compress if available on classpath is not guaranteed;
-                    // extract via BZip2 stream manually below.
-                    extractTarBz2(tmp, target)
-                }
-                tmp.delete()
-            } else {
-                tmp.renameTo(target)
-            }
-            onProgress(1f)
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+    ): Result<Unit> = BlockDownloader.download(context, model) { st ->
+        onProgress(st.fraction)
+    }
+
+    /** Installs a verified download: extract (sherpa) or rename into place. */
+    fun installDownloaded(context: Context, model: AsrModel, downloaded: File) {
+        val target = modelFile(context, model)
+        if (model.isSherpa) {
+            target.mkdirs()
+            extractTarBz2(downloaded, target)
+            downloaded.delete()
+            check(isDownloaded(context, model)) { "解压后模型文件不完整" }
+        } else {
+            if (target.exists()) target.delete()
+            check(downloaded.renameTo(target)) { "模型文件移动失败" }
         }
     }
 

@@ -44,6 +44,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -147,9 +149,43 @@ fun SettingsScreen(
     var targetLang by remember { mutableStateOf(SubtitleTranslator.targetLanguage(context)) }
 
     var selectedModel by remember { mutableStateOf(ModelManager.selectedModel(context)) }
-    var downloadingModel by remember { mutableStateOf<AsrModel?>(null) }
-    var downloadFraction by remember { mutableFloatStateOf(0f) }
     var modelTick by remember { mutableStateOf(0) }
+    val dlStates by com.cjy.gallery.subtitle.DownloadController.states
+        .collectAsState()
+    var wifiOnly by remember {
+        mutableStateOf(com.cjy.gallery.subtitle.DownloadController.wifiOnly(context))
+    }
+    var meteredConfirmModel by remember { mutableStateOf<AsrModel?>(null) }
+    var translateDownloaded by remember { mutableStateOf<Boolean?>(null) }
+    var translateDownloading by remember { mutableStateOf(false) }
+    var translateStage by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        com.cjy.gallery.subtitle.DownloadController.refreshFromDisk(context)
+        translateDownloaded = SubtitleTranslator.isTranslateModelDownloaded(context)
+    }
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* download proceeds either way; notification just may be hidden */ }
+    fun requestNotifPerm() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.POST_NOTIFICATIONS
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    fun startDownload(model: AsrModel) {
+        requestNotifPerm()
+        if (!wifiOnly &&
+            com.cjy.gallery.subtitle.DownloadController.isMetered(context) &&
+            model.sizeBytes > 200_000_000L
+        ) {
+            meteredConfirmModel = model
+        } else {
+            com.cjy.gallery.subtitle.DownloadController.start(context, model)
+        }
+    }
 
     val safLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -167,6 +203,30 @@ fun SettingsScreen(
             safTrees = GallerySettings.safTrees(context)
             onRescan()
         }
+    }
+
+    // Metered-network warning for large model downloads (>200MB).
+    meteredConfirmModel?.let { m ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { meteredConfirmModel = null },
+            title = { Text("使用流量下载？") },
+            text = {
+                Text(
+                    "当前是计费网络（流量），「${m.label}」约 " +
+                        "${com.cjy.gallery.subtitle.ModelDownloadWorker.formatMb(m.sizeBytes)} MB。" +
+                        "继续下载会消耗流量，下载可暂停、断点续传。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    meteredConfirmModel = null
+                    com.cjy.gallery.subtitle.DownloadController.start(context, m)
+                }) { Text("继续下载") }
+            },
+            dismissButton = {
+                TextButton(onClick = { meteredConfirmModel = null }) { Text("取消") }
+            }
+        )
     }
 
     Scaffold(
@@ -416,9 +476,49 @@ fun SettingsScreen(
             }
 
             item { SectionTitle("字幕模型") }
+            item {
+                val anyDownloaded = AsrModel.entries.any {
+                    ModelManager.isDownloaded(context, it)
+                }
+                if (!anyDownloaded) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF14213D)),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                    ) {
+                        Text(
+                            "首次使用推荐先下载「中文优先」（约 155MB）或「省空间」（约 141MB），" +
+                                "下得快、中文识别够用；「高质量」效果最好但约 547MB，可稍后再下。" +
+                                "下载走国内镜像 + 4 线程并行，可暂停、断点续传，后台下载不中断。",
+                            color = Color(0xFFBFD7FF), fontSize = 13.sp,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("仅 WiFi 下载", color = Color.White)
+                        Text(
+                            "开启后模型只在非计费网络下载",
+                            color = Color.Gray, fontSize = 12.sp
+                        )
+                    }
+                    Switch(
+                        checked = wifiOnly,
+                        onCheckedChange = {
+                            wifiOnly = it
+                            com.cjy.gallery.subtitle.DownloadController
+                                .setWifiOnly(context, it)
+                        }
+                    )
+                }
+            }
             items(AsrModel.entries) { model ->
                 val downloaded = ModelManager.isDownloaded(context, model)
                 val isSelected = selectedModel == model
+                val dl = dlStates[model.id]
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
@@ -436,27 +536,80 @@ fun SettingsScreen(
                                 Text("使用中", color = Color(0xFF8AB4F8), fontSize = 13.sp)
                             }
                         }
-                        if (downloadingModel == model) {
-                            Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                progress = { downloadFraction },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            Row {
-                                if (!downloaded) {
+                        when {
+                            dl?.status == com.cjy.gallery.subtitle.DlStatus.RUNNING -> {
+                                Spacer(Modifier.height(8.dp))
+                                LinearProgressIndicator(
+                                    progress = { dl.fraction },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "${com.cjy.gallery.subtitle.ModelDownloadWorker.formatMb(dl.downloadedBytes)}" +
+                                        " / ${com.cjy.gallery.subtitle.ModelDownloadWorker.formatMb(dl.totalBytes)} MB" +
+                                        if (dl.speedBps > 0)
+                                            " · ${com.cjy.gallery.subtitle.ModelDownloadWorker.formatSpeed(dl.speedBps)}"
+                                        else "" +
+                                        if (dl.etaSec >= 0)
+                                            " · 约${com.cjy.gallery.subtitle.ModelDownloadWorker.formatEta(dl.etaSec)}"
+                                        else "" +
+                                        if (dl.sourceLabel.isNotEmpty()) " · ${dl.sourceLabel}" else "",
+                                    color = Color.Gray, fontSize = 12.sp
+                                )
+                                Row {
                                     TextButton(onClick = {
-                                        downloadingModel = model
-                                        downloadFraction = 0f
-                                        scope.launch {
-                                            ModelManager.download(context, model) {
-                                                downloadFraction = it
-                                            }
-                                            downloadingModel = null
-                                            modelTick++
-                                        }
-                                    }) { Text("下载") }
-                                } else {
+                                        com.cjy.gallery.subtitle.DownloadController
+                                            .pause(context, model)
+                                    }) { Text("暂停") }
+                                    TextButton(onClick = {
+                                        com.cjy.gallery.subtitle.DownloadController
+                                            .cancel(context, model)
+                                    }) { Text("取消") }
+                                }
+                            }
+                            dl?.status == com.cjy.gallery.subtitle.DlStatus.PAUSED && !downloaded -> {
+                                Spacer(Modifier.height(8.dp))
+                                LinearProgressIndicator(
+                                    progress = { dl.fraction },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "已暂停 ${com.cjy.gallery.subtitle.ModelDownloadWorker.formatMb(dl.downloadedBytes)}" +
+                                        " / ${com.cjy.gallery.subtitle.ModelDownloadWorker.formatMb(dl.totalBytes)} MB（进度已保存）",
+                                    color = Color.Gray, fontSize = 12.sp
+                                )
+                                Row {
+                                    TextButton(onClick = { startDownload(model) }) {
+                                        Text("继续下载")
+                                    }
+                                    TextButton(onClick = {
+                                        com.cjy.gallery.subtitle.DownloadController
+                                            .cancel(context, model)
+                                    }) { Text("取消") }
+                                }
+                            }
+                            dl?.status == com.cjy.gallery.subtitle.DlStatus.FAILED && !downloaded -> {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    dl.error ?: "下载失败",
+                                    color = Color(0xFFFF8A80), fontSize = 12.sp
+                                )
+                                Row {
+                                    TextButton(onClick = { startDownload(model) }) {
+                                        Text("重试")
+                                    }
+                                }
+                            }
+                            !downloaded -> {
+                                Row {
+                                    TextButton(onClick = { startDownload(model) }) {
+                                        Text("下载")
+                                    }
+                                }
+                            }
+                            else -> {
+                                Row {
                                     if (!isSelected) {
                                         TextButton(onClick = {
                                             ModelManager.selectModel(context, model)
@@ -468,6 +621,47 @@ fun SettingsScreen(
                                         modelTick++
                                     }) { Text("删除") }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                // ML Kit translation model: same visibility as ASR models
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("翻译模型（ML Kit）", color = Color.White)
+                                Text(
+                                    when {
+                                        translateDownloading -> translateStage
+                                        translateDownloaded == true -> "已下载 · 字幕翻译离线可用"
+                                        translateDownloaded == false -> "未下载 · 首次翻译时自动下载（约 30MB）"
+                                        else -> "检查中…"
+                                    },
+                                    color = Color.Gray, fontSize = 12.sp
+                                )
+                            }
+                        }
+                        if (translateDownloading) {
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        } else if (translateDownloaded == false) {
+                            Row {
+                                TextButton(onClick = {
+                                    translateDownloading = true
+                                    scope.launch {
+                                        val ok = SubtitleTranslator.downloadTranslateModel(
+                                            context
+                                        ) { s -> translateStage = s }
+                                        translateDownloading = false
+                                        translateDownloaded = ok
+                                    }
+                                }) { Text("下载") }
                             }
                         }
                     }

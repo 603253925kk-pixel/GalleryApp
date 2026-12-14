@@ -291,8 +291,10 @@ fun VideoPlayer(
                 if (subtitleMode != com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL) {
                     genStage = "翻译字幕"
                     com.cjy.gallery.subtitle.SubtitleTranslator.translateCues(
-                        context, cues
-                    ) { f -> genFraction = f }
+                        context, cues,
+                        onProgress = { f -> genFraction = f },
+                        onStage = { s -> genStage = s }
+                    )
                     // persist translations into cache
                     withContext(Dispatchers.IO) {
                         val cache = com.cjy.gallery.subtitle.Transcriber
