@@ -152,13 +152,21 @@ fun VideoPlayer(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val player = remember(uri) {
-        val dataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+        val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
+        // DefaultDataSource routes content://, file://, asset:// etc. to the
+        // right source and only sends http(s) to the HTTP factory. Using the
+        // HTTP factory alone makes every local video fail to open.
+        val dataSourceFactory =
+            androidx.media3.datasource.DefaultDataSource.Factory(context, httpFactory)
         val mediaSourceFactory =
             androidx.media3.exoplayer.source.DefaultMediaSourceFactory(context)
                 .setDataSourceFactory(dataSourceFactory)
-        ExoPlayer.Builder(context)
+        val renderersFactory =
+            androidx.media3.exoplayer.DefaultRenderersFactory(context)
+                .setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .build().apply {
                 val itemBuilder = ExoMediaItem.Builder().setUri(uri)
@@ -175,6 +183,7 @@ fun VideoPlayer(
     val extractor = remember(uri) { FrameExtractor(context, uri, headers) }
 
     var isPlaying by remember { mutableStateOf(autoPlay) }
+    var playerError by remember { mutableStateOf<String?>(null) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var positionMs by remember { mutableLongStateOf(0L) }
     var muted by remember { mutableStateOf(false) }
@@ -315,8 +324,17 @@ fun VideoPlayer(
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
+                    playerError = null
                     durationMs = player.duration.coerceAtLeast(0)
                 }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                // Never fail silently: show the error in the player.
+                playerError = "播放失败（${error.errorCodeName}）\n" +
+                    (error.message ?: "未知错误") +
+                    "\n${uri.scheme} · $displayName"
+                isPlaying = false
             }
         }
         player.addListener(listener)
@@ -324,6 +342,11 @@ fun VideoPlayer(
             player.removeListener(listener)
             player.release()
         }
+    }
+
+    // Pager pages become "current" after first composition; sync play state.
+    LaunchedEffect(player, autoPlay) {
+        player.playWhenReady = autoPlay
     }
     DisposableEffect(extractor) {
         onDispose { extractor.release() }
@@ -372,8 +395,41 @@ fun VideoPlayer(
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
                 }
             },
+            update = { view ->
+                // Player instance changes when uri changes; rebind so the
+                // view never keeps a released player.
+                if (view.player !== player) view.player = player
+            },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Playback error overlay: a failure must never look like a silent
+        // black screen.
+        playerError?.let { err ->
+            Column(
+                Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp)
+                    .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    err,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                Spacer(Modifier.height(12.dp))
+                TextButton(onClick = {
+                    playerError = null
+                    player.prepare()
+                    player.playWhenReady = true
+                }) {
+                    Text("重试", color = Color(0xFF8AB4F8), fontSize = 15.sp)
+                }
+            }
+        }
 
         // Live frame preview overlay while scrubbing (follows the finger)
         if (scrubbing && scrubBitmap != null) {
@@ -501,7 +557,7 @@ fun VideoPlayer(
         }
 
         // Center play indicator when paused
-        if (!isPlaying && !scrubbing) {
+        if (!isPlaying && !scrubbing && playerError == null) {
             Box(
                 Modifier
                     .align(Alignment.Center)
