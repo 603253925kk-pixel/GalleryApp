@@ -217,6 +217,24 @@ object MediaOps {
 
     data class VideoInfo(val codec: String?, val width: Int, val height: Int, val bitrateKbps: Long)
 
+    private fun videoCodec(context: Context, item: MediaItem): String? {
+        val ex = android.media.MediaExtractor()
+        return try {
+            if (item.filePath != null) ex.setDataSource(item.filePath)
+            else ex.setDataSource(context, item.uri, null)
+            var codec: String? = null
+            for (i in 0 until ex.trackCount) {
+                val mime = ex.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME)
+                if (mime != null && mime.startsWith("video/")) { codec = mime; break }
+            }
+            codec
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { ex.release() }
+        }
+    }
+
     suspend fun readVideoInfo(context: Context, item: MediaItem): VideoInfo? =
         withContext(Dispatchers.IO) {
             val r = MediaMetadataRetriever()
@@ -224,7 +242,7 @@ object MediaOps {
                 if (item.filePath != null) r.setDataSource(item.filePath)
                 else r.setDataSource(context, item.uri)
                 VideoInfo(
-                    codec = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_CODEC),
+                    codec = videoCodec(context, item),
                     width = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
                         ?.toIntOrNull() ?: item.width,
                     height = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)

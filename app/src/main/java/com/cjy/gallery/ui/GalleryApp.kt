@@ -1044,7 +1044,6 @@ private fun PermissionScreen(onRequest: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun PhotoGrid(
@@ -1391,7 +1390,6 @@ private fun AlbumCard(
 @OptIn(
     ExperimentalFoundationApi::class,
     ExperimentalSharedTransitionApi::class,
-    androidx.activity.compose.ExperimentalActivityApi::class
 )
 @Composable
 private fun ViewerScreen(

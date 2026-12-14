@@ -8,6 +8,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -902,7 +904,7 @@ private fun FilmstripScrubber(
                 Row(
                     Modifier
                         .fillMaxSize()
-                        .androidx.compose.foundation.horizontalScroll(scrollState)
+                        .horizontalScroll(scrollState)
                         .padding(horizontal = sidePad),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
