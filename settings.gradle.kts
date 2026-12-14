@@ -20,4 +20,4 @@ println("::notice::SETTINGS-EVAL-OK gradle=${gradle.gradleVersion} java=${System
 // CI posts only the last 200 log lines to issue #1; keep stack traces off so the
 // failure summary stays visible. (gradle.buildFinished was removed in Gradle 9.)
 gradle.startParameter.showStacktrace =
-    org.gradle.api.logging.configuration.ShowStacktrace.INTERNAL
+    org.gradle.api.logging.configuration.ShowStacktrace.INTERNAL_EXCEPTIONS
