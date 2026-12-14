@@ -623,7 +623,7 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
     }
 }
 
-/** Downloads a cloud item into the device gallery (Pictures/Movies 娜娜相册）. */
+/** Downloads a cloud item into the device gallery (Pictures/Movies 拉画相册）. */
 suspend fun downloadCloudItem(
     context: android.content.Context,
     provider: CloudProvider,
@@ -665,7 +665,7 @@ suspend fun downloadCloudItem(
                 if (Build.VERSION.SDK_INT >= 29) {
                     put(
                         MediaStore.MediaColumns.RELATIVE_PATH,
-                        if (item.isVideo) "Movies/娜娜相册" else "Pictures/娜娜相册"
+                        if (item.isVideo) "Movies/拉画相册" else "Pictures/拉画相册"
                     )
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
@@ -713,7 +713,7 @@ suspend fun backupToCloud(
     try {
         when (provider) {
             CloudProvider.BAIDU -> {
-                val appDir = "/apps/娜娜相册/backup"
+                val appDir = "/apps/拉画相册/backup"
                 val r = BaiduClient.uploadFile(context, temp, appDir, onProgress)
                 r.exceptionOrNull()?.message
             }

@@ -586,7 +586,7 @@ private fun checkMediaPermission(context: android.content.Context): Boolean {
 private fun PermissionScreen(onRequest: () -> Unit) {
     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("娜娜相册需要读取照片和视频", color = Color.White, fontSize = 18.sp)
+            Text("拉画相册需要读取照片和视频", color = Color.White, fontSize = 18.sp)
             Spacer(Modifier.height(16.dp))
             Button(onClick = onRequest) { Text("授权") }
         }

@@ -1,4 +1,4 @@
-# GalleryApp · 全格式相册
+# 拉画相册 ScrubGallery · 全格式相册
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Android-10%2B-green.svg)](https://developer.android.com)
@@ -83,7 +83,7 @@ gradle assembleDebug
 
 <a id="english"></a>
 
-# GalleryApp · All-Format Gallery (English)
+# 拉画相册 ScrubGallery · All-Format Gallery (English)
 
 **An Android gallery that recognizes every format and generates its own subtitles.** Videos downloaded via Thunder or Baidu Netdisk — MKV, m3u8, you name it — show up and play here even when the stock gallery pretends they don't exist. No subtitles on a foreign-language video? It transcribes and translates them on-device.
 

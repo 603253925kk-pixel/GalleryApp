@@ -85,11 +85,11 @@ object DriveClient {
     fun authHeaders(context: Context): Map<String, String> =
         mapOf("Authorization" to "Bearer ${CloudStore.driveAccessToken(context)}")
 
-    /** Creates (or returns) the backup folder "娜娜相册备份" under root. */
+    /** Creates (or returns) the backup folder "拉画相册备份" under root. */
     suspend fun ensureBackupFolder(context: Context): Result<String> =
         withContext(Dispatchers.IO) {
             try {
-                val q = "name='娜娜相册备份' and mimeType='application/vnd.google-apps.folder' and trashed=false"
+                val q = "name='拉画相册备份' and mimeType='application/vnd.google-apps.folder' and trashed=false"
                 val searchUrl = "https://www.googleapis.com/drive/v3/files?q=${enc(q)}&fields=files(id)"
                 val found = http.newCall(authRequest(context, searchUrl).build()).execute()
                     .use { resp -> JSONObject(resp.body?.string() ?: "{}") }
@@ -97,7 +97,7 @@ object DriveClient {
                 if (!existing.isNullOrEmpty()) return@withContext Result.success(existing)
 
                 val meta = JSONObject()
-                    .put("name", "娜娜相册备份")
+                    .put("name", "拉画相册备份")
                     .put("mimeType", "application/vnd.google-apps.folder")
                     .toString()
                 val req = authRequest(context, "https://www.googleapis.com/drive/v3/files")
