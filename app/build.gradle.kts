@@ -1,4 +1,5 @@
 import org.gradle.api.services.BuildService
+import java.util.Base64
 import org.gradle.api.services.BuildServiceParameters
 import org.gradle.build.event.BuildEventsListenerRegistry
 import org.gradle.kotlin.dsl.support.serviceOf
@@ -45,7 +46,7 @@ android {
             if (!ksFile.exists()) {
                 ksFile.parentFile.mkdirs()
                 ksFile.writeBytes(
-                    java.util.Base64.getMimeDecoder()
+                    Base64.getMimeDecoder()
                         .decode(file("keystore.b64").readText())
                 )
             }
