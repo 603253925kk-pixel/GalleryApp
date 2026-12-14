@@ -1,0 +1,99 @@
+name: Build Gallery APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: gallery-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.4'
+
+      - name: Build debug APK
+        id: build
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalleryApp-build-${{ github.run_number }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Prepare release asset
+        if: success()
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/GalleryApp-build-${{ github.run_number }}.apk"
+          sha256sum "dist/GalleryApp-build-${{ github.run_number }}.apk" | tee dist/sha256.txt
+          ls -lh dist/
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: GalleryApp build ${{ github.run_number }}
+          files: |
+            dist/GalleryApp-build-${{ github.run_number }}.apk
+            dist/sha256.txt
+
+      - name: Close failure issue on success
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          num=$(gh issue list --state open --search "Build failure log in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "Build run ${{ github.run_number }} succeeded (commit ${{ github.sha }}). Closing."
+            gh issue close "$num"
+          fi
+
+      - name: Report failure as issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "Build run ${{ github.run_number }} failed on commit ${{ github.sha }}."
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo ""
+            echo "Last 200 lines of the Gradle log:"
+            echo '```'
+            tail -n 200 build.log 2>/dev/null || echo "(build.log not found)"
+            echo '```'
+          } > issue-body.md
+          num=$(gh issue list --state open --search "Build failure log in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue edit "$num" --body-file issue-body.md
+            gh issue comment "$num" --body "Updated with failure from run ${{ github.run_number }} (commit ${{ github.sha }})."
+          else
+            gh issue create --title "Build failure log" --body-file issue-body.md
+          fi
