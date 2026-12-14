@@ -38,19 +38,25 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,10 +75,10 @@ import com.cjy.gallery.data.BaiduClient
 import com.cjy.gallery.data.CloudItem
 import com.cjy.gallery.data.CloudProvider
 import com.cjy.gallery.data.CloudStore
+import com.cjy.gallery.data.DriveAuth
+import com.cjy.gallery.data.DriveBackup
 import com.cjy.gallery.data.DriveClient
-import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
-import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -236,7 +242,16 @@ private fun DriveConnectCard(
     onBrowse: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
+    var quota by remember { mutableStateOf<DriveClient.QuotaInfo?>(null) }
+    var autoBackup by remember { mutableStateOf(CloudStore.driveAutoBackup(context)) }
+    var wifiOnly by remember { mutableStateOf(CloudStore.driveBackupWifiOnly(context)) }
+    var chargingOnly by remember {
+        mutableStateOf(CloudStore.driveBackupChargingOnly(context))
+    }
+    var cacheBytes by remember { mutableLongStateOf(cloudCacheBytes(context)) }
+    val backupState by DriveBackup.state.collectAsState()
 
     val authLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -249,12 +264,51 @@ private fun DriveConnectCard(
             if (!token.isNullOrEmpty()) {
                 CloudStore.saveDriveToken(context, token)
                 onConnectedChange(true)
+                DriveBackup.scheduleAutoBackup(context)
                 Toast.makeText(context, "Google Drive 已连接", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(context, "没有拿到授权", Toast.LENGTH_SHORT).show()
             }
         } catch (e: Exception) {
             Toast.makeText(context, "授权失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun startAuthorize() {
+        busy = true
+        Identity.getAuthorizationClient(context)
+            .authorize(DriveAuth.buildRequest())
+            .addOnSuccessListener { authResult ->
+                if (authResult.hasResolution()) {
+                    val pending = authResult.pendingIntent
+                    if (pending != null) {
+                        authLauncher.launch(
+                            IntentSenderRequest.Builder(pending.intentSender).build()
+                        )
+                    } else {
+                        busy = false
+                    }
+                } else {
+                    busy = false
+                    val token = authResult.accessToken
+                    if (!token.isNullOrEmpty()) {
+                        CloudStore.saveDriveToken(context, token)
+                        onConnectedChange(true)
+                        DriveBackup.scheduleAutoBackup(context)
+                    }
+                }
+            }
+            .addOnFailureListener { e ->
+                busy = false
+                Toast.makeText(
+                    context, "授权失败：${e.message}", Toast.LENGTH_LONG
+                ).show()
+            }
+    }
+
+    LaunchedEffect(connected) {
+        if (connected) {
+            quota = DriveClient.quota(context).getOrNull()
         }
     }
 
@@ -275,62 +329,158 @@ private fun DriveConnectCard(
                 )
             }
             if (connected) {
+                val email = quota?.accountEmail?.ifEmpty { null }
+                    ?: CloudStore.driveAccountEmail(context)
+                if (email.isNotEmpty()) {
+                    Text("账号：$email", color = Color.Gray, fontSize = 12.sp)
+                }
+                quota?.let { q ->
+                    if (q.limitBytes > 0) {
+                        Text(
+                            "云盘空间：已用 ${formatBytes(q.usageBytes)} / " +
+                                formatBytes(q.limitBytes),
+                            color = Color.Gray, fontSize = 12.sp
+                        )
+                        LinearProgressIndicator(
+                            progress = {
+                                (q.usageBytes.toFloat() / q.limitBytes).coerceIn(0f, 1f)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = onBrowse) { Text("浏览云盘") }
                     OutlinedButton(onClick = {
                         CloudStore.clearDriveToken(context)
                         onConnectedChange(false)
+                        DriveBackup.scheduleAutoBackup(context)
                     }) { Text("断开") }
+                    OutlinedButton(
+                        onClick = {
+                            CloudStore.clearDriveToken(context)
+                            startAuthorize()
+                        },
+                        enabled = !busy
+                    ) { Text("切换账号") }
+                }
+
+                Text("备份", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    "把手机照片视频备份到云盘的「拉画相册备份」文件夹，已备份过的不重复传。" +
+                        "大文件断了能接着传。",
+                    color = Color.Gray, fontSize = 12.sp
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("自动备份", Modifier.weight(1f), fontSize = 14.sp)
+                    Switch(
+                        checked = autoBackup,
+                        onCheckedChange = {
+                            autoBackup = it
+                            CloudStore.setDriveAutoBackup(context, it)
+                            DriveBackup.scheduleAutoBackup(context)
+                        }
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("只在 WiFi 下备份", Modifier.weight(1f), fontSize = 14.sp)
+                    Switch(
+                        checked = wifiOnly,
+                        onCheckedChange = {
+                            wifiOnly = it
+                            CloudStore.setDriveBackupWifiOnly(context, it)
+                            DriveBackup.scheduleAutoBackup(context)
+                        }
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("只在充电时备份", Modifier.weight(1f), fontSize = 14.sp)
+                    Switch(
+                        checked = chargingOnly,
+                        onCheckedChange = {
+                            chargingOnly = it
+                            CloudStore.setDriveBackupChargingOnly(context, it)
+                            DriveBackup.scheduleAutoBackup(context)
+                        }
+                    )
+                }
+                val lastBackup = CloudStore.driveLastBackupMs(context)
+                if (lastBackup > 0) {
+                    Text(
+                        "上次备份：" + java.text.SimpleDateFormat(
+                            "yyyy-MM-dd HH:mm", java.util.Locale.CHINA
+                        ).format(java.util.Date(lastBackup)),
+                        color = Color.Gray, fontSize = 12.sp
+                    )
+                }
+                if (backupState.running) {
+                    Text(
+                        "正在备份 ${backupState.done + 1}/${backupState.total}：" +
+                            backupState.currentName,
+                        fontSize = 12.sp
+                    )
+                    LinearProgressIndicator(
+                        progress = { backupState.fileProgress },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    Button(
+                        onClick = { DriveBackup.enqueueManualBackup(context) }
+                    ) { Text("立即备份全部照片视频") }
+                    backupState.error?.let {
+                        Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp)
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "云盘缓存：${formatBytes(cacheBytes)}",
+                        Modifier.weight(1f), fontSize = 13.sp, color = Color.Gray
+                    )
+                    TextButton(onClick = {
+                        scope.launch(Dispatchers.IO) {
+                            clearCloudCache(context)
+                            cacheBytes = cloudCacheBytes(context)
+                        }
+                    }) { Text("清理缓存") }
                 }
             } else {
                 Text(
-                    "用你的 Google 账号登录授权，只读你的照片视频并允许把备份传上去。",
+                    "点下面按钮，用你的 Google 账号登录授权（在谷歌的页面上选账号、点允许，" +
+                        "不需要在本应用里输入密码）。授权范围只有两个：只读你云盘里的照片视频" +
+                        "（drive.readonly），和把备份传进本应用建的「拉画相册备份」文件夹" +
+                        "（drive.file）。本应用改不了、删不了你云盘里的其他文件。",
                     color = Color.Gray, fontSize = 12.sp
                 )
-                Button(
-                    onClick = {
-                        busy = true
-                        val request = AuthorizationRequest.builder()
-                            .setRequestedScopes(
-                                listOf(
-                                    Scope("https://www.googleapis.com/auth/drive.readonly"),
-                                    Scope("https://www.googleapis.com/auth/drive.file")
-                                )
-                            )
-                            .build()
-                        Identity.getAuthorizationClient(context)
-                            .authorize(request)
-                            .addOnSuccessListener { authResult ->
-                                if (authResult.hasResolution()) {
-                                    val pending = authResult.pendingIntent
-                                    if (pending != null) {
-                                        authLauncher.launch(
-                                            IntentSenderRequest.Builder(pending.intentSender)
-                                                .build()
-                                        )
-                                    } else {
-                                        busy = false
-                                    }
-                                } else {
-                                    busy = false
-                                    val token = authResult.accessToken
-                                    if (!token.isNullOrEmpty()) {
-                                        CloudStore.saveDriveToken(context, token)
-                                        onConnectedChange(true)
-                                    }
-                                }
-                            }
-                            .addOnFailureListener { e ->
-                                busy = false
-                                Toast.makeText(
-                                    context, "授权失败：${e.message}", Toast.LENGTH_LONG
-                                ).show()
-                            }
-                    },
-                    enabled = !busy
-                ) { Text(if (busy) "授权中…" else "连接 Google Drive") }
+                Button(onClick = { startAuthorize() }, enabled = !busy) {
+                    Text(if (busy) "授权中…" else "连接 Google Drive")
+                }
             }
         }
+    }
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1_073_741_824L -> "%.1f GB".format(bytes / 1_073_741_824.0)
+    bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
+    bytes >= 1024L -> "%.0f KB".format(bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+/** Disk usage of cloud-related caches (Coil image cache + downloaded cloud videos). */
+private fun cloudCacheBytes(context: android.content.Context): Long {
+    fun dirSize(f: File): Long =
+        if (!f.exists()) 0 else if (f.isFile) f.length()
+        else f.listFiles()?.sumOf { dirSize(it) } ?: 0
+    return dirSize(File(context.cacheDir, "image_cache")) +
+        dirSize(File(context.cacheDir, "cloud_videos"))
+}
+
+private fun clearCloudCache(context: android.content.Context) {
+    File(context.cacheDir, "image_cache").deleteRecursively()
+    File(context.cacheDir, "cloud_videos").deleteRecursively()
+    runCatching {
+        coil.SingletonImageLoader.get(context).memoryCache?.clear()
     }
 }
 
@@ -338,29 +488,53 @@ private fun DriveConnectCard(
 @Composable
 private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     // Baidu: path stack; Drive: (id,name) stack
     var baiduPath by remember { mutableStateOf("/") }
     var driveStack by remember { mutableStateOf(listOf("root" to "我的云盘")) }
     var items by remember { mutableStateOf<List<CloudItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var loadingMore by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var viewerIndex by remember { mutableIntStateOf(-1) }
+    var sort by remember { mutableStateOf(DriveClient.SortOrder.RECENT) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+    var nextPageToken by remember { mutableStateOf<String?>(null) }
+    var reloadTick by remember { mutableIntStateOf(0) }
 
-    suspend fun load() {
-        loading = true
+    suspend fun load(firstPage: Boolean) {
+        if (firstPage) {
+            loading = true
+            nextPageToken = null
+        } else {
+            loadingMore = true
+        }
         error = null
-        val result = when (provider) {
+        val pageToken = if (firstPage) null else nextPageToken
+        val result: Result<DriveClient.FolderPage> = when (provider) {
             CloudProvider.BAIDU -> BaiduClient.listDir(context, baiduPath)
-            CloudProvider.DRIVE -> DriveClient.listFolder(context, driveStack.last().first)
+                .map { DriveClient.FolderPage(it, null) }
+            CloudProvider.DRIVE -> if (searching && searchQuery.isNotBlank()) {
+                DriveClient.search(context, searchQuery, sort, pageToken)
+            } else {
+                DriveClient.listFolderPage(
+                    context, driveStack.last().first, sort, pageToken
+                )
+            }
         }
         result.fold(
-            onSuccess = { items = it },
+            onSuccess = { page ->
+                items = if (firstPage) page.items else items + page.items
+                nextPageToken = page.nextPageToken
+            },
             onFailure = { error = it.message }
         )
         loading = false
+        loadingMore = false
     }
 
-    LaunchedEffect(baiduPath, driveStack) { load() }
+    LaunchedEffect(baiduPath, driveStack, sort, searching, reloadTick) { load(true) }
 
     val mediaItems = items.filter { !it.isFolder }
 
@@ -384,7 +558,8 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                     .ifEmpty { "/" }
             }
             CloudProvider.DRIVE -> {
-                if (driveStack.size <= 1) onExit()
+                if (searching) searching = false
+                else if (driveStack.size <= 1) onExit()
                 else driveStack = driveStack.dropLast(1)
             }
         }
@@ -403,7 +578,8 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                             .ifEmpty { "/" }
                     }
                     CloudProvider.DRIVE -> {
-                        if (driveStack.size <= 1) onExit()
+                        if (searching) searching = false
+                        else if (driveStack.size <= 1) onExit()
                         else driveStack = driveStack.dropLast(1)
                     }
                 }
@@ -413,10 +589,57 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
             Text(
                 when (provider) {
                     CloudProvider.BAIDU -> "百度网盘 $baiduPath"
-                    CloudProvider.DRIVE -> driveStack.last().second
+                    CloudProvider.DRIVE ->
+                        if (searching) "搜索结果" else driveStack.last().second
                 },
-                color = Color.White, fontSize = 15.sp
+                color = Color.White, fontSize = 15.sp,
+                modifier = Modifier.weight(1f)
             )
+            if (provider == CloudProvider.DRIVE) {
+                var sortMenuOpen by remember { mutableStateOf(false) }
+                Box {
+                    TextButton(onClick = { sortMenuOpen = true }) {
+                        Text("排序：${sort.label}", color = Color.White, fontSize = 12.sp)
+                    }
+                    DropdownMenu(
+                        expanded = sortMenuOpen,
+                        onDismissRequest = { sortMenuOpen = false }
+                    ) {
+                        DriveClient.SortOrder.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = {
+                                    sort = option
+                                    sortMenuOpen = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (provider == CloudProvider.DRIVE) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    label = { Text("按名字搜索整个云盘") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = { searching = true; reloadTick++ },
+                    enabled = searchQuery.isNotBlank()
+                ) { Text("搜索") }
+                if (searching) {
+                    OutlinedButton(onClick = { searching = false }) { Text("回文件夹") }
+                }
+            }
         }
 
         when {
@@ -427,30 +650,54 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("加载失败：$error", color = Color(0xFFFF8A80), fontSize = 14.sp)
                     Spacer(Modifier.height(8.dp))
-                    Button(onClick = { /* reload via key change */ baiduPath = baiduPath }) {
-                        Text("重试")
-                    }
+                    Button(onClick = { reloadTick++ }) { Text("重试") }
                 }
             }
             items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("这个文件夹里没有照片视频", color = Color.Gray)
             }
-            else -> LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                items(items, key = { it.id + it.path }) { item ->
-                    CloudThumb(item) {
-                        if (item.isFolder) {
-                            when (provider) {
-                                CloudProvider.BAIDU -> baiduPath = item.path
-                                CloudProvider.DRIVE ->
-                                    driveStack = driveStack + (item.id to item.name)
+            else -> {
+                val gridState = androidx.compose.foundation.lazy.grid
+                    .rememberLazyGridState()
+                LaunchedEffect(gridState) {
+                    androidx.compose.runtime.snapshotFlow {
+                        gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                    }.collect { lastVisible ->
+                        if (nextPageToken != null && !loadingMore &&
+                            lastVisible >= items.size - 12
+                        ) {
+                            load(false)
+                        }
+                    }
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    state = gridState,
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    items(items, key = { it.id + it.path }) { item ->
+                        CloudThumb(item) {
+                            if (item.isFolder) {
+                                when (provider) {
+                                    CloudProvider.BAIDU -> baiduPath = item.path
+                                    CloudProvider.DRIVE -> {
+                                        searching = false
+                                        driveStack = driveStack + (item.id to item.name)
+                                    }
+                                }
+                            } else {
+                                viewerIndex = mediaItems.indexOfFirst { it.id == item.id }
                             }
-                        } else {
-                            viewerIndex = mediaItems.indexOfFirst { it.id == item.id }
+                        }
+                    }
+                    if (loadingMore) {
+                        item {
+                            Box(
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                contentAlignment = Alignment.Center
+                            ) { LoadingIndicator() }
                         }
                     }
                 }
@@ -501,6 +748,22 @@ private fun CloudThumb(item: CloudItem, onClick: () -> Unit) {
                     )
                 }
             }
+            // Size + date strip so cloud items are identifiable at a glance.
+            Box(
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    buildString {
+                        append(item.name)
+                        if (item.sizeBytes > 0) append(" · ${formatBytes(item.sizeBytes)}")
+                    },
+                    color = Color.White, fontSize = 9.sp, maxLines = 1
+                )
+            }
         }
     }
 }
@@ -536,7 +799,21 @@ private fun CloudViewer(
                 Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
             }
             Text(
-                current?.name ?: "", color = Color.White, fontSize = 14.sp,
+                buildString {
+                    append(current?.name ?: "")
+                    val c = current
+                    if (c != null && c.sizeBytes > 0) {
+                        append(" · ${formatBytes(c.sizeBytes)}")
+                    }
+                    if (c != null && c.modifiedMs > 0) {
+                        append(
+                            " · " + java.text.SimpleDateFormat(
+                                "yyyy-MM-dd", java.util.Locale.CHINA
+                            ).format(java.util.Date(c.modifiedMs))
+                        )
+                    }
+                },
+                color = Color.White, fontSize = 13.sp,
                 modifier = Modifier.weight(1f)
             )
             if (current != null) {
@@ -573,11 +850,19 @@ private fun CloudViewer(
 private fun CloudPhotoPage(provider: CloudProvider, item: CloudItem) {
     val context = LocalContext.current
     var url by remember(item.id) { mutableStateOf<String?>(item.thumbUrl) }
+    var driveToken by remember(item.id) {
+        mutableStateOf(CloudStore.driveAccessToken(context))
+    }
     LaunchedEffect(item.id) {
-        url = when (provider) {
+        when (provider) {
             CloudProvider.BAIDU ->
-                BaiduClient.downloadLink(context, item.id).getOrNull() ?: item.thumbUrl
-            CloudProvider.DRIVE -> item.thumbUrl
+                url = BaiduClient.downloadLink(context, item.id).getOrNull() ?: item.thumbUrl
+            CloudProvider.DRIVE -> {
+                // Full-resolution original via alt=media; Coil disk-caches it
+                // (cache size/clear in the Drive card).
+                DriveAuth.ensureFreshToken(context)
+                driveToken = CloudStore.driveAccessToken(context)
+            }
         }
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -585,10 +870,8 @@ private fun CloudPhotoPage(provider: CloudProvider, item: CloudItem) {
             AsyncImage(
                 model = coil.request.ImageRequest.Builder(context)
                     .data(DriveClient.mediaUrl(item.id))
-                    .addHeader(
-                        "Authorization",
-                        "Bearer ${CloudStore.driveAccessToken(context)}"
-                    )
+                    .addHeader("Authorization", "Bearer $driveToken")
+                    .crossfade(true)
                     .build(),
                 contentDescription = item.name,
                 contentScale = ContentScale.Fit,
@@ -608,35 +891,161 @@ private fun CloudPhotoPage(provider: CloudProvider, item: CloudItem) {
 @Composable
 private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boolean) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var playUrl by remember(item.id) { mutableStateOf<String?>(null) }
     var headers by remember(item.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var localFile by remember(item.id) { mutableStateOf<File?>(null) }
+    var streamFailed by remember(item.id) { mutableStateOf(false) }
+    var downloading by remember(item.id) { mutableStateOf(false) }
+    var downloadProgress by remember(item.id) { mutableStateOf(0f) }
 
     LaunchedEffect(item.id) {
+        // Reuse an already-downloaded copy when present.
+        val cached = File(context.cacheDir, "cloud_videos/${item.id}_${item.sizeBytes}")
+        if (cached.exists() && cached.length() > 0) {
+            localFile = cached
+            return@LaunchedEffect
+        }
         when (provider) {
             CloudProvider.BAIDU -> {
                 playUrl = BaiduClient.downloadLink(context, item.id).getOrNull()
                 headers = mapOf("User-Agent" to "pan.baidu.com")
             }
             CloudProvider.DRIVE -> {
-                playUrl = DriveClient.mediaUrl(item.id)
-                headers = DriveClient.authHeaders(context)
+                // Drive alt=media supports HTTP Range, so ExoPlayer streams
+                // and seeks directly; token expiry is refreshed on retry.
+                if (DriveAuth.ensureFreshToken(context)) {
+                    playUrl = DriveClient.mediaUrl(item.id)
+                    headers = DriveClient.authHeaders(context)
+                } else {
+                    streamFailed = true
+                }
             }
         }
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        if (playUrl != null) {
-            VideoPlayer(
+        when {
+            localFile != null -> VideoPlayer(
+                uri = Uri.fromFile(localFile),
+                modifier = Modifier.fillMaxSize(),
+                autoPlay = active,
+                cacheKey = "cloud-local-${item.id}",
+                displayName = item.name
+            )
+            playUrl != null && !streamFailed -> VideoPlayer(
                 uri = Uri.parse(playUrl),
                 modifier = Modifier.fillMaxSize(),
                 autoPlay = active,
                 headers = headers,
                 cacheKey = "cloud-${item.id}-${item.sizeBytes}",
-                displayName = item.name
+                displayName = item.name,
+                onPlaybackError = { streamFailed = true }
             )
-        } else {
-            Text("正在获取播放链接…", color = Color.Gray)
+            streamFailed -> Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Text(
+                    "在线播放失败（网络或登录过期）。可以先把视频下载到手机缓存再播放。",
+                    color = Color.White, fontSize = 14.sp
+                )
+                if (downloading) {
+                    LinearProgressIndicator(
+                        progress = { downloadProgress },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "下载中 ${(downloadProgress * 100).toInt()}%",
+                        color = Color.Gray, fontSize = 12.sp
+                    )
+                } else {
+                    Button(onClick = {
+                        downloading = true
+                        scope.launch {
+                            val dest = File(
+                                context.cacheDir,
+                                "cloud_videos/${item.id}_${item.sizeBytes}"
+                            )
+                            val r = when (provider) {
+                                CloudProvider.DRIVE -> DriveClient.downloadToFile(
+                                    context, item.id, dest
+                                ) { downloadProgress = it }
+                                CloudProvider.BAIDU -> {
+                                    val link = BaiduClient.downloadLink(context, item.id)
+                                        .getOrNull()
+                                    if (link == null) {
+                                        Result.failure(Exception("获取下载链接失败"))
+                                    } else {
+                                        downloadUrlToFile(link, dest) {
+                                            downloadProgress = it
+                                        }
+                                    }
+                                }
+                            }
+                            downloading = false
+                            r.fold(
+                                onSuccess = { localFile = it },
+                                onFailure = {
+                                    Toast.makeText(
+                                        context, "下载失败：${it.message}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            )
+                        }
+                    }) { Text("下载后播放") }
+                    OutlinedButton(onClick = {
+                        streamFailed = false
+                        playUrl = null
+                        scope.launch {
+                            DriveAuth.refreshToken(context)
+                            playUrl = DriveClient.mediaUrl(item.id)
+                            headers = DriveClient.authHeaders(context)
+                        }
+                    }) { Text("重新在线播放") }
+                }
+            }
+            else -> Text("正在获取播放链接…", color = Color.Gray)
         }
+    }
+}
+
+private suspend fun downloadUrlToFile(
+    url: String,
+    dest: File,
+    onProgress: (Float) -> Unit
+): Result<File> = withContext(Dispatchers.IO) {
+    try {
+        val http = OkHttpClient.Builder()
+            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(300, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        http.newCall(
+            Request.Builder().url(url).header("User-Agent", "pan.baidu.com").build()
+        ).execute().use { resp ->
+            if (!resp.isSuccessful) throw Exception("下载失败 ${resp.code}")
+            val body = resp.body ?: throw Exception("返回空内容")
+            val total = body.contentLength().coerceAtLeast(1)
+            var done = 0L
+            dest.parentFile?.mkdirs()
+            dest.outputStream().use { out ->
+                body.byteStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r < 0) break
+                        out.write(buf, 0, r)
+                        done += r
+                        onProgress(done.toFloat() / total)
+                    }
+                }
+            }
+        }
+        Result.success(dest)
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 }
 
@@ -738,8 +1147,16 @@ suspend fun backupToCloud(
                 val folder = DriveClient.ensureBackupFolder(context)
                 val folderId = folder.getOrNull()
                     ?: return@withContext folder.exceptionOrNull()?.message ?: "创建备份文件夹失败"
-                val mime = if (item.isVideo) "video/mp4" else "image/jpeg"
-                val r = DriveClient.uploadFile(context, temp, folderId, mime)
+                val index = DriveClient.backupIndex(context, folderId).getOrNull()
+                val existing = index?.get(item.name)
+                if (existing != null && existing.sizeBytes == item.sizeBytes) {
+                    return@withContext null // already backed up
+                }
+                val mime = android.webkit.MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(
+                        item.name.substringAfterLast('.', "").lowercase()
+                    ) ?: if (item.isVideo) "video/mp4" else "image/jpeg"
+                val r = DriveClient.uploadFile(context, temp, folderId, mime, onProgress)
                 r.exceptionOrNull()?.message
             }
         }

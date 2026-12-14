@@ -85,8 +85,64 @@ object CloudStore {
         prefs(context).edit()
             .remove("drive_access_token")
             .remove("drive_token_expiry")
+            .remove("drive_account_email")
+            .remove("drive_account_name")
             .apply()
     }
 
     fun driveConnected(context: Context): Boolean = driveAccessToken(context).isNotEmpty()
+
+    fun saveDriveAccount(context: Context, email: String, name: String) {
+        prefs(context).edit()
+            .putString("drive_account_email", email)
+            .putString("drive_account_name", name)
+            .apply()
+    }
+
+    fun driveAccountEmail(context: Context): String =
+        prefs(context).getString("drive_account_email", "") ?: ""
+
+    fun driveAccountName(context: Context): String =
+        prefs(context).getString("drive_account_name", "") ?: ""
+
+    // ---- Drive backup preferences ----
+    fun driveAutoBackup(context: Context): Boolean =
+        prefs(context).getBoolean("drive_auto_backup", false)
+
+    fun setDriveAutoBackup(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean("drive_auto_backup", v).apply()
+    }
+
+    fun driveBackupWifiOnly(context: Context): Boolean =
+        prefs(context).getBoolean("drive_backup_wifi_only", true)
+
+    fun setDriveBackupWifiOnly(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean("drive_backup_wifi_only", v).apply()
+    }
+
+    fun driveBackupChargingOnly(context: Context): Boolean =
+        prefs(context).getBoolean("drive_backup_charging_only", false)
+
+    fun setDriveBackupChargingOnly(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean("drive_backup_charging_only", v).apply()
+    }
+
+    fun driveLastBackupMs(context: Context): Long =
+        prefs(context).getLong("drive_last_backup_ms", 0L)
+
+    fun setDriveLastBackupMs(context: Context, v: Long) {
+        prefs(context).edit().putLong("drive_last_backup_ms", v).apply()
+    }
+
+    // ---- Resumable upload sessions (survive process death) ----
+    fun saveUploadSession(context: Context, key: String, uri: String) {
+        prefs(context).edit().putString("upload_session_$key", uri).apply()
+    }
+
+    fun uploadSession(context: Context, key: String): String =
+        prefs(context).getString("upload_session_$key", "") ?: ""
+
+    fun clearUploadSession(context: Context, key: String) {
+        prefs(context).edit().remove("upload_session_$key").apply()
+    }
 }

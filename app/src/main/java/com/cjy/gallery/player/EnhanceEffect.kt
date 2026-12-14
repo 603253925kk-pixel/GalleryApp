@@ -1,0 +1,234 @@
+package com.cjy.gallery.player
+
+import android.content.Context
+import android.opengl.GLES20
+import android.util.Size
+import androidx.media3.common.GlProgram
+import androidx.media3.common.GlUtil
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BaseGlShaderProgram
+import androidx.media3.effect.GlEffect
+import androidx.media3.effect.GlShaderProgram
+
+/**
+ * Realtime playback enhancement ("AI增强").
+ *
+ * Pipeline (all on-device, single GL pass after Media3's Presentation
+ * upscale): edge-aware bilateral smoothing (denoise + deblock on flat
+ * areas), unsharp masking, vibrance/saturation + gentle S-curve, and an
+ * Anime4K-style mode (line darkening via Sobel edge detection, stronger
+ * flattening, edge crispness) for animation.
+ *
+ * The structure deliberately separates the shader stage so a learned
+ * super-resolution stage (FSRCNN/ESPCN-class weights) can replace the
+ * classical stage later without touching player integration. No third-
+ * party weights are bundled in this build; the enhancement is the
+ * classical + Anime4K-style pipeline above.
+ */
+enum class EnhanceMode(val label: String) {
+    OFF("关闭"),
+    BALANCED("均衡"),
+    SHARP("清晰"),
+    ANIME("动画")
+}
+
+/** Mutable per-frame parameters shared between UI and the GL thread. */
+class EnhanceParams {
+    @Volatile var sharpen = 0f
+    @Volatile var denoise = 0f
+    @Volatile var deblock = 0f
+    @Volatile var saturation = 1f
+    @Volatile var contrast = 0f
+    @Volatile var anime = 0f
+    /** <0 = split compare off; otherwise x < split shows the original. */
+    @Volatile var split = -1f
+    /** Long-press compare: show the (upscaled) original full-frame. */
+    @Volatile var showOriginal = false
+
+    fun applyMode(mode: EnhanceMode) {
+        when (mode) {
+            EnhanceMode.OFF -> {
+                sharpen = 0f; denoise = 0f; deblock = 0f
+                saturation = 1f; contrast = 0f; anime = 0f
+            }
+            EnhanceMode.BALANCED -> {
+                sharpen = 0.35f; denoise = 0.25f; deblock = 0.30f
+                saturation = 1.08f; contrast = 0.12f; anime = 0f
+            }
+            EnhanceMode.SHARP -> {
+                sharpen = 0.70f; denoise = 0.15f; deblock = 0.45f
+                saturation = 1.12f; contrast = 0.18f; anime = 0f
+            }
+            EnhanceMode.ANIME -> {
+                sharpen = 0.50f; denoise = 0.45f; deblock = 0.50f
+                saturation = 1.18f; contrast = 0.15f; anime = 1f
+            }
+        }
+    }
+}
+
+@UnstableApi
+class EnhanceEffect(private val params: EnhanceParams) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+        EnhanceShaderProgram(useHdr, params)
+
+    override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
+}
+
+@UnstableApi
+private class EnhanceShaderProgram(
+    useHdr: Boolean,
+    private val params: EnhanceParams
+) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity= */ 1) {
+
+    private val glProgram: GlProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+    private var texelWidth = 0f
+    private var texelHeight = 0f
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size {
+        texelWidth = 1f / inputWidth.coerceAtLeast(1)
+        texelHeight = 1f / inputHeight.coerceAtLeast(1)
+        return Size(inputWidth, inputHeight)
+    }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        glProgram.use()
+        glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+        glProgram.setFloatsUniform("uTexelSize", floatArrayOf(texelWidth, texelHeight))
+        glProgram.setFloatUniform("uSharpen", params.sharpen)
+        glProgram.setFloatUniform("uDenoise", params.denoise)
+        glProgram.setFloatUniform("uDeblock", params.deblock)
+        glProgram.setFloatUniform("uSaturation", params.saturation)
+        glProgram.setFloatUniform("uContrast", params.contrast)
+        glProgram.setFloatUniform("uAnime", params.anime)
+        glProgram.setFloatUniform("uSplit", params.split)
+        glProgram.setFloatUniform(
+            "uShowOriginal", if (params.showOriginal) 1f else 0f
+        )
+        glProgram.setBufferAttribute(
+            "aPosition", GlUtil.getNormalizedCoordinateBounds(), 4
+        )
+        glProgram.setBufferAttribute(
+            "aTexCoords", GlUtil.getTextureCoordinateBounds(), 4
+        )
+        glProgram.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GlUtil.checkGlError()
+    }
+
+    override fun release() {
+        super.release()
+        glProgram.delete()
+    }
+
+    companion object {
+        private const val VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec4 aTexCoords;
+            varying vec2 vTexCoords;
+            void main() {
+              gl_Position = aPosition;
+              vTexCoords = aTexCoords.xy;
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D uTexSampler;
+            uniform vec2 uTexelSize;
+            uniform float uSharpen;
+            uniform float uDenoise;
+            uniform float uDeblock;
+            uniform float uSaturation;
+            uniform float uContrast;
+            uniform float uAnime;
+            uniform float uSplit;
+            uniform float uShowOriginal;
+            varying vec2 vTexCoords;
+
+            vec3 sampleAt(vec2 uv) { return texture2D(uTexSampler, uv).rgb; }
+            float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+            void main() {
+              vec2 uv = vTexCoords;
+              vec3 c = sampleAt(uv);
+              if (uShowOriginal > 0.5) { gl_FragColor = vec4(c, 1.0); return; }
+              if (uSplit >= 0.0 && uv.x < uSplit) {
+                gl_FragColor = vec4(c, 1.0);
+                return;
+              }
+
+              vec2 t = uTexelSize;
+              vec3 l  = sampleAt(uv + vec2(-t.x,  0.0));
+              vec3 r  = sampleAt(uv + vec2( t.x,  0.0));
+              vec3 u  = sampleAt(uv + vec2( 0.0,  t.y));
+              vec3 d  = sampleAt(uv + vec2( 0.0, -t.y));
+              vec3 ul = sampleAt(uv + vec2(-t.x,  t.y));
+              vec3 ur = sampleAt(uv + vec2( t.x,  t.y));
+              vec3 dl = sampleAt(uv + vec2(-t.x, -t.y));
+              vec3 dr = sampleAt(uv + vec2( t.x, -t.y));
+
+              // Edge-aware (bilateral-style) smoothing: neighbors that
+              // look like the center contribute most. Anime mode uses a
+              // wider range so flat color areas flatten more.
+              float k = mix(60.0, 22.0, uAnime);
+              vec3 sum = c;
+              float wsum = 1.0;
+              vec3 diff;
+              float w;
+              diff = l - c;  w = 1.0 / (1.0 + dot(diff, diff) * k); sum += l * w;  wsum += w;
+              diff = r - c;  w = 1.0 / (1.0 + dot(diff, diff) * k); sum += r * w;  wsum += w;
+              diff = u - c;  w = 1.0 / (1.0 + dot(diff, diff) * k); sum += u * w;  wsum += w;
+              diff = d - c;  w = 1.0 / (1.0 + dot(diff, diff) * k); sum += d * w;  wsum += w;
+              diff = ul - c; w = 1.0 / (1.0 + dot(diff, diff) * k); sum += ul * w; wsum += w;
+              diff = ur - c; w = 1.0 / (1.0 + dot(diff, diff) * k); sum += ur * w; wsum += w;
+              diff = dl - c; w = 1.0 / (1.0 + dot(diff, diff) * k); sum += dl * w; wsum += w;
+              diff = dr - c; w = 1.0 / (1.0 + dot(diff, diff) * k); sum += dr * w; wsum += w;
+              vec3 smooth = sum / wsum;
+
+              vec3 detail = c - smooth;
+              float detailAmt = length(detail);
+              // 1 on flat areas (deblock/denoise zone), 0 on real edges.
+              float flat = 1.0 - smoothstep(0.02, 0.12, detailAmt);
+
+              vec3 base = mix(c, smooth, clamp(uDenoise + uDeblock * flat, 0.0, 1.0));
+              vec3 outColor = base + detail * uSharpen * (1.0 - 0.5 * flat * uDeblock);
+
+              // Anime: Sobel edge -> line darkening + edge crispness.
+              float gx = (luma(ur) + 2.0 * luma(r) + luma(dr))
+                       - (luma(ul) + 2.0 * luma(l) + luma(dl));
+              float gy = (luma(ul) + 2.0 * luma(u) + luma(ur))
+                       - (luma(dl) + 2.0 * luma(d) + luma(dr));
+              float edge = clamp(sqrt(gx * gx + gy * gy) * 1.5, 0.0, 1.0);
+              outColor = mix(outColor, outColor * (1.0 - 0.45 * edge), uAnime);
+              outColor += detail * uAnime * edge * 0.6;
+
+              // Color: vibrance (boost muted colors more) + saturation.
+              float l0 = luma(outColor);
+              float sat0 = max(max(outColor.r, outColor.g), outColor.b)
+                         - min(min(outColor.r, outColor.g), outColor.b);
+              float vib = 1.0 + (uSaturation - 1.0) * (1.0 - sat0);
+              outColor = mix(vec3(l0), outColor, uSaturation * vib);
+              // Gentle S-curve contrast.
+              outColor = mix(outColor, outColor * outColor * (3.0 - 2.0 * outColor), uContrast);
+
+              gl_FragColor = vec4(clamp(outColor, 0.0, 1.0), 1.0);
+            }
+        """
+    }
+}
+
+/**
+ * Computes the Presentation output size for enhancement: up to 2x,
+ * capped at 1440p height (and 2560 width). Returns null when no upscale
+ * applies (source already >=1440p or unknown) — sharpen-only then.
+ */
+fun enhanceOutputSize(srcWidth: Int, srcHeight: Int): Pair<Int, Int>? {
+    if (srcWidth <= 0 || srcHeight <= 0) return null
+    if (srcHeight >= 1440) return null
+    val scale = minOf(2f, 1440f / srcHeight, 2560f / srcWidth)
+    if (scale <= 1.05f) return null
+    val w = (srcWidth * scale).toInt() / 2 * 2
+    val h = (srcHeight * scale).toInt() / 2 * 2
+    return w to h
+}

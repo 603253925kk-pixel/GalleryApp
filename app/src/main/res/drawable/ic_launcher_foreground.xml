@@ -1,45 +1,75 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Pinwheel icon: four rounded photo-frame petals (coral/teal/amber/violet)
+     swirling around a central play triangle, on white. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Mountains (violet) -->
-    <path
-        android:fillColor="#7B2FF7"
-        android:pathData="M27,69 L43,49 L54,61 L62,53 L81,69 Z" />
-    <!-- Sun -->
-    <path
-        android:fillColor="#FFC24D"
-        android:pathData="M63,35a5,5 0 1,0 0.01,0zM63,30a5,5 0 1,1 -0.01,0z" />
-    <path
-        android:strokeColor="#FFC24D"
-        android:strokeWidth="2.2"
-        android:strokeLineCap="round"
-        android:pathData="M63,27v-3M63,46v3M54,38h-3M75,38h-3M57,32l-2,-2M71,46l-2,-2M69,32l2,-2M55,46l2,-2" />
-    <!-- Scrub bar track -->
-    <path
-        android:fillColor="#FFD9D2"
-        android:pathData="M32,73.5h44a1.5,1.5 0 0,1 0,3h-44a1.5,1.5 0 0,1 0,-3z" />
-    <!-- Preview bubble -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M47,57h14a4,4 0 0,1 4,4v5a4,4 0 0,1 -4,4h-5l-2,3 -2,-3h-5a4,4 0 0,1 -4,-4v-5a4,4 0 0,1 4,-4z" />
-    <path
-        android:fillColor="#FF8A75"
-        android:pathData="M46,68 L51,62 L55,66 L57,64 L62,68 Z" />
-    <path
-        android:fillColor="#FFC24D"
-        android:pathData="M58,61a1.6,1.6 0 1,0 0.01,0zM58,59.4a1.6,1.6 0 1,1 -0.01,0z" />
-    <!-- Scrub thumb -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:strokeColor="#7B2FF7"
-        android:strokeWidth="2"
-        android:pathData="M54,70a5,5 0 1,0 0.01,0zM54,65a5,5 0 1,1 -0.01,0z" />
-    <!-- Photo frame -->
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.5"
-        android:pathData="M34,26h40a8,8 0 0,1 8,8v40a8,8 0 0,1 -8,8h-40a8,8 0 0,1 -8,-8v-40a8,8 0 0,1 8,-8z" />
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.74"
+        android:scaleY="0.74">
+        <!-- amber petal (bottom) -->
+        <group
+            android:pivotX="54"
+            android:pivotY="54"
+            android:rotation="210">
+            <path
+                android:fillColor="#FFB020"
+                android:pathData="M54,58 C40,48 38,28 54,14 C70,28 68,48 54,58 Z" />
+            <path
+                android:fillColor="#00000000"
+                android:strokeColor="#E89400"
+                android:strokeWidth="2.4"
+                android:pathData="M54,54 C44,46 43,30 54,20 C65,30 64,46 54,54 Z" />
+        </group>
+        <!-- violet petal (left) -->
+        <group
+            android:pivotX="54"
+            android:pivotY="54"
+            android:rotation="300">
+            <path
+                android:fillColor="#8B5CF6"
+                android:pathData="M54,58 C40,48 38,28 54,14 C70,28 68,48 54,58 Z" />
+            <path
+                android:fillColor="#00000000"
+                android:strokeColor="#7440D8"
+                android:strokeWidth="2.4"
+                android:pathData="M54,54 C44,46 43,30 54,20 C65,30 64,46 54,54 Z" />
+        </group>
+        <!-- teal petal (right) -->
+        <group
+            android:pivotX="54"
+            android:pivotY="54"
+            android:rotation="120">
+            <path
+                android:fillColor="#00B8B0"
+                android:pathData="M54,58 C40,48 38,28 54,14 C70,28 68,48 54,58 Z" />
+            <path
+                android:fillColor="#00000000"
+                android:strokeColor="#00968F"
+                android:strokeWidth="2.4"
+                android:pathData="M54,54 C44,46 43,30 54,20 C65,30 64,46 54,54 Z" />
+        </group>
+        <!-- coral petal (top) -->
+        <group
+            android:pivotX="54"
+            android:pivotY="54"
+            android:rotation="30">
+            <path
+                android:fillColor="#FF6B5E"
+                android:pathData="M54,58 C40,48 38,28 54,14 C70,28 68,48 54,58 Z" />
+            <path
+                android:fillColor="#00000000"
+                android:strokeColor="#E84A3C"
+                android:strokeWidth="2.4"
+                android:pathData="M54,54 C44,46 43,30 54,20 C65,30 64,46 54,54 Z" />
+        </group>
+        <!-- central play triangle -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M48.5,46.5 L48.5,61.5 L61.5,54 Z" />
+    </group>
 </vector>

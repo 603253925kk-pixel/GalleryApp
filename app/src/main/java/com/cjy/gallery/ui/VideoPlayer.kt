@@ -68,6 +68,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -138,7 +139,10 @@ fun VideoPlayer(
     onShare: () -> Unit = {},
     onDelete: () -> Unit = {},
     onOpenMediaStrip: () -> Unit = {},
-    onShowDetails: () -> Unit = {}
+    onShowDetails: () -> Unit = {},
+    // Cloud streaming fallback hook: notified when playback fails so the
+    // caller can offer download-then-play.
+    onPlaybackError: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -185,6 +189,75 @@ fun VideoPlayer(
     var looping by remember { mutableStateOf(false) }
     var showTrim by remember { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
+
+    // ---- AI enhancement (realtime GL pipeline) ----
+    val enhanceParams = remember { com.cjy.gallery.player.EnhanceParams() }
+    var enhanceMode by remember {
+        mutableStateOf(com.cjy.gallery.data.GalleryPrefs.enhanceMode(context))
+    }
+    var showEnhancePanel by remember { mutableStateOf(false) }
+    var splitCompare by remember { mutableStateOf(false) }
+    var splitPos by remember { mutableFloatStateOf(0.5f) }
+    var videoW by remember { mutableIntStateOf(0) }
+    var videoH by remember { mutableIntStateOf(0) }
+    var outputW by remember { mutableIntStateOf(0) }
+    var outputH by remember { mutableIntStateOf(0) }
+    // Performance guard: 0 = full, 1 = sharpen-only (no upscale), 2 = off.
+    var downgradeLevel by remember { mutableIntStateOf(0) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+
+    fun applyEnhance() {
+        val mode = if (downgradeLevel >= 2) {
+            com.cjy.gallery.player.EnhanceMode.OFF
+        } else enhanceMode
+        enhanceParams.applyMode(mode)
+        enhanceParams.split =
+            if (splitCompare && mode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                splitPos
+            } else -1f
+        if (mode == com.cjy.gallery.player.EnhanceMode.OFF) {
+            player.setVideoEffects(emptyList())
+            outputW = videoW
+            outputH = videoH
+            return
+        }
+        val effects = mutableListOf<androidx.media3.common.Effect>()
+        val out = if (downgradeLevel >= 1) null
+        else com.cjy.gallery.player.enhanceOutputSize(videoW, videoH)
+        if (out != null) {
+            effects += androidx.media3.effect.Presentation.createForWidthAndHeight(
+                out.first, out.second,
+                androidx.media3.effect.Presentation.LAYOUT_SCALE_TO_FIT
+            )
+            outputW = out.first
+            outputH = out.second
+        } else {
+            outputW = videoW
+            outputH = videoH
+        }
+        effects += com.cjy.gallery.player.EnhanceEffect(enhanceParams)
+        player.setVideoEffects(effects)
+    }
+
+    fun setEnhanceMode(mode: com.cjy.gallery.player.EnhanceMode) {
+        enhanceMode = mode
+        downgradeLevel = 0
+        com.cjy.gallery.data.GalleryPrefs.setEnhanceMode(context, mode)
+        applyEnhance()
+    }
+
+    fun downgradeEnhance(reason: String) {
+        if (enhanceMode == com.cjy.gallery.player.EnhanceMode.OFF) return
+        if (downgradeLevel >= 2) return
+        downgradeLevel++
+        applyEnhance()
+        android.widget.Toast.makeText(
+            context,
+            if (downgradeLevel >= 2) "AI增强已自动关闭（$reason）"
+            else "AI增强已降档为仅锐化（$reason）",
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+    }
     var trimRange by remember { mutableStateOf(0f..1f) }
     var trimming by remember { mutableStateOf(false) }
     var trimProgress by remember { mutableFloatStateOf(0f) }
@@ -334,12 +407,85 @@ fun VideoPlayer(
                     (error.message ?: "未知错误") +
                     "\n${uri.scheme} · $displayName"
                 isPlaying = false
+                onPlaybackError?.invoke(error.errorCodeName)
             }
         }
         player.addListener(listener)
         onDispose {
             player.removeListener(listener)
             player.release()
+        }
+    }
+
+    // AI enhancement wiring: track source size, apply effects, and watch
+    // dropped frames / thermals for the automatic downgrade guard.
+    DisposableEffect(player) {
+        val sizeListener = object : Player.Listener {
+            override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
+                if (size.width > 0 && size.height > 0) {
+                    videoW = size.width
+                    videoH = size.height
+                    applyEnhance()
+                }
+            }
+        }
+        var droppedWindow = 0
+        var windowStartMs = System.currentTimeMillis()
+        val analytics = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+            override fun onDroppedVideoFrames(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long
+            ) {
+                val now = System.currentTimeMillis()
+                if (now - windowStartMs > 5_000) {
+                    droppedWindow = 0
+                    windowStartMs = now
+                }
+                droppedWindow += droppedFrames
+                if (droppedWindow > 30) {
+                    droppedWindow = 0
+                    windowStartMs = now
+                    downgradeEnhance("播放掉帧")
+                }
+            }
+        }
+        player.addListener(sizeListener)
+        player.addAnalyticsListener(analytics)
+        applyEnhance()
+        onDispose {
+            player.removeListener(sizeListener)
+            player.removeAnalyticsListener(analytics)
+        }
+    }
+
+    // Split-compare position updates the shader uniform directly.
+    LaunchedEffect(splitCompare, splitPos, enhanceMode, downgradeLevel) {
+        enhanceParams.split =
+            if (splitCompare &&
+                enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF &&
+                downgradeLevel < 2
+            ) splitPos else -1f
+    }
+
+    // Thermal guard: checked a few times per second from the frame loop
+    // cadence via a slow ticker (not per frame).
+    LaunchedEffect(player) {
+        val pm = context.getSystemService(android.content.Context.POWER_SERVICE)
+            as android.os.PowerManager
+        while (true) {
+            kotlinx.coroutines.delay(3_000)
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val status = pm.currentThermalStatus
+                if (status >= android.os.PowerManager.THERMAL_STATUS_CRITICAL) {
+                    if (downgradeLevel < 2) {
+                        downgradeLevel = 1
+                        downgradeEnhance("设备发热")
+                    }
+                } else if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
+                    if (downgradeLevel < 1) downgradeEnhance("设备发热")
+                }
+            }
         }
     }
 
@@ -412,6 +558,7 @@ fun VideoPlayer(
                     useController = false
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    playerViewRef = this
                 }
             },
             update = { view ->
@@ -471,6 +618,15 @@ fun VideoPlayer(
                             onTap = { onToggleChrome() },
                             onDoubleTap = {
                                 player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
+                            },
+                            onLongPress = {
+                                if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                                    enhanceParams.showOriginal = true
+                                }
+                            },
+                            onPress = {
+                                tryAwaitRelease()
+                                enhanceParams.showOriginal = false
                             }
                         )
                     }
@@ -486,6 +642,15 @@ fun VideoPlayer(
                                 player.seekTo(
                                     (player.currentPosition + 10_000).coerceAtMost(durationMs)
                                 )
+                            },
+                            onLongPress = {
+                                if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                                    enhanceParams.showOriginal = true
+                                }
+                            },
+                            onPress = {
+                                tryAwaitRelease()
+                                enhanceParams.showOriginal = false
                             }
                         )
                     }
@@ -499,6 +664,7 @@ fun VideoPlayer(
             .calculateBottomPadding()
         val chromeClearance = navBottom + 196.dp +
             (if (showMore) 64.dp else 0.dp) +
+            (if (showEnhancePanel) 170.dp else 0.dp) +
             (if (scrubbing) 12.dp else 0.dp)
         val subBottom by animateDpAsState(
             targetValue = if (chromeVisible) {
@@ -671,12 +837,27 @@ fun VideoPlayer(
                 fun captureFrame() {
                     val item = mediaItem ?: return
                     val pos = player.currentPosition
+                    val enhanceActive =
+                        enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF &&
+                            downgradeLevel < 2
                     scope.launch {
-                        val saved = com.cjy.gallery.data.MediaOps
-                            .captureFrame(context, item, pos)
+                        // With enhancement on, capture the enhanced frame
+                        // straight from the player surface (PixelCopy);
+                        // otherwise extract the original frame.
+                        val saved = if (enhanceActive) {
+                            captureEnhancedFrame(context, playerViewRef, item)
+                                ?: com.cjy.gallery.data.MediaOps
+                                    .captureFrame(context, item, pos)
+                        } else {
+                            com.cjy.gallery.data.MediaOps
+                                .captureFrame(context, item, pos)
+                        }
                         android.widget.Toast.makeText(
                             context,
-                            if (saved != null) "已保存当前帧" else "截取失败",
+                            if (saved != null) {
+                                if (enhanceActive) "已保存当前帧（AI增强后）"
+                                else "已保存当前帧"
+                            } else "截取失败",
                             android.widget.Toast.LENGTH_SHORT
                         ).show()
                         if (saved != null) onMediaSaved()
@@ -854,6 +1035,117 @@ fun VideoPlayer(
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
                                 ) { onShowDetails() }
+                                VideoAction(
+                                    icon = null,
+                                    label = "AI增强",
+                                    textLabel = "AI",
+                                    tint = if (enhanceMode !=
+                                        com.cjy.gallery.player.EnhanceMode.OFF
+                                    ) Color(0xFF8AB4F8) else Color.White,
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { showEnhancePanel = !showEnhancePanel }
+                            }
+                        }
+
+                        // AI enhancement panel
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showEnhancePanel,
+                            enter = androidx.compose.animation.expandVertically() +
+                                androidx.compose.animation.fadeIn(),
+                            exit = androidx.compose.animation.shrinkVertically() +
+                                androidx.compose.animation.fadeOut()
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(top = 6.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.Black.copy(alpha = 0.45f))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        "AI增强", color = Color.White,
+                                        fontSize = 14.sp, fontWeight = FontWeight.Bold
+                                    )
+                                    com.cjy.gallery.player.EnhanceMode.entries.forEach { mode ->
+                                        val selected = enhanceMode == mode
+                                        Box(
+                                            Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(
+                                                    if (selected) Color(0xFF8AB4F8)
+                                                    else Color.White.copy(alpha = 0.15f)
+                                                )
+                                                .clickable { setEnhanceMode(mode) }
+                                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                        ) {
+                                            Text(
+                                                mode.label,
+                                                color = if (selected) Color.Black
+                                                else Color.White,
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    buildString {
+                                        append("当前：${enhanceMode.label}")
+                                        if (enhanceMode !=
+                                            com.cjy.gallery.player.EnhanceMode.OFF
+                                        ) {
+                                            if (outputW > 0) {
+                                                append(" · 输出 ${outputW}×${outputH}")
+                                            }
+                                            if (videoW > 0) {
+                                                append("（源 ${videoW}×${videoH}）")
+                                            }
+                                            when {
+                                                downgradeLevel >= 2 ->
+                                                    append(" · 已自动关闭（性能保护）")
+                                                downgradeLevel == 1 ->
+                                                    append(" · 仅锐化（性能保护）")
+                                                videoH >= 1440 ->
+                                                    append(" · 源已是高清，只做锐化色彩")
+                                            }
+                                        }
+                                    },
+                                    color = Color(0xFFB0BEC5), fontSize = 11.sp
+                                )
+                                if (enhanceMode !=
+                                    com.cjy.gallery.player.EnhanceMode.OFF
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            "原画对比（左原画右增强）",
+                                            color = Color.White, fontSize = 13.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        androidx.compose.material3.Switch(
+                                            checked = splitCompare,
+                                            onCheckedChange = { splitCompare = it }
+                                        )
+                                    }
+                                    if (splitCompare) {
+                                        androidx.compose.material3.Slider(
+                                            value = splitPos,
+                                            onValueChange = { splitPos = it },
+                                            valueRange = 0.05f..0.95f
+                                        )
+                                    }
+                                    Text(
+                                        "长按画面可临时看原画；增强开启时截帧保存增强后的画面。",
+                                        color = Color(0xFFB0BEC5), fontSize = 11.sp
+                                    )
+                                }
                             }
                         }
 
@@ -934,6 +1226,17 @@ fun VideoPlayer(
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
                                 ) { onOpenMediaStrip() }
+                                VideoAction(
+                                    icon = null,
+                                    label = "AI增强",
+                                    textLabel = "AI",
+                                    tint = if (enhanceMode !=
+                                        com.cjy.gallery.player.EnhanceMode.OFF
+                                    ) Color(0xFF8AB4F8) else Color.White,
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { showEnhancePanel = !showEnhancePanel }
                             }
                             VideoAction(
                                 icon = Icons.Filled.Share,
@@ -1040,6 +1343,65 @@ fun VideoPlayer(
  * font scales so neighbours never collide.
  */
 @Composable
+/**
+ * Captures the currently displayed (enhanced) frame from the player
+ * surface via PixelCopy and saves it to the gallery. The surface holds
+ * the letterboxed video, so the bitmap is cropped to the video area.
+ */
+private suspend fun captureEnhancedFrame(
+    context: android.content.Context,
+    playerView: PlayerView?,
+    item: com.cjy.gallery.data.MediaItem
+): android.net.Uri? {
+    val surfaceView = playerView?.videoSurfaceView as? android.view.SurfaceView
+        ?: return null
+    if (surfaceView.width <= 0 || surfaceView.height <= 0) return null
+    val bitmap = android.graphics.Bitmap.createBitmap(
+        surfaceView.width, surfaceView.height, android.graphics.Bitmap.Config.ARGB_8888
+    )
+    val ok = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        try {
+            android.view.PixelCopy.request(
+                surfaceView, bitmap,
+                { result ->
+                    if (cont.isActive) {
+                        cont.resumeWith(
+                            Result.success(result == android.view.PixelCopy.SUCCESS)
+                        )
+                    }
+                },
+                android.os.Handler(android.os.Looper.getMainLooper())
+            )
+        } catch (e: Exception) {
+            if (cont.isActive) cont.resumeWith(Result.success(false))
+        }
+    }
+    if (!ok) return null
+    // Crop letterbox bars: compare surface aspect with video aspect.
+    val cropped = run {
+        val vw = item.width
+        val vh = item.height
+        if (vw <= 0 || vh <= 0) bitmap
+        else {
+            val surfaceAspect = surfaceView.width.toFloat() / surfaceView.height
+            val videoAspect = vw.toFloat() / vh
+            if (kotlin.math.abs(surfaceAspect - videoAspect) < 0.01f) bitmap
+            else if (surfaceAspect > videoAspect) {
+                val w = (surfaceView.height * videoAspect).toInt().coerceAtLeast(1)
+                val x = (surfaceView.width - w) / 2
+                android.graphics.Bitmap.createBitmap(bitmap, x, 0, w, surfaceView.height)
+            } else {
+                val h = (surfaceView.width / videoAspect).toInt().coerceAtLeast(1)
+                val y = (surfaceView.height - h) / 2
+                android.graphics.Bitmap.createBitmap(bitmap, 0, y, surfaceView.width, h)
+            }
+        }
+    }
+    return com.cjy.gallery.data.MediaOps.saveBitmapCopy(
+        context, cropped, item.name.substringBeforeLast('.') + "_frame_ai"
+    )
+}
+
 private fun VideoAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector?,
     label: String,

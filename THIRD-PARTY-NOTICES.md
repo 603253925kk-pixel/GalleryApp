@@ -27,6 +27,18 @@ upstream sources, and their licenses apply to those downloads.
 Attribution for the SenseVoiceSmall model, as required by its license:
 **SenseVoiceSmall by FunAudioLLM / FunASR (Alibaba Group)**.
 
+## Playback enhancement
+
+The realtime playback enhancement （均衡/清晰/动画） is an original GLSL
+pipeline written for this app (bilateral-style smoothing, unsharp masking,
+vibrance/S-curve color, Sobel line darkening for animation), built on
+AndroidX Media3's effect framework (Apache License 2.0, listed above).
+The animation mode follows the general approach popularized by Anime4K
+(https://github.com/bloc97/Anime4K, MIT License); no Anime4K shader code
+or CNN weights are bundled — the shader here is an independent
+implementation. No third-party super-resolution weights ship in this
+build.
+
 ## Services
 
 - Baidu Netdisk and Google Drive integrations use each provider's official

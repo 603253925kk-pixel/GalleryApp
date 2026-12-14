@@ -1,33 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Themed (monochrome) pinwheel silhouette with play-triangle cutout. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M27,69 L43,49 L54,61 L62,53 L81,69 Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M63,35a5,5 0 1,0 0.01,0zM63,30a5,5 0 1,1 -0.01,0z" />
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="2.2"
-        android:strokeLineCap="round"
-        android:pathData="M63,27v-3M63,46v3M54,38h-3M75,38h-3M57,32l-2,-2M71,46l-2,-2M69,32l2,-2M55,46l2,-2" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M32,73.5h44a1.5,1.5 0 0,1 0,3h-44a1.5,1.5 0 0,1 0,-3z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M47,57h14a4,4 0 0,1 4,4v5a4,4 0 0,1 -4,4h-5l-2,3 -2,-3h-5a4,4 0 0,1 -4,-4v-5a4,4 0 0,1 4,-4z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="2"
-        android:pathData="M54,70a5,5 0 1,0 0.01,0zM54,65a5,5 0 1,1 -0.01,0z" />
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.5"
-        android:pathData="M34,26h40a8,8 0 0,1 8,8v40a8,8 0 0,1 -8,8h-40a8,8 0 0,1 -8,-8v-40a8,8 0 0,1 8,-8z" />
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M55.4,51.6 C60.4,62.5 54.6,75.4 40.0,78.2 C35.2,64.2 43.4,52.7 55.4,51.6 Z M56.4,55.4 C45.5,60.4 32.6,54.6 29.8,40.0 C43.8,35.2 55.3,43.4 56.4,55.4 Z M51.6,52.6 C62.5,47.6 75.4,53.4 78.2,68.0 C64.2,72.8 52.7,64.6 51.6,52.6 Z M52.6,56.4 C47.6,45.5 53.4,32.6 68.0,29.8 C72.8,43.8 64.6,55.3 52.6,56.4 Z M50.1,48.8 L50.1,59.2 L59.2,54.0 Z" />
 </vector>

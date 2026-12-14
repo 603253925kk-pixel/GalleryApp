@@ -118,4 +118,15 @@ object GalleryPrefs {
         if (pin.isNullOrEmpty()) e.remove("hidden_pin") else e.putString("hidden_pin", pin)
         e.apply()
     }
+
+    // ---- Playback AI enhancement default mode ----
+    fun enhanceMode(context: Context): com.cjy.gallery.player.EnhanceMode =
+        runCatching {
+            com.cjy.gallery.player.EnhanceMode.valueOf(
+                prefs(context).getString("enhance_mode", "OFF") ?: "OFF"
+            )
+        }.getOrDefault(com.cjy.gallery.player.EnhanceMode.OFF)
+
+    fun setEnhanceMode(context: Context, mode: com.cjy.gallery.player.EnhanceMode) =
+        prefs(context).edit().putString("enhance_mode", mode.name).apply()
 }

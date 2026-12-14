@@ -345,6 +345,47 @@ fun SettingsScreen(
                 }
             }
 
+            item { SectionTitle("播放 AI 增强") }
+            item {
+                var enhanceDefault by remember {
+                    mutableStateOf(com.cjy.gallery.data.GalleryPrefs.enhanceMode(context))
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("默认增强模式", color = Color.White)
+                    Text(
+                        "播放视频时自动把画面放大到最高 1440p 并做去块、降噪、锐化和色彩增强。" +
+                            "动画模式适合动漫（描线加深、色块更干净）。掉帧或发热时会自动降档。" +
+                            "也可以在播放器的「AI增强」里随时切换、长按看原画对比。",
+                        color = Color.Gray, fontSize = 12.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        com.cjy.gallery.player.EnhanceMode.entries.forEach { mode ->
+                            val selected = enhanceDefault == mode
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (selected) Color(0xFF8AB4F8)
+                                        else Color.White.copy(alpha = 0.12f)
+                                    )
+                                    .clickable {
+                                        enhanceDefault = mode
+                                        com.cjy.gallery.data.GalleryPrefs
+                                            .setEnhanceMode(context, mode)
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    mode.label,
+                                    color = if (selected) Color.Black else Color.White,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             item { SectionTitle("关于") }
             item {
                 val version = remember {
@@ -355,6 +396,15 @@ fun SettingsScreen(
                 Column {
                     Text("拉画相册 ScrubGallery", color = Color.White)
                     Text("版本 $version", color = Color.Gray, fontSize = 13.sp)
+                    Text(
+                        "Google Drive 权限说明：连接云盘时只申请两个权限——" +
+                            "drive.readonly（只读你云盘里的照片视频，用于浏览和播放）和 " +
+                            "drive.file（把备份传进本应用创建的「拉画相册备份」文件夹）。" +
+                            "本应用不能修改或删除你云盘里的其他文件。登录在谷歌的页面完成，" +
+                            "本应用不接触你的密码；登录过期会自动续期，续不上会提示重新连接。" +
+                            "所有 AI 处理（字幕、增强、识别）都在手机本地完成，不上传云端。",
+                        color = Color.Gray, fontSize = 12.sp
+                    )
                     TextButton(onClick = {
                         runCatching {
                             context.startActivity(
