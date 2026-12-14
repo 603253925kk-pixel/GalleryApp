@@ -189,7 +189,7 @@ val verify16k by tasks.registering {
         }
     }
 }
-tasks.named("assembleDebug") { dependsOn(verify16k) }
+tasks.matching { it.name == "assembleDebug" }.configureEach { dependsOn(verify16k) }
 
 // ---- CI failure reporter: print concise causes at end of build (issue #1 log tail) ----
 abstract class FailureReporter :
