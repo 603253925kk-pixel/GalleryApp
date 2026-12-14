@@ -329,7 +329,7 @@ private fun DriveConnectCard(
                 )
             }
             if (connected) {
-                val email = quota?.accountEmail?.ifEmpty { null }
+                val email = quota?.accountEmail?.takeIf { it.isNotEmpty() }
                     ?: CloudStore.driveAccountEmail(context)
                 if (email.isNotEmpty()) {
                     Text("账号：$email", color = Color.Gray, fontSize = 12.sp)
@@ -337,8 +337,8 @@ private fun DriveConnectCard(
                 quota?.let { q ->
                     if (q.limitBytes > 0) {
                         Text(
-                            "云盘空间：已用 ${formatBytes(q.usageBytes)} / " +
-                                formatBytes(q.limitBytes),
+                            "云盘空间：已用 ${formatCloudBytes(q.usageBytes)} / " +
+                                formatCloudBytes(q.limitBytes),
                             color = Color.Gray, fontSize = 12.sp
                         )
                         LinearProgressIndicator(
@@ -434,7 +434,7 @@ private fun DriveConnectCard(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "云盘缓存：${formatBytes(cacheBytes)}",
+                        "云盘缓存：${formatCloudBytes(cacheBytes)}",
                         Modifier.weight(1f), fontSize = 13.sp, color = Color.Gray
                     )
                     TextButton(onClick = {
@@ -460,7 +460,7 @@ private fun DriveConnectCard(
     }
 }
 
-private fun formatBytes(bytes: Long): String = when {
+private fun formatCloudBytes(bytes: Long): String = when {
     bytes >= 1_073_741_824L -> "%.1f GB".format(bytes / 1_073_741_824.0)
     bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
     bytes >= 1024L -> "%.0f KB".format(bytes / 1024.0)
@@ -480,7 +480,7 @@ private fun clearCloudCache(context: android.content.Context) {
     File(context.cacheDir, "image_cache").deleteRecursively()
     File(context.cacheDir, "cloud_videos").deleteRecursively()
     runCatching {
-        coil.SingletonImageLoader.get(context).memoryCache?.clear()
+        coil.Coil.imageLoader(context).memoryCache?.clear()
     }
 }
 
@@ -759,7 +759,7 @@ private fun CloudThumb(item: CloudItem, onClick: () -> Unit) {
                 Text(
                     buildString {
                         append(item.name)
-                        if (item.sizeBytes > 0) append(" · ${formatBytes(item.sizeBytes)}")
+                        if (item.sizeBytes > 0) append(" · ${formatCloudBytes(item.sizeBytes)}")
                     },
                     color = Color.White, fontSize = 9.sp, maxLines = 1
                 )
@@ -803,7 +803,7 @@ private fun CloudViewer(
                     append(current?.name ?: "")
                     val c = current
                     if (c != null && c.sizeBytes > 0) {
-                        append(" · ${formatBytes(c.sizeBytes)}")
+                        append(" · ${formatCloudBytes(c.sizeBytes)}")
                     }
                     if (c != null && c.modifiedMs > 0) {
                         append(

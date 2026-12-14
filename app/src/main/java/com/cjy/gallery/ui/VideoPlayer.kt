@@ -1344,7 +1344,6 @@ fun VideoPlayer(
  * speed) plus an optional label that fades out while scrubbing / at large
  * font scales so neighbours never collide.
  */
-@Composable
 /**
  * Captures the currently displayed (enhanced) frame from the player
  * surface via PixelCopy and saves it to the gallery. The surface holds
@@ -1404,6 +1403,7 @@ private suspend fun captureEnhancedFrame(
     )
 }
 
+@Composable
 private fun VideoAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector?,
     label: String,

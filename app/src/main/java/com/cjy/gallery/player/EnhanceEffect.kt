@@ -2,9 +2,9 @@ package com.cjy.gallery.player
 
 import android.content.Context
 import android.opengl.GLES20
-import android.util.Size
-import androidx.media3.common.GlProgram
-import androidx.media3.common.GlUtil
+import androidx.media3.common.util.GlProgram
+import androidx.media3.common.util.GlUtil
+import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
