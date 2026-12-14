@@ -15,14 +15,20 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -35,6 +41,19 @@ import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.Spring
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -106,7 +125,15 @@ fun VideoPlayer(
     chromeVisible: Boolean = true,
     onToggleChrome: () -> Unit = {},
     mediaItem: com.cjy.gallery.data.MediaItem? = null,
-    onMediaSaved: () -> Unit = {}
+    onMediaSaved: () -> Unit = {},
+    // Viewer-level actions surfaced in the video bottom bar (Samsung-style
+    // single chrome: the viewer does not stack its own bar in video mode).
+    isFavorite: Boolean = false,
+    onFavorite: () -> Unit = {},
+    onShare: () -> Unit = {},
+    onDelete: () -> Unit = {},
+    onOpenMediaStrip: () -> Unit = {},
+    onShowDetails: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -148,6 +175,7 @@ fun VideoPlayer(
     var speed by remember { mutableFloatStateOf(1f) }
     var looping by remember { mutableStateOf(false) }
     var showTrim by remember { mutableStateOf(false) }
+    var showMore by remember { mutableStateOf(false) }
     var trimRange by remember { mutableStateOf(0f..1f) }
     var trimming by remember { mutableStateOf(false) }
     var trimProgress by remember { mutableFloatStateOf(0f) }
@@ -426,7 +454,23 @@ fun VideoPlayer(
             )
         }
 
-        // Subtitle overlay
+        // Subtitle overlay. Bottom offset always clears the bottom chrome
+        // (time pill + scrubber + action bar + nav inset) when it is shown,
+        // so subtitles never sit on top of the controls.
+        val navBottom = WindowInsets.navigationBars.asPaddingValues()
+            .calculateBottomPadding()
+        val chromeClearance = navBottom + 196.dp +
+            (if (showMore) 64.dp else 0.dp) +
+            (if (scrubbing) 12.dp else 0.dp)
+        val subBottom by animateDpAsState(
+            targetValue = if (chromeVisible) {
+                maxOf(subBottomDp.dp, chromeClearance + 8.dp)
+            } else {
+                subBottomDp.dp
+            },
+            animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
+            label = "subBottom"
+        )
         val activeCues = subtitleTracks.getOrNull(activeTrack)?.second
         val currentCue = activeCues?.firstOrNull {
             positionMs in it.startMs..it.endMs
@@ -435,7 +479,7 @@ fun VideoPlayer(
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = subBottomDp.dp, start = 16.dp, end = 16.dp),
+                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 val lines = when (subtitleMode) {
@@ -531,7 +575,11 @@ fun VideoPlayer(
             }
         }
 
-        // Bottom controls (spring slide/fade with viewer chrome)
+        // Bottom chrome (video mode owns the ONLY bottom bar; the viewer
+        // suppresses its photo chrome for videos, Samsung-style).
+        // Layout order top→bottom: time pill, frame scrubber, optional
+        // "more" panel, action bar. Explicit heights + nav-bar insets keep
+        // every element clear of its neighbours on any screen.
         androidx.compose.animation.AnimatedVisibility(
             visible = chromeVisible,
             enter = androidx.compose.animation.slideInVertically(
@@ -548,186 +596,338 @@ fun VideoPlayer(
             ) { it } + androidx.compose.animation.fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.45f))
-                .padding(horizontal = 12.dp, vertical = 6.dp)
-        ) {
-            // Samsung-style filmstrip scrubber: drag the strip under the
-            // fixed center playhead; main view follows live.
-            FilmstripScrubber(
-                frames = filmFrames,
-                durationMs = durationMs,
-                positionMs = positionMs,
-                isPlaying = isPlaying,
-                onScrubStart = {
-                    wasPlayingBeforeScrub = player.isPlaying
-                    player.pause()
-                    scrubbing = true
-                },
-                onScrub = { t ->
-                    scrubTimeMs = t
-                    player.seekTo(t)
-                },
-                onScrubEnd = { t ->
-                    scrubbing = false
-                    player.seekTo(t)
-                    if (wasPlayingBeforeScrub) player.play()
-                },
-                onTogglePlay = {
-                    if (player.isPlaying) player.pause() else player.play()
-                }
-            )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val wide = maxWidth >= 720.dp
+                val landscape = maxWidth > maxHeight
+                val fontScale = LocalDensity.current.fontScale
+                // Labels disappear (icons only) when they would collide:
+                // large font scale or short landscape height.
+                val showLabels = fontScale <= 1.3f && !landscape
+                val labelAlpha by animateFloatAsState(
+                    targetValue = if (scrubbing) 0f else 1f,
+                    animationSpec = spring(
+                        Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow
+                    ),
+                    label = "actionLabelAlpha"
+                )
+                val actionBarH by animateDpAsState(
+                    targetValue = if (scrubbing || !showLabels) 52.dp else 64.dp,
+                    animationSpec = spring(
+                        Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow
+                    ),
+                    label = "actionBarH"
+                )
 
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (mediaItem != null) {
-                    IconButton(onClick = {
-                        val pos = player.currentPosition
-                        scope.launch {
-                            val saved = com.cjy.gallery.data.MediaOps
-                                .captureFrame(context, mediaItem, pos)
-                            android.widget.Toast.makeText(
-                                context,
-                                if (saved != null) "已保存当前帧" else "截取失败",
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
-                            if (saved != null) onMediaSaved()
-                        }
-                    }) {
-                        Icon(
-                            Icons.Filled.PhotoCamera,
-                            contentDescription = "截取当前帧",
-                            tint = Color.White
-                        )
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = {
-                    speed = when (speed) {
-                        0.5f -> 1f
-                        1f -> 1.5f
-                        1.5f -> 2f
-                        else -> 0.5f
-                    }
+                val speeds = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+                fun cycleSpeed() {
+                    val idx = speeds.indexOf(speed).let { if (it < 0) 3 else it }
+                    speed = speeds[(idx + 1) % speeds.size]
                     player.setPlaybackSpeed(speed)
-                }) {
-                    Text("${speed}x", color = Color.White, fontSize = 13.sp)
                 }
-                IconButton(onClick = {
-                    muted = !muted
-                    player.volume = if (muted) 0f else 1f
-                }) {
-                    Icon(
-                        if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
-                        contentDescription = "静音",
-                        tint = Color.White
-                    )
-                }
-                Box {
-                    IconButton(onClick = { showTrackMenu = true }) {
-                        Icon(
-                            Icons.Filled.Subtitles,
-                            contentDescription = "字幕",
-                            tint = if (activeTrack >= 0) Color(0xFF8AB4F8) else Color.White
-                        )
+                fun captureFrame() {
+                    val item = mediaItem ?: return
+                    val pos = player.currentPosition
+                    scope.launch {
+                        val saved = com.cjy.gallery.data.MediaOps
+                            .captureFrame(context, item, pos)
+                        android.widget.Toast.makeText(
+                            context,
+                            if (saved != null) "已保存当前帧" else "截取失败",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        if (saved != null) onMediaSaved()
                     }
-                    DropdownMenu(
-                        expanded = showTrackMenu,
-                        onDismissRequest = { showTrackMenu = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("关闭字幕") },
-                            onClick = { activeTrack = -1; showTrackMenu = false }
-                        )
-                        subtitleTracks.forEachIndexed { idx, (name, _) ->
+                }
+
+                @Composable
+                fun SubtitleButton(modifier: Modifier = Modifier) {
+                    Box(modifier) {
+                        VideoAction(
+                            icon = Icons.Filled.Subtitles,
+                            label = "字幕",
+                            tint = if (activeTrack >= 0) Color(0xFF8AB4F8) else Color.White,
+                            showLabel = showLabels && !scrubbing,
+                            labelAlpha = labelAlpha
+                        ) { showTrackMenu = true }
+                        DropdownMenu(
+                            expanded = showTrackMenu,
+                            onDismissRequest = { showTrackMenu = false }
+                        ) {
                             DropdownMenuItem(
-                                text = { Text(if (idx == activeTrack) "✓ $name" else name) },
-                                onClick = { activeTrack = idx; showTrackMenu = false }
+                                text = { Text("关闭字幕") },
+                                onClick = { activeTrack = -1; showTrackMenu = false }
                             )
-                        }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text("生成字幕") },
-                            onClick = { showTrackMenu = false; generateSubtitles() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("选择字幕文件…") },
-                            onClick = {
-                                showTrackMenu = false
-                                subtitlePicker.launch(arrayOf("*/*"))
+                            subtitleTracks.forEachIndexed { idx, (name, _) ->
+                                DropdownMenuItem(
+                                    text = { Text(if (idx == activeTrack) "✓ $name" else name) },
+                                    onClick = { activeTrack = idx; showTrackMenu = false }
+                                )
                             }
-                        )
-                        HorizontalDivider()
-                        listOf(
-                            com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL to "原文",
-                            com.cjy.gallery.subtitle.SubtitleMode.CHINESE to "中文",
-                            com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL to "双语"
-                        ).forEach { (mode, label) ->
+                            HorizontalDivider()
                             DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (subtitleMode == mode) "✓ $label" else label
-                                    )
-                                },
+                                text = { Text("生成字幕") },
+                                onClick = { showTrackMenu = false; generateSubtitles() }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("选择字幕文件…") },
                                 onClick = {
-                                    subtitleMode = mode
-                                    com.cjy.gallery.subtitle.SubtitleTranslator
-                                        .setSubtitleMode(context, mode)
                                     showTrackMenu = false
-                                    val cues = subtitleTracks.getOrNull(activeTrack)?.second
-                                    if (cues != null &&
-                                        mode != com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL &&
-                                        cues.any { it.translated == null }
-                                    ) {
-                                        scope.launch {
-                                            com.cjy.gallery.subtitle.SubtitleTranslator
-                                                .translateCues(context, cues)
-                                            // force recompose
-                                            subtitleTracks = subtitleTracks.toList()
-                                        }
-                                    }
+                                    subtitlePicker.launch(arrayOf("*/*"))
                                 }
                             )
+                            HorizontalDivider()
+                            listOf(
+                                com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL to "原文",
+                                com.cjy.gallery.subtitle.SubtitleMode.CHINESE to "中文",
+                                com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL to "双语"
+                            ).forEach { (mode, label) ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (subtitleMode == mode) "✓ $label" else label
+                                        )
+                                    },
+                                    onClick = {
+                                        subtitleMode = mode
+                                        com.cjy.gallery.subtitle.SubtitleTranslator
+                                            .setSubtitleMode(context, mode)
+                                        showTrackMenu = false
+                                        val cues = subtitleTracks.getOrNull(activeTrack)?.second
+                                        if (cues != null &&
+                                            mode != com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL &&
+                                            cues.any { it.translated == null }
+                                        ) {
+                                            scope.launch {
+                                                com.cjy.gallery.subtitle.SubtitleTranslator
+                                                    .translateCues(context, cues)
+                                                subtitleTracks = subtitleTracks.toList()
+                                            }
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 }
-                IconButton(onClick = {
-                    looping = !looping
-                    player.repeatMode = if (looping) Player.REPEAT_MODE_ONE
-                    else Player.REPEAT_MODE_OFF
-                }) {
-                    Icon(
-                        Icons.Filled.Repeat,
-                        contentDescription = "循环播放",
-                        tint = if (looping) Color(0xFF8AB4F8) else Color.White
-                    )
-                }
-                if (mediaItem != null) {
-                    IconButton(onClick = {
-                        trimRange = 0f..1f
-                        showTrim = true
-                    }) {
-                        Icon(
-                            Icons.Filled.ContentCut,
-                            contentDescription = "剪辑",
-                            tint = Color.White
+
+                Box(
+                    Modifier.fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .windowInsetsPadding(WindowInsets.navigationBars),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        Modifier.widthIn(max = 720.dp).fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .padding(top = 6.dp, bottom = 8.dp)
+                    ) {
+                        // Time pill + frame scrubber (drag strip under the
+                        // fixed center playhead; main view follows live)
+                        FilmstripScrubber(
+                            frames = filmFrames,
+                            durationMs = durationMs,
+                            positionMs = positionMs,
+                            isPlaying = isPlaying,
+                            onScrubStart = {
+                                wasPlayingBeforeScrub = player.isPlaying
+                                player.pause()
+                                scrubbing = true
+                            },
+                            onScrub = { t ->
+                                scrubTimeMs = t
+                                player.seekTo(t)
+                            },
+                            onScrubEnd = { t ->
+                                scrubbing = false
+                                player.seekTo(t)
+                                if (wasPlayingBeforeScrub) player.play()
+                            },
+                            onTogglePlay = {
+                                if (player.isPlaying) player.pause() else player.play()
+                            }
                         )
+
+                        // Secondary actions panel (compact screens)
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showMore && !wide,
+                            enter = androidx.compose.animation.expandVertically() +
+                                androidx.compose.animation.fadeIn(),
+                            exit = androidx.compose.animation.shrinkVertically() +
+                                androidx.compose.animation.fadeOut()
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 6.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.Black.copy(alpha = 0.35f))
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    .height(56.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                VideoAction(
+                                    icon = null,
+                                    label = "倍速",
+                                    textLabel = "${speed}x",
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { cycleSpeed() }
+                                SubtitleButton(Modifier.weight(1f))
+                                VideoAction(
+                                    icon = Icons.Filled.Repeat,
+                                    label = "循环",
+                                    tint = if (looping) Color(0xFF8AB4F8) else Color.White,
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    looping = !looping
+                                    player.repeatMode = if (looping) Player.REPEAT_MODE_ONE
+                                    else Player.REPEAT_MODE_OFF
+                                }
+                                if (mediaItem != null) {
+                                    VideoAction(
+                                        icon = Icons.Filled.ContentCut,
+                                        label = "剪辑",
+                                        showLabel = showLabels && !scrubbing,
+                                        labelAlpha = labelAlpha,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        trimRange = 0f..1f
+                                        showTrim = true
+                                    }
+                                }
+                                VideoAction(
+                                    icon = Icons.Filled.GridView,
+                                    label = "选图",
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { onOpenMediaStrip() }
+                                VideoAction(
+                                    icon = Icons.Filled.Info,
+                                    label = "详情",
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { onShowDetails() }
+                            }
+                        }
+
+                        // Primary action bar
+                        Row(
+                            Modifier.fillMaxWidth().height(actionBarH)
+                                .animateContentSize(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (mediaItem != null) {
+                                VideoAction(
+                                    icon = Icons.Filled.PhotoCamera,
+                                    label = "截帧",
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { captureFrame() }
+                            }
+                            VideoAction(
+                                icon = if (isFavorite) Icons.Filled.Favorite
+                                else Icons.Filled.FavoriteBorder,
+                                label = "收藏",
+                                tint = if (isFavorite) Color(0xFFFF4081) else Color.White,
+                                showLabel = showLabels && !scrubbing,
+                                labelAlpha = labelAlpha,
+                                modifier = Modifier.weight(1f)
+                            ) { onFavorite() }
+                            VideoAction(
+                                icon = if (muted) Icons.Filled.VolumeOff
+                                else Icons.Filled.VolumeUp,
+                                label = "静音",
+                                tint = if (muted) Color(0xFF8AB4F8) else Color.White,
+                                showLabel = showLabels && !scrubbing,
+                                labelAlpha = labelAlpha,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                muted = !muted
+                                player.volume = if (muted) 0f else 1f
+                            }
+                            if (wide) {
+                                VideoAction(
+                                    icon = null,
+                                    label = "倍速",
+                                    textLabel = "${speed}x",
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { cycleSpeed() }
+                                SubtitleButton(Modifier.weight(1f))
+                                VideoAction(
+                                    icon = Icons.Filled.Repeat,
+                                    label = "循环",
+                                    tint = if (looping) Color(0xFF8AB4F8) else Color.White,
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    looping = !looping
+                                    player.repeatMode = if (looping) Player.REPEAT_MODE_ONE
+                                    else Player.REPEAT_MODE_OFF
+                                }
+                                if (mediaItem != null) {
+                                    VideoAction(
+                                        icon = Icons.Filled.ContentCut,
+                                        label = "剪辑",
+                                        showLabel = showLabels && !scrubbing,
+                                        labelAlpha = labelAlpha,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        trimRange = 0f..1f
+                                        showTrim = true
+                                    }
+                                }
+                                VideoAction(
+                                    icon = Icons.Filled.GridView,
+                                    label = "选图",
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { onOpenMediaStrip() }
+                            }
+                            VideoAction(
+                                icon = Icons.Filled.Share,
+                                label = "分享",
+                                showLabel = showLabels && !scrubbing,
+                                labelAlpha = labelAlpha,
+                                modifier = Modifier.weight(1f)
+                            ) { onShare() }
+                            VideoAction(
+                                icon = Icons.Filled.Delete,
+                                label = "删除",
+                                showLabel = showLabels && !scrubbing,
+                                labelAlpha = labelAlpha,
+                                modifier = Modifier.weight(1f)
+                            ) { onDelete() }
+                            VideoAction(
+                                icon = Icons.Filled.Fullscreen,
+                                label = "全屏",
+                                showLabel = showLabels && !scrubbing,
+                                labelAlpha = labelAlpha,
+                                modifier = Modifier.weight(1f)
+                            ) { onFullscreen() }
+                            if (!wide) {
+                                VideoAction(
+                                    icon = Icons.Filled.MoreVert,
+                                    label = "更多",
+                                    tint = if (showMore) Color(0xFF8AB4F8) else Color.White,
+                                    showLabel = showLabels && !scrubbing,
+                                    labelAlpha = labelAlpha,
+                                    modifier = Modifier.weight(1f)
+                                ) { showMore = !showMore }
+                            }
+                        }
                     }
                 }
-                IconButton(onClick = onFullscreen) {
-                    Icon(
-                        Icons.Filled.Fullscreen,
-                        contentDescription = "全屏",
-                        tint = Color.White
-                    )
-                }
             }
-        }
         } // AnimatedVisibility
+
 
         // Trim dialog
         if (showTrim && mediaItem != null) {
@@ -791,6 +991,53 @@ fun VideoPlayer(
 }
 
 /**
+ * One bottom-bar action: >=48dp touch target, icon (or text glyph for
+ * speed) plus an optional label that fades out while scrubbing / at large
+ * font scales so neighbours never collide.
+ */
+@Composable
+private fun VideoAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    label: String,
+    tint: Color = Color.White,
+    textLabel: String? = null,
+    showLabel: Boolean = true,
+    labelAlpha: Float = 1f,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 2.dp, vertical = 2.dp)
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(24.dp))
+        } else {
+            Text(
+                textLabel ?: label,
+                color = tint,
+                fontSize = 14.sp,
+                maxLines = 1,
+                modifier = Modifier.height(24.dp)
+            )
+        }
+        if (showLabel) {
+            Text(
+                label,
+                color = Color.White.copy(alpha = labelAlpha),
+                fontSize = 11.sp,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/**
  * Samsung Gallery-style filmstrip scrubber.
  *
  * A strip of real frame thumbnails sits at the bottom; a fixed center
@@ -814,8 +1061,13 @@ private fun FilmstripScrubber(
     val scope = rememberCoroutineScope()
     val scrollState = androidx.compose.foundation.rememberScrollState()
     val cellW = 54.dp
-    val cellH = 64.dp
     var scrubbing by remember { mutableStateOf(false) }
+    // The strip grows while scrubbing for a bigger grab target / preview.
+    val cellH by animateDpAsState(
+        targetValue = if (scrubbing) 68.dp else 56.dp,
+        animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
+        label = "scrubCellH"
+    )
     var displayTimeMs by remember { mutableLongStateOf(positionMs) }
     var lastSeekAt by remember { mutableLongStateOf(0L) }
 
@@ -868,33 +1120,35 @@ private fun FilmstripScrubber(
         }
 
         Column(Modifier.fillMaxWidth()) {
-            // Time pill (pause button + current / total), centered above strip
+            // Time pill (pause button + current / total), centered above
+            // the strip with its own reserved 40dp row — it can never sit
+            // on top of the frames. Whole pill toggles play/pause.
             Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center
+                Modifier.fillMaxWidth().height(40.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     Modifier
+                        .height(40.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(Color.Black.copy(alpha = 0.65f))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                        .clickable { onTogglePlay() }
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(
-                        onClick = onTogglePlay,
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Icon(
-                            if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (isPlaying) "暂停" else "播放",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+                    Icon(
+                        if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "暂停" else "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(
                         "${formatTime(displayTimeMs)} / ${formatTime(durationMs)}",
                         color = Color.White,
-                        fontSize = 13.sp
+                        fontSize = 13.sp,
+                        maxLines = 1
                     )
                 }
             }

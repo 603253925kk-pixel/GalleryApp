@@ -56,6 +56,8 @@ gradle assembleDebug
 
 也可以直接看本仓库的 GitHub Actions：每次 push 到 `main` 都会自动构建，APK 发布在 Releases。
 
+> **签名与版本（覆盖升级保证）**：所有构建使用同一把固定测试签名密钥（`app/keystore.b64`，构建时解码；这是调试级密钥，正式发布密钥不入库），`versionCode = 1000 + CI 运行号`、`versionName = 1.0.<运行号>` 每版自动递增。因此新版 APK 可直接覆盖升级安装，无需卸载。唯一例外：build-19 及更早版本使用临时签名，从 build-19 升到 build-20 需卸载一次，之后永久覆盖升级。后续构建不得退回临时签名。
+
 > 原生库（whisper.cpp / sherpa-onnx）按 **16 KB 页对齐**构建，适配 16 KB 页大小的设备（如 Samsung W25）。
 
 ## 🧩 技术栈

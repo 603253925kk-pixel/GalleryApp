@@ -22,6 +22,7 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -43,17 +44,25 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -81,6 +90,10 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -127,7 +140,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -418,9 +433,49 @@ fun GalleryApp() {
                             networkItem = null
                         },
                         onTrash = { item ->
-                            launchConsent(
-                                MediaRepository.trashRequest(context, listOf(item.uri), true)
-                            )
+                            if (item.uri.scheme == "content") {
+                                launchConsent(
+                                    MediaRepository.trashRequest(context, listOf(item.uri), true)
+                                )
+                            } else if (item.filePath != null) {
+                                scope.launch(Dispatchers.IO) {
+                                    val trashDir = java.io.File(
+                                        context.getExternalFilesDir(null), "trash"
+                                    ).apply { mkdirs() }
+                                    val src = java.io.File(item.filePath)
+                                    if (src.exists()) {
+                                        runCatching {
+                                            src.renameTo(java.io.File(trashDir, src.name))
+                                        }
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        reloadAll(context, { items = it }, { trashed = it })
+                                    }
+                                }
+                            }
+                        },
+                        onRestore = { item ->
+                            if (item.uri.scheme == "content") {
+                                launchConsent(
+                                    MediaRepository.trashRequest(context, listOf(item.uri), false)
+                                )
+                            } else if (item.filePath != null) {
+                                scope.launch(Dispatchers.IO) {
+                                    val trashDir = java.io.File(
+                                        context.getExternalFilesDir(null), "trash"
+                                    )
+                                    val src = java.io.File(
+                                        trashDir, java.io.File(item.filePath).name
+                                    )
+                                    val dst = java.io.File(item.filePath)
+                                    if (src.exists()) {
+                                        runCatching { src.renameTo(dst) }
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        reloadAll(context, { items = it }, { trashed = it })
+                                    }
+                                }
+                            }
                         },
                         onFavorite = { item ->
                             launchConsent(
@@ -1399,6 +1454,7 @@ private fun ViewerScreen(
     animatedScope: androidx.compose.animation.AnimatedVisibilityScope,
     onClose: () -> Unit,
     onTrash: (MediaItem) -> Unit,
+    onRestore: (MediaItem) -> Unit,
     onFavorite: (MediaItem) -> Unit,
     onMove: (MediaItem, String) -> Unit,
     onHide: (MediaItem) -> Unit,
@@ -1421,6 +1477,40 @@ private fun ViewerScreen(
     var slideshow by remember { mutableStateOf(false) }
     var dragY by remember { mutableFloatStateOf(0f) }
     var backProgress by remember { mutableFloatStateOf(0f) }
+    var showMediaStrip by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    // Screen adaptation: cover (compact portrait), inner (expanded),
+    // landscape and split-screen all derive from the current window size.
+    val config = LocalConfiguration.current
+    val landscape = config.screenWidthDp > config.screenHeightDp
+    val showLabels = LocalDensity.current.fontScale <= 1.3f && !landscape
+
+    fun deleteWithUndo(item: MediaItem) {
+        if (item.filePath == null && item.uri.scheme != "content") {
+            Toast.makeText(context, "网络视频不能删除", Toast.LENGTH_SHORT).show()
+            return
+        }
+        onTrash(item)
+        scope.launch {
+            val result = snackbarHostState.showSnackbar(
+                message = "已移到回收站",
+                actionLabel = "撤销",
+                duration = androidx.compose.material3.SnackbarDuration.Long
+            )
+            if (result == SnackbarResult.ActionPerformed) onRestore(item)
+        }
+    }
+
+    // After a delete the list shrinks: keep the pager in range, close when
+    // nothing is left.
+    LaunchedEffect(items.size) {
+        if (items.isEmpty()) {
+            onClose()
+        } else if (pagerState.currentPage >= items.size) {
+            pagerState.scrollToPage(items.size - 1)
+        }
+    }
 
     // Predictive back: shrink toward the grid while swiping; cancel restores.
     PredictiveBackHandler { progress ->
@@ -1508,7 +1598,17 @@ private fun ViewerScreen(
                             chromeVisible = chromeVisible,
                             onToggleChrome = { chromeVisible = !chromeVisible },
                             mediaItem = item,
-                            onMediaSaved = onSaved
+                            onMediaSaved = onSaved,
+                            isFavorite = item.isFavorite,
+                            onFavorite = { onFavorite(item) },
+                            onShare = {
+                                context.startActivity(
+                                    MediaOps.shareIntent(context, listOf(item))
+                                )
+                            },
+                            onDelete = { deleteWithUndo(item) },
+                            onOpenMediaStrip = { showMediaStrip = true },
+                            onShowDetails = { showDetails = true }
                         )
                     } else {
                         ZoomablePhoto(item, onTap = { chromeVisible = !chromeVisible })
@@ -1527,9 +1627,12 @@ private fun ViewerScreen(
                 spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
             ) { -it } + fadeOut()
         ) {
-            Row(
+            Box(
                 Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.45f))
-                    .padding(8.dp),
+                    .windowInsetsPadding(WindowInsets.statusBars)
+            ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onClose) {
@@ -1543,6 +1646,15 @@ private fun ViewerScreen(
                     modifier = Modifier.weight(1f)
                 )
                 if (current != null) {
+                    if (current.isVideo && items.size > 1) {
+                        IconButton(onClick = { showMediaStrip = true }) {
+                            Icon(
+                                Icons.Filled.GridView,
+                                contentDescription = "选图",
+                                tint = Color.White
+                            )
+                        }
+                    }
                     IconButton(onClick = { showDetails = true }) {
                         Icon(Icons.Filled.Info, contentDescription = "详情", tint = Color.White)
                     }
@@ -1608,11 +1720,18 @@ private fun ViewerScreen(
                     }
                 }
             }
+            }
         }
 
-        // Bottom chrome: filmstrip + action bar
+        // Bottom chrome: ONE system, content depends on media type.
+        // Photo mode: media filmstrip + action bar. Video mode: the
+        // VideoPlayer owns the bottom bar (time pill + frame scrubber +
+        // actions); stacking the photo chrome on top of it was the
+        // build-19 overlap bug. Adjacent media in video mode is reached
+        // by swiping the video or via the "选图" overlay sheet below.
+        val isVideo = current?.isVideo == true
         AnimatedVisibility(
-            visible = chromeVisible,
+            visible = chromeVisible && !isVideo,
             enter = slideInVertically(
                 spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
             ) { it } + fadeIn(),
@@ -1621,47 +1740,134 @@ private fun ViewerScreen(
             ) { it } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            Column(
+            Box(
                 Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.55f))
-                    .padding(vertical = 6.dp)
+                    .windowInsetsPadding(WindowInsets.navigationBars),
+                contentAlignment = Alignment.Center
             ) {
-                if (items.size > 1) {
-                    Filmstrip(
-                        items = items,
-                        currentIndex = pagerState.currentPage,
-                        onJump = { idx ->
-                            scope.launch { pagerState.animateScrollToPage(idx) }
-                        }
-                    )
-                }
-                if (current != null) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ViewerAction(
-                            icon = if (current.isFavorite) Icons.Filled.Favorite
-                            else Icons.Filled.FavoriteBorder,
-                            label = "收藏",
-                            tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White
-                        ) { onFavorite(current) }
-                        if (!current.isVideo) {
-                            ViewerAction(Icons.Filled.AutoAwesome, "增强") { showEditor = true }
-                            ViewerAction(Icons.Filled.Edit, "编辑") { showEditor = true }
-                        }
-                        ViewerAction(Icons.Filled.Share, "分享") {
-                            context.startActivity(MediaOps.shareIntent(context, listOf(current)))
-                        }
-                        ViewerAction(Icons.Filled.Delete, "删除") {
-                            onTrash(current)
-                            Toast.makeText(context, "已移到回收站", Toast.LENGTH_SHORT).show()
-                            onClose()
+                Column(
+                    Modifier.widthIn(max = 720.dp).fillMaxWidth()
+                        .padding(top = 6.dp, bottom = 8.dp)
+                ) {
+                    if (items.size > 1) {
+                        Filmstrip(
+                            items = items,
+                            currentIndex = pagerState.currentPage,
+                            onJump = { idx ->
+                                scope.launch { pagerState.animateScrollToPage(idx) }
+                            }
+                        )
+                    }
+                    if (current != null) {
+                        Row(
+                            Modifier.fillMaxWidth().height(64.dp)
+                                .padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ViewerAction(
+                                icon = if (current.isFavorite) Icons.Filled.Favorite
+                                else Icons.Filled.FavoriteBorder,
+                                label = "收藏",
+                                tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White,
+                                showLabel = showLabels
+                            ) { onFavorite(current) }
+                            ViewerAction(
+                                Icons.Filled.AutoAwesome, "增强", showLabel = showLabels
+                            ) { showEditor = true }
+                            ViewerAction(
+                                Icons.Filled.Edit, "编辑", showLabel = showLabels
+                            ) { showEditor = true }
+                            ViewerAction(
+                                Icons.Filled.Share, "分享", showLabel = showLabels
+                            ) {
+                                context.startActivity(
+                                    MediaOps.shareIntent(context, listOf(current))
+                                )
+                            }
+                            ViewerAction(
+                                Icons.Filled.Delete, "删除", showLabel = showLabels
+                            ) { deleteWithUndo(current) }
                         }
                     }
                 }
             }
         }
+
+        // Media-strip overlay sheet (video mode "选图"): temporary, sits
+        // above everything and never stacks with the scrubber.
+        if (showMediaStrip) {
+            BackHandler { showMediaStrip = false }
+        }
+        AnimatedVisibility(
+            visible = showMediaStrip,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it } + fadeIn(),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it } + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Box(
+                Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.9f))
+                    .windowInsetsPadding(WindowInsets.navigationBars),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier.widthIn(max = 720.dp).fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "全部媒体",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f).padding(start = 8.dp)
+                        )
+                        IconButton(onClick = { showMediaStrip = false }) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "关闭",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                    Filmstrip(
+                        items = items,
+                        currentIndex = pagerState.currentPage,
+                        onJump = { idx ->
+                            scope.launch { pagerState.animateScrollToPage(idx) }
+                            showMediaStrip = false
+                        },
+                        heightDp = 76.dp,
+                        selectedSize = 64,
+                        normalSize = 54
+                    )
+                }
+            }
+        }
+
+        // Delete-undo snackbar, parked above whichever chrome is showing.
+        val navBottom = WindowInsets.navigationBars.asPaddingValues()
+            .calculateBottomPadding()
+        val snackBottom by animateDpAsState(
+            targetValue = navBottom + when {
+                !chromeVisible -> 16.dp
+                isVideo -> 212.dp
+                else -> 140.dp
+            },
+            animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
+            label = "snackBottom"
+        )
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .padding(bottom = snackBottom, start = 16.dp, end = 16.dp)
+        )
 
         if (slideshow) {
             Text(
@@ -1774,14 +1980,22 @@ private fun ViewerAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     tint: Color = Color.White,
+    showLabel: Boolean = true,
     onClick: () -> Unit
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.clickable { onClick() }.padding(horizontal = 10.dp, vertical = 4.dp)
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 4.dp)
     ) {
         Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(24.dp))
-        Text(label, color = Color.White, fontSize = 11.sp)
+        if (showLabel) {
+            Text(label, color = Color.White, fontSize = 11.sp, maxLines = 1)
+        }
     }
 }
 
@@ -1789,7 +2003,10 @@ private fun ViewerAction(
 private fun Filmstrip(
     items: List<MediaItem>,
     currentIndex: Int,
-    onJump: (Int) -> Unit
+    onJump: (Int) -> Unit,
+    heightDp: androidx.compose.ui.unit.Dp = 58.dp,
+    selectedSize: Int = 52,
+    normalSize: Int = 42
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
@@ -1803,7 +2020,7 @@ private fun Filmstrip(
     }
     LazyRow(
         state = listState,
-        modifier = Modifier.fillMaxWidth().height(58.dp),
+        modifier = Modifier.fillMaxWidth().height(heightDp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1815,7 +2032,7 @@ private fun Filmstrip(
             }
             val selected = idx == currentIndex
             val size by animateFloatAsState(
-                targetValue = if (selected) 52f else 42f,
+                targetValue = if (selected) selectedSize.toFloat() else normalSize.toFloat(),
                 animationSpec = spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMedium),
                 label = "filmstripSize"
             )

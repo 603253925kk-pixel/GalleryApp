@@ -27,12 +27,41 @@ android {
         applicationId = "com.cjy.gallery"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        // versionCode strictly increases with every CI build so new APKs
+        // always install as upgrades over the previous build.
+        val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+        versionCode = 1000 + ciRun
+        versionName = "1.0.$ciRun"
+    }
+
+    // Stable signing for test builds: one persistent keystore (committed as
+    // base64 text in app/keystore.b64, decoded here at configuration time)
+    // signs every build, so upgrades install in place instead of forcing
+    // an uninstall. This is a debug-grade key with the conventional
+    // "android" password; the formal release key stays private/offline.
+    signingConfigs {
+        create("stable") {
+            val ksFile = layout.buildDirectory.file("stable-debug.keystore").get().asFile
+            if (!ksFile.exists()) {
+                ksFile.parentFile.mkdirs()
+                ksFile.writeBytes(
+                    java.util.Base64.getMimeDecoder()
+                        .decode(file("keystore.b64").readText())
+                )
+            }
+            storeFile = ksFile
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("stable")
+        }
         release {
+            signingConfig = signingConfigs.getByName("stable")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
