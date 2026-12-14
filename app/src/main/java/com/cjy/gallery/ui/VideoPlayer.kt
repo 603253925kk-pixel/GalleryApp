@@ -6,9 +6,11 @@ import android.net.Uri
 import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -66,7 +68,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -93,7 +99,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -170,7 +175,11 @@ fun VideoPlayer(
     var isPlaying by remember { mutableStateOf(autoPlay) }
     var playerError by remember { mutableStateOf<String?>(null) }
     var durationMs by remember { mutableLongStateOf(0L) }
-    var positionMs by remember { mutableLongStateOf(0L) }
+    // Playback position lives in a stable holder updated every display
+    // frame. Only leaf readers (strip offset, time pill, subtitle cue via
+    // derivedStateOf) subscribe to it, so the chrome does not recompose
+    // per frame.
+    val positionState = remember { mutableLongStateOf(0L) }
     var muted by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(1f) }
     var looping by remember { mutableStateOf(false) }
@@ -337,14 +346,16 @@ fun VideoPlayer(
         player.playWhenReady = autoPlay
     }
 
-    // Position ticker
+    // Frame-clock position loop: the filmstrip glides continuously, so
+    // position must advance every display frame, not in 200ms steps.
     LaunchedEffect(player, scrubbing) {
         while (true) {
-            if (!scrubbing) {
-                positionMs = player.currentPosition.coerceAtLeast(0)
+            withFrameMillis {
+                if (!scrubbing) {
+                    positionState.longValue = player.currentPosition.coerceAtLeast(0)
+                }
                 if (durationMs <= 0) durationMs = player.duration.coerceAtLeast(0)
             }
-            delay(200)
         }
     }
 
@@ -359,11 +370,36 @@ fun VideoPlayer(
         }
     }
 
-    // Nearest extracted frame shown in the main view while scrubbing
-    val scrubFrame: Bitmap? = if (scrubbing && filmFrames.isNotEmpty() && durationMs > 0) {
-        val idx = ((scrubTimeMs.toFloat() / durationMs) * (filmFrames.size - 1))
-            .roundToInt().coerceIn(0, filmFrames.size - 1)
-        filmFrames[idx] ?: filmFrames.firstOrNull { it != null }
+    // Fine frames: 1s-spaced extraction in a ±30s window around the
+    // playhead, so long videos (coarse strip = ~10s/cell) still scrub
+    // with per-second preview precision. Window reloads when the
+    // playhead crosses into a new 15s bucket.
+    var fineFrames by remember { mutableStateOf<Map<Int, Bitmap>>(emptyMap()) }
+    val fineBucket by remember {
+        derivedStateOf {
+            ((if (scrubbing) scrubTimeMs else positionState.longValue) / 15_000L).toInt()
+        }
+    }
+    LaunchedEffect(fineBucket, durationMs, uri) {
+        if (durationMs > 0) {
+            val center = if (scrubbing) scrubTimeMs else positionState.longValue
+            loadFineWindow(context, uri, headers, cacheKey, durationMs, center) { loaded ->
+                fineFrames = (fineFrames + loaded).filterKeys {
+                    kotlin.math.abs(it * 1000L - center) <= 90_000L
+                }
+            }
+        }
+    }
+
+    // Nearest extracted frame shown in the main view while scrubbing:
+    // fine (1s) frame when available, else the coarse strip frame.
+    val scrubFrame: Bitmap? = if (scrubbing && durationMs > 0) {
+        fineFrames[(scrubTimeMs / 1000).toInt()]
+            ?: if (filmFrames.isNotEmpty()) {
+                val idx = ((scrubTimeMs.toFloat() / durationMs) * (filmFrames.size - 1))
+                    .roundToInt().coerceIn(0, filmFrames.size - 1)
+                filmFrames[idx] ?: filmFrames.firstOrNull { it != null }
+            } else null
     } else null
 
     Box(modifier.background(Color.Black)) {
@@ -472,8 +508,14 @@ fun VideoPlayer(
             label = "subBottom"
         )
         val activeCues = subtitleTracks.getOrNull(activeTrack)?.second
-        val currentCue = activeCues?.firstOrNull {
-            positionMs in it.startMs..it.endMs
+        // derivedStateOf: the cue lookup re-runs per frame internally but
+        // only invalidates readers when the cue itself changes.
+        val currentCue by remember(activeCues) {
+            derivedStateOf {
+                activeCues?.firstOrNull {
+                    positionState.longValue in it.startMs..it.endMs
+                }
+            }
         }
         if (currentCue != null) {
             Column(
@@ -726,7 +768,7 @@ fun VideoPlayer(
                         FilmstripScrubber(
                             frames = filmFrames,
                             durationMs = durationMs,
-                            positionMs = positionMs,
+                            positionState = positionState,
                             isPlaying = isPlaying,
                             onScrubStart = {
                                 wasPlayingBeforeScrub = player.isPlaying
@@ -1042,15 +1084,18 @@ private fun VideoAction(
  *
  * A strip of real frame thumbnails sits at the bottom; a fixed center
  * playhead marks the position. Dragging moves the strip under the playhead
- * and the main view follows live. During playback the strip auto-scrolls.
- * A time pill above the strip center shows "current / total" with the
- * pause/play button inside.
+ * and the main view follows live. During playback the strip glides
+ * continuously: its offset is driven from the player position every
+ * display frame (fractional cell offsets via LazyListState.scrollToItem),
+ * never in per-index or per-tick steps. A time pill above the strip center
+ * shows "current / total" with the pause/play button inside; the pill
+ * text recomposes only when the displayed second changes.
  */
 @Composable
 private fun FilmstripScrubber(
     frames: List<Bitmap?>,
     durationMs: Long,
-    positionMs: Long,
+    positionState: State<Long>,
     isPlaying: Boolean,
     onScrubStart: () -> Unit,
     onScrub: (Long) -> Unit,
@@ -1059,62 +1104,96 @@ private fun FilmstripScrubber(
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val scrollState = androidx.compose.foundation.rememberScrollState()
+    val listState = rememberLazyListState()
     val cellW = 54.dp
+    val spacing = 2.dp
     var scrubbing by remember { mutableStateOf(false) }
+    var dragEnded by remember { mutableStateOf(false) }
     // The strip grows while scrubbing for a bigger grab target / preview.
     val cellH by animateDpAsState(
         targetValue = if (scrubbing) 68.dp else 56.dp,
         animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
         label = "scrubCellH"
     )
-    var displayTimeMs by remember { mutableLongStateOf(positionMs) }
+    val displayTimeState = remember { mutableLongStateOf(positionState.value) }
     var lastSeekAt by remember { mutableLongStateOf(0L) }
 
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val viewportW = maxWidth
-        val cellWPx = with(density) { cellW.toPx() }
+        val cellPx = with(density) { (cellW + spacing).toPx() }
         val count = frames.size.coerceAtLeast(1)
-        val maxScrollPx = ((count - 1) * cellWPx).coerceAtLeast(1f)
+        val totalPx = ((count - 1) * cellPx).coerceAtLeast(1f)
         val sidePad = ((viewportW - cellW) / 2).coerceAtLeast(0.dp)
 
-        fun timeForScroll(scrollPx: Int): Long =
+        fun timeForPx(px: Float): Long =
             if (durationMs <= 0) 0L
-            else (durationMs * (scrollPx / maxScrollPx)).toLong().coerceIn(0, durationMs)
+            else (durationMs * (px / totalPx)).toLong().coerceIn(0, durationMs)
 
-        fun scrollForTime(t: Long): Int =
-            if (durationMs <= 0) 0
-            else (maxScrollPx * t / durationMs).roundToInt()
+        fun currentPx(): Float =
+            listState.firstVisibleItemIndex * cellPx +
+                listState.firstVisibleItemScrollOffset
 
-        // Track scroll position: user drag => scrub; programmatic => ignore
-        LaunchedEffect(scrollState.value) {
-            if (scrollState.isScrollInProgress) {
-                if (!scrubbing) {
-                    scrubbing = true
-                    onScrubStart()
-                }
-                val t = timeForScroll(scrollState.value)
-                displayTimeMs = t
-                val now = System.currentTimeMillis()
-                if (now - lastSeekAt >= 80) {
-                    lastSeekAt = now
-                    onScrub(t)
+        // User drags only (DragInteraction distinguishes them from the
+        // programmatic per-frame glide below).
+        LaunchedEffect(listState) {
+            listState.interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is DragInteraction.Start -> {
+                        dragEnded = false
+                        if (!scrubbing) {
+                            scrubbing = true
+                            onScrubStart()
+                        }
+                    }
+                    is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                        dragEnded = true
+                    }
                 }
             }
         }
-        LaunchedEffect(scrollState.isScrollInProgress) {
-            if (!scrollState.isScrollInProgress && scrubbing) {
-                scrubbing = false
-                onScrubEnd(timeForScroll(scrollState.value))
+        // Scrub ends once the fling settles after the finger lifts.
+        LaunchedEffect(listState) {
+            snapshotFlow { listState.isScrollInProgress }.collect { inProgress ->
+                if (!inProgress && scrubbing && dragEnded) {
+                    scrubbing = false
+                    dragEnded = false
+                    onScrubEnd(timeForPx(currentPx()))
+                }
             }
         }
-        // Auto-scroll during playback
-        LaunchedEffect(positionMs, scrubbing) {
-            if (!scrubbing && !scrollState.isScrollInProgress && durationMs > 0) {
-                displayTimeMs = positionMs
-                val target = scrollForTime(positionMs)
-                if (kotlin.math.abs(scrollState.value - target) > 2) {
-                    scrollState.scrollTo(target)
+        // While scrubbing: strip position -> time. The strip itself moves
+        // with the finger unthrottled; only player seeks are throttled.
+        LaunchedEffect(listState, durationMs, count) {
+            snapshotFlow {
+                listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            }.collect { (idx, off) ->
+                if (scrubbing) {
+                    val t = timeForPx(idx * cellPx + off)
+                    displayTimeState.longValue = t
+                    val now = System.currentTimeMillis()
+                    if (now - lastSeekAt >= 80) {
+                        lastSeekAt = now
+                        onScrub(t)
+                    }
+                }
+            }
+        }
+        // Playback glide: every display frame, position the strip at the
+        // fractional pixel offset for the current playback time. No
+        // animation, no steps — the strip moves a fraction of a pixel
+        // per frame at 120Hz.
+        LaunchedEffect(durationMs, count) {
+            while (true) {
+                withFrameMillis { }
+                if (!scrubbing && !listState.isScrollInProgress &&
+                    durationMs > 0 && count > 1
+                ) {
+                    val pos = positionState.value.coerceIn(0, durationMs)
+                    displayTimeState.longValue = pos
+                    val px = totalPx * pos / durationMs
+                    val idx = (px / cellPx).toInt().coerceIn(0, count - 1)
+                    val off = (px - idx * cellPx).roundToInt()
+                    listState.scrollToItem(idx, off)
                 }
             }
         }
@@ -1122,7 +1201,12 @@ private fun FilmstripScrubber(
         Column(Modifier.fillMaxWidth()) {
             // Time pill (pause button + current / total), centered above
             // the strip with its own reserved 40dp row — it can never sit
-            // on top of the frames. Whole pill toggles play/pause.
+            // on top of the frames. Whole pill toggles play/pause. The
+            // text reads a per-second derived state, so it recomposes
+            // once per second, not per frame.
+            val pillSec by remember {
+                derivedStateOf { displayTimeState.longValue / 1000 }
+            }
             Row(
                 Modifier.fillMaxWidth().height(40.dp),
                 horizontalArrangement = Arrangement.Center,
@@ -1145,7 +1229,7 @@ private fun FilmstripScrubber(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        "${formatTime(displayTimeMs)} / ${formatTime(durationMs)}",
+                        "${formatTime(pillSec * 1000)} / ${formatTime(durationMs)}",
                         color = Color.White,
                         fontSize = 13.sp,
                         maxLines = 1
@@ -1155,17 +1239,18 @@ private fun FilmstripScrubber(
             Spacer(Modifier.height(6.dp))
 
             Box(Modifier.fillMaxWidth().height(cellH + 8.dp)) {
-                Row(
-                    Modifier
-                        .fillMaxSize()
-                        .horizontalScroll(scrollState)
-                        .padding(horizontal = sidePad),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                LazyRow(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        horizontal = sidePad
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(spacing),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (frames.isEmpty()) {
                         // Placeholder cells while frames extract
-                        repeat(12) {
+                        items(12) {
                             Box(
                                 Modifier.size(cellW, cellH)
                                     .clip(RoundedCornerShape(4.dp))
@@ -1173,7 +1258,8 @@ private fun FilmstripScrubber(
                             )
                         }
                     } else {
-                        frames.forEachIndexed { idx, bmp ->
+                        items(frames.size) { idx ->
+                            val bmp = frames[idx]
                             Box(
                                 Modifier.size(cellW, cellH)
                                     .clip(RoundedCornerShape(4.dp))
@@ -1181,9 +1267,10 @@ private fun FilmstripScrubber(
                                     .pointerInput(idx) {
                                         detectTapGestures {
                                             scope.launch {
-                                                scrollState.animateScrollTo(
-                                                    (idx * cellWPx).roundToInt()
-                                                )
+                                                scrubbing = true
+                                                listState.animateScrollToItem(idx)
+                                                scrubbing = false
+                                                onScrubEnd(timeForPx(idx * cellPx))
                                             }
                                         }
                                     }
@@ -1297,11 +1384,88 @@ private suspend fun loadFilmstrip(
                             bmp.compress(Bitmap.CompressFormat.JPEG, 75, it)
                         }
                     }
-                    onUpdate(frames.toList())
+                    // Batch UI updates: emitting per frame recomposes the
+                    // strip ~100 times during extraction.
+                    if (i % 6 == 5) onUpdate(frames.toList())
                 }
             }
         } catch (e: Exception) {
             // Filmstrip is best-effort; playback works without it
+        } finally {
+            runCatching { retriever.release() }
+        }
+        onUpdate(frames.toList())
+    }
+}
+
+/**
+ * Extract 1s-spaced fine frames in a ±30s window around [centerMs] for
+ * precise scrub previews on long videos. Disk-cached per second under
+ * cacheDir/finefilm/<keyHash>/s<sec>.jpg; results are emitted in batches
+ * keyed by whole second. Best-effort: failures leave the coarse strip
+ * preview in place.
+ */
+private suspend fun loadFineWindow(
+    context: android.content.Context,
+    uri: Uri,
+    headers: Map<String, String>,
+    cacheKey: String,
+    durationMs: Long,
+    centerMs: Long,
+    onLoaded: (Map<Int, Bitmap>) -> Unit
+) {
+    val centerSec = (centerMs / 1000).toInt()
+    val maxSec = (durationMs / 1000).toInt()
+    val from = (centerSec - 30).coerceAtLeast(0)
+    val to = (centerSec + 30).coerceAtMost(maxSec)
+    if (to < from) return
+    withContext(Dispatchers.IO) {
+        val dir = java.io.File(
+            context.cacheDir,
+            "finefilm/${cacheKey.hashCode().toString(16)}"
+        ).apply { mkdirs() }
+        val result = mutableMapOf<Int, Bitmap>()
+        for (s in from..to) {
+            val f = java.io.File(dir, "s$s.jpg")
+            if (f.exists() && f.length() > 0) {
+                android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                    ?.let { result[s] = it }
+            }
+        }
+        if (result.isNotEmpty()) onLoaded(result.toMap())
+        val missing = (from..to).filter { it !in result }
+        if (missing.isEmpty()) return@withContext
+
+        val retriever = MediaMetadataRetriever()
+        try {
+            if (uri.scheme == "http" || uri.scheme == "https") {
+                retriever.setDataSource(uri.toString(), headers)
+            } else {
+                retriever.setDataSource(context, uri)
+            }
+            for (s in missing) {
+                val bmp = try {
+                    retriever.getScaledFrameAtTime(
+                        s * 1_000_000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        480, 480
+                    )
+                } catch (e: Exception) {
+                    null
+                }
+                if (bmp != null) {
+                    result[s] = bmp
+                    runCatching {
+                        java.io.FileOutputStream(java.io.File(dir, "s$s.jpg")).use {
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 80, it)
+                        }
+                    }
+                    if (result.size % 10 == 0) onLoaded(result.toMap())
+                }
+            }
+            onLoaded(result.toMap())
+        } catch (e: Exception) {
+            // Fine frames are best-effort
         } finally {
             runCatching { retriever.release() }
         }
