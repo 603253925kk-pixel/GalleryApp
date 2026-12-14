@@ -16,8 +16,12 @@ plugins {
 
 android {
     namespace = "com.cjy.gallery"
-    // Material3 1.5.0 (BOM 2026.12.00) requires compileSdk 37 + AGP >= 9.1.0.
-    compileSdk = 37
+    // Material3 1.5.0 (BOM 2026.12.00) requires compileSdk 37.1+ (Compose 1.13.1 AAR metadata).
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.cjy.gallery"
