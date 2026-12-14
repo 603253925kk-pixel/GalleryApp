@@ -319,7 +319,7 @@ object DriveClient {
     /**
      * Resumable upload for large files: 8MB chunks, session URI persisted
      * in CloudStore so an interrupted upload resumes after process death
-     * (status query via Content-Range bytes */total).
+     * (status query via a Content-Range probe).
      */
     suspend fun uploadResumable(
         context: Context,
