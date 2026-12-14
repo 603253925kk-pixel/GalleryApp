@@ -685,7 +685,9 @@ fun VideoPlayer(
                 }
             }
         }
-        if (currentCue != null) {
+        // Local capture: smart cast does not apply to delegated properties.
+        val cue = currentCue
+        if (cue != null) {
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -694,11 +696,11 @@ fun VideoPlayer(
             ) {
                 val lines = when (subtitleMode) {
                     com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL ->
-                        listOf(currentCue.text)
+                        listOf(cue.text)
                     com.cjy.gallery.subtitle.SubtitleMode.CHINESE ->
-                        listOf(currentCue.translated ?: currentCue.text)
+                        listOf(cue.translated ?: cue.text)
                     com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL ->
-                        listOfNotNull(currentCue.translated, currentCue.text)
+                        listOfNotNull(cue.translated, cue.text)
                 }
                 lines.forEach { line ->
                     Text(
