@@ -89,6 +89,7 @@ fun CloudTab() {
     var browsing by remember { mutableStateOf<CloudProvider?>(null) }
 
     if (browsing != null) {
+        androidx.activity.compose.BackHandler { browsing = null }
         CloudBrowser(
             provider = browsing!!,
             onExit = { browsing = null }
@@ -364,6 +365,7 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
     val mediaItems = items.filter { !it.isFolder }
 
     if (viewerIndex >= 0) {
+        androidx.activity.compose.BackHandler { viewerIndex = -1 }
         CloudViewer(
             provider = provider,
             items = mediaItems,
@@ -371,6 +373,21 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
             onClose = { viewerIndex = -1 }
         )
         return
+    }
+
+    // System back: up one folder level, then exit the browser
+    androidx.activity.compose.BackHandler {
+        when (provider) {
+            CloudProvider.BAIDU -> {
+                if (baiduPath == "/") onExit()
+                else baiduPath = baiduPath.trimEnd('/').substringBeforeLast('/', "")
+                    .ifEmpty { "/" }
+            }
+            CloudProvider.DRIVE -> {
+                if (driveStack.size <= 1) onExit()
+                else driveStack = driveStack.dropLast(1)
+            }
+        }
     }
 
     Column(Modifier.fillMaxSize()) {

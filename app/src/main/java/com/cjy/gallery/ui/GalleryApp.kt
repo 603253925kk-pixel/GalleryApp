@@ -10,14 +10,37 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Size
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,34 +50,52 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items as rowItems
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestoreFromTrash
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -62,6 +103,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -87,24 +129,41 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import com.cjy.gallery.data.GalleryPrefs
+import com.cjy.gallery.data.GroupMode
 import com.cjy.gallery.data.MediaItem
+import com.cjy.gallery.data.MediaOps
 import com.cjy.gallery.data.MediaRepository
+import com.cjy.gallery.data.SortMode
+import com.cjy.gallery.data.ThemeMode
+import com.cjy.gallery.data.ThumbLoader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private enum class Tab { PHOTOS, ALBUMS, ORGANIZE, CLOUD, TRASH }
 
+private enum class TypeFilter { ALL, PHOTOS, VIDEOS, GIF, SCREENSHOTS, FAVORITES }
+
+private enum class CollectionKind { FAVORITES, SCREENSHOTS, DOWNLOADS, VIDEOS, GIF, LARGE }
+
 private enum class OrganizeFilter { ALL, SCREENSHOTS, VIDEOS, PHOTOS }
 
-@OptIn(ExperimentalMaterial3Api::class, androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(
+    ExperimentalMaterial3Api::class,
+    androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class,
+    ExperimentalSharedTransitionApi::class
+)
 @Composable
 fun GalleryApp() {
     val context = LocalContext.current
@@ -124,10 +183,28 @@ fun GalleryApp() {
     var scannedCount by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
     var showDuplicates by remember { mutableStateOf(false) }
+    var showHidden by remember { mutableStateOf(false) }
     var networkItem by remember { mutableStateOf<MediaItem?>(null) }
     var tab by remember { mutableStateOf(Tab.PHOTOS) }
     var viewerIndex by remember { mutableIntStateOf(-1) }
+    var viewerItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var albumFilter by remember { mutableStateOf<Long?>(null) }
+    var albumPathFilter by remember { mutableStateOf<String?>(null) }
+    var collectionFilter by remember { mutableStateOf<CollectionKind?>(null) }
+    // Grid / search / selection
+    var gridColumns by remember { mutableIntStateOf(GalleryPrefs.gridColumns(context)) }
+    var sortMode by remember { mutableStateOf(GalleryPrefs.sortMode(context)) }
+    var groupMode by remember { mutableStateOf(GalleryPrefs.groupMode(context)) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var typeFilter by remember { mutableStateOf(TypeFilter.ALL) }
+    var selection by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    val selectionMode = selection.isNotEmpty()
+    var themeMode by remember { mutableStateOf(GalleryPrefs.themeMode(context)) }
+    var dynamicColor by remember { mutableStateOf(GalleryPrefs.dynamicColor(context)) }
+    var showCreateAlbum by remember { mutableStateOf(false) }
+    var sortMenuOpen by remember { mutableStateOf(false) }
+    var albumMenuTarget by remember { mutableStateOf<com.cjy.gallery.data.Album?>(null) }
     var organizeFilter by remember { mutableStateOf(OrganizeFilter.ALL) }
     var organizeAlbum by remember { mutableStateOf<Long?>(null) }
     var organizeMonth by remember { mutableStateOf<String?>(null) }
@@ -192,16 +269,33 @@ fun GalleryApp() {
             loading = true
             reloadAll(context, { items = it }, { trashed = it })
             loading = false
+            // Purge app file-trash older than retention; warm thumbnail cache
+            withContext(Dispatchers.IO) {
+                val retentionMs = GalleryPrefs.trashRetentionDays(context) * 86_400_000L
+                val trashDir = java.io.File(context.getExternalFilesDir(null), "trash")
+                trashDir.listFiles()?.forEach { f ->
+                    if (System.currentTimeMillis() - f.lastModified() > retentionMs) f.delete()
+                }
+            }
+            ThumbLoader.prefetch(context, items)
             if (!MediaRepository.canManageMedia(context)) showManageMediaTip = true
             if (GallerySettings.autoScan(context)) runFolderScan()
         }
     }
 
-    // Material 3 Expressive: dynamic color (Material You) dark scheme, matte tonal surfaces
-    val colorScheme = if (Build.VERSION.SDK_INT >= 31) {
-        androidx.compose.material3.dynamicDarkColorScheme(context)
-    } else {
-        androidx.compose.material3.darkColorScheme()
+    // Material 3 Expressive: theme from settings (system/light/dark + dynamic color)
+    val darkTheme = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+    val colorScheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= 31 && darkTheme ->
+            androidx.compose.material3.dynamicDarkColorScheme(context)
+        dynamicColor && Build.VERSION.SDK_INT >= 31 ->
+            androidx.compose.material3.dynamicLightColorScheme(context)
+        darkTheme -> androidx.compose.material3.darkColorScheme()
+        else -> androidx.compose.material3.lightColorScheme()
     }
     MaterialTheme(colorScheme = colorScheme) {
         if (!hasPermission) {
@@ -217,8 +311,14 @@ fun GalleryApp() {
         }
 
         if (showSettings) {
+            BackHandler { showSettings = false }
             SettingsScreen(
                 onClose = { showSettings = false },
+                onThemeChanged = {
+                    themeMode = GalleryPrefs.themeMode(context)
+                    dynamicColor = GalleryPrefs.dynamicColor(context)
+                    gridColumns = GalleryPrefs.gridColumns(context)
+                },
                 onRescan = {
                     showSettings = false
                     scope.launch {
@@ -239,6 +339,7 @@ fun GalleryApp() {
         }
 
         if (showDuplicates) {
+            BackHandler { showDuplicates = false }
             DuplicatesScreen(
                 items = items,
                 onClose = { showDuplicates = false },
@@ -275,83 +376,273 @@ fun GalleryApp() {
             return@MaterialTheme
         }
 
-        networkItem?.let { net ->
-            ViewerScreen(
-                items = listOf(net),
-                startIndex = 0,
-                onClose = { networkItem = null },
-                onTrash = { networkItem = null },
-                onFavorite = {}
-            )
-            return@MaterialTheme
-        }
-
-        if (viewerIndex >= 0) {
-            ViewerScreen(
-                items = items,
-                startIndex = viewerIndex,
-                onClose = { viewerIndex = -1 },
-                onTrash = { item ->
-                    launchConsent(MediaRepository.trashRequest(context, listOf(item.uri), true))
-                },
-                onFavorite = { item ->
-                    launchConsent(
-                        MediaRepository.favoriteRequest(
-                            context, listOf(item.uri), !item.isFavorite
-                        )
-                    )
+        if (showHidden) {
+            BackHandler { showHidden = false }
+            HiddenAlbumScreen(
+                onClose = { showHidden = false },
+                onRestored = {
+                    scope.launch { reloadAll(context, { items = it }, { trashed = it }) }
                 }
             )
             return@MaterialTheme
         }
 
+        // Back from a non-home tab returns to Photos instead of exiting
+        BackHandler(enabled = tab != Tab.PHOTOS && viewerIndex < 0 && networkItem == null) {
+            tab = Tab.PHOTOS
+            albumFilter = null
+            albumPathFilter = null
+            collectionFilter = null
+        }
+        BackHandler(enabled = selectionMode) { selection = emptySet() }
+
+        SharedTransitionLayout {
+            val viewerOpen = viewerIndex >= 0 || networkItem != null
+            AnimatedContent(
+                targetState = viewerOpen,
+                transitionSpec = {
+                    fadeIn(tween(240)) togetherWith fadeOut(tween(240))
+                },
+                label = "viewerTransition"
+            ) { open ->
+                if (open) {
+                    val vItems = networkItem?.let { listOf(it) } ?: viewerItems
+                    val vStart = if (networkItem != null) 0 else viewerIndex
+                    ViewerScreen(
+                        items = vItems,
+                        startIndex = vStart,
+                        sharedScope = this@SharedTransitionLayout,
+                        animatedScope = this@AnimatedContent,
+                        onClose = {
+                            viewerIndex = -1
+                            networkItem = null
+                        },
+                        onTrash = { item ->
+                            launchConsent(
+                                MediaRepository.trashRequest(context, listOf(item.uri), true)
+                            )
+                        },
+                        onFavorite = { item ->
+                            launchConsent(
+                                MediaRepository.favoriteRequest(
+                                    context, listOf(item.uri), !item.isFavorite
+                                )
+                            )
+                        },
+                        onMove = { item, path ->
+                            launchConsent(
+                                MediaRepository.moveToAlbum(context, listOf(item.uri), path)
+                            )
+                        },
+                        onHide = { item ->
+                            scope.launch {
+                                if (com.cjy.gallery.data.HiddenStore.hide(context, item)) {
+                                    launchConsent(
+                                        MediaRepository.deleteRequest(context, listOf(item.uri))
+                                    )
+                                    viewerIndex = -1
+                                    Toast.makeText(context, "已移入隐藏相册", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "隐藏失败", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        onSaved = {
+                            scope.launch { reloadAll(context, { items = it }, { trashed = it }) }
+                        },
+                        albums = MediaRepository.albumsOf(items).map { it.name to it.relativePath } +
+                            GalleryPrefs.customAlbums(context).map { it.name to it.relativePath }
+                    )
+                } else {
         Scaffold(
             topBar = {
-                TopAppBar(
-                    title = {
-                        Text(
-                            when (tab) {
-                                Tab.PHOTOS -> "照片"
-                                Tab.ALBUMS -> "相册"
-                                Tab.ORGANIZE -> "整理"
-                                Tab.CLOUD -> "云盘"
-                                Tab.TRASH -> "回收站"
+                Column {
+                    if (selectionMode) {
+                        TopAppBar(
+                            title = { Text("已选 ${selection.size} 项") },
+                            navigationIcon = {
+                                IconButton(onClick = { selection = emptySet() }) {
+                                    Icon(Icons.Filled.Close, contentDescription = "取消选择")
+                                }
+                            },
+                            actions = {
+                                val selectedItems = items.filter { it.id in selection }
+                                TextButton(onClick = {
+                                    selection = items.map { it.id }.toSet()
+                                }) { Text("全选") }
+                                IconButton(onClick = {
+                                    context.startActivity(
+                                        MediaOps.shareIntent(context, selectedItems)
+                                    )
+                                }) {
+                                    Icon(Icons.Filled.Share, contentDescription = "分享")
+                                }
+                                IconButton(onClick = {
+                                    launchConsent(
+                                        MediaRepository.favoriteRequest(
+                                            context, selectedItems.map { it.uri }, true
+                                        )
+                                    )
+                                    selection = emptySet()
+                                }) {
+                                    Icon(Icons.Filled.Favorite, contentDescription = "收藏")
+                                }
+                                IconButton(onClick = {
+                                    launchConsent(
+                                        MediaRepository.trashRequest(
+                                            context, selectedItems.map { it.uri }, true
+                                        )
+                                    )
+                                    selection = emptySet()
+                                }) {
+                                    Icon(Icons.Filled.Delete, contentDescription = "删除")
+                                }
                             }
                         )
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color.Black,
-                        titleContentColor = Color.White
-                    ),
-                    actions = {
-                        if (scanning) {
-                            Text(
-                                "正在扫描… $scannedCount",
-                                color = Color.Gray, fontSize = 12.sp
+                    } else {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    when {
+                                        collectionFilter != null -> collectionLabel(collectionFilter!!)
+                                        albumPathFilter != null ->
+                                            GalleryPrefs.customAlbums(context)
+                                                .firstOrNull { it.relativePath == albumPathFilter }?.name
+                                                ?: "相册"
+                                        albumFilter != null ->
+                                            MediaRepository.albumsOf(items)
+                                                .firstOrNull { it.bucketId == albumFilter }?.name ?: "相册"
+                                        else -> when (tab) {
+                                            Tab.PHOTOS -> "照片"
+                                            Tab.ALBUMS -> "相册"
+                                            Tab.ORGANIZE -> "整理"
+                                            Tab.CLOUD -> "云盘"
+                                            Tab.TRASH -> "回收站"
+                                        }
+                                    }
+                                )
+                            },
+                            navigationIcon = {
+                                if (albumFilter != null || albumPathFilter != null ||
+                                    collectionFilter != null
+                                ) {
+                                    IconButton(onClick = {
+                                        albumFilter = null
+                                        albumPathFilter = null
+                                        collectionFilter = null
+                                        tab = Tab.ALBUMS
+                                    }) {
+                                        Icon(Icons.Filled.ArrowBack, contentDescription = "返回")
+                                    }
+                                }
+                            },
+                            actions = {
+                                if (scanning) {
+                                    Text("正在扫描… $scannedCount", fontSize = 12.sp)
+                                }
+                                if (tab == Tab.PHOTOS) {
+                                    IconButton(onClick = { searchOpen = !searchOpen }) {
+                                        Icon(Icons.Filled.Search, contentDescription = "搜索")
+                                    }
+                                    Box {
+                                        IconButton(onClick = { sortMenuOpen = true }) {
+                                            Icon(Icons.Filled.Sort, contentDescription = "排序")
+                                        }
+                                        DropdownMenu(
+                                            expanded = sortMenuOpen,
+                                            onDismissRequest = { sortMenuOpen = false }
+                                        ) {
+                                            listOf(
+                                                SortMode.DATE_NEW to "日期（新到旧）",
+                                                SortMode.DATE_OLD to "日期（旧到新）",
+                                                SortMode.NAME to "名称",
+                                                SortMode.SIZE to "大小"
+                                            ).forEach { (m, label) ->
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(if (sortMode == m) "✓ $label" else label)
+                                                    },
+                                                    onClick = {
+                                                        sortMode = m
+                                                        GalleryPrefs.setSortMode(context, m)
+                                                        sortMenuOpen = false
+                                                    }
+                                                )
+                                            }
+                                            androidx.compose.material3.HorizontalDivider()
+                                            listOf(
+                                                GroupMode.DAY to "按天分组",
+                                                GroupMode.MONTH to "按月分组",
+                                                GroupMode.NONE to "不分组"
+                                            ).forEach { (g, label) ->
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(if (groupMode == g) "✓ $label" else label)
+                                                    },
+                                                    onClick = {
+                                                        groupMode = g
+                                                        GalleryPrefs.setGroupMode(context, g)
+                                                        sortMenuOpen = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (tab == Tab.ALBUMS) {
+                                    IconButton(onClick = { showCreateAlbum = true }) {
+                                        Icon(Icons.Filled.Add, contentDescription = "新建相册")
+                                    }
+                                }
+                                IconButton(onClick = { showDuplicates = true }) {
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = "重复项")
+                                }
+                                IconButton(onClick = { showSettings = true }) {
+                                    Icon(Icons.Filled.Settings, contentDescription = "设置")
+                                }
+                            }
+                        )
+                    }
+                    AnimatedVisibility(visible = searchOpen && tab == Tab.PHOTOS) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text("搜索文件名…") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
                             )
-                        }
-                        IconButton(onClick = { showDuplicates = true }) {
-                            Icon(
-                                Icons.Filled.ContentCopy,
-                                contentDescription = "重复项",
-                                tint = Color.White
-                            )
-                        }
-                        IconButton(onClick = { showSettings = true }) {
-                            Icon(
-                                Icons.Filled.Settings,
-                                contentDescription = "设置",
-                                tint = Color.White
-                            )
+                            Spacer(Modifier.height(6.dp))
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                rowItems(
+                                    listOf(
+                                        TypeFilter.ALL to "全部",
+                                        TypeFilter.PHOTOS to "照片",
+                                        TypeFilter.VIDEOS to "视频",
+                                        TypeFilter.GIF to "GIF",
+                                        TypeFilter.SCREENSHOTS to "截图",
+                                        TypeFilter.FAVORITES to "收藏"
+                                    )
+                                ) { (f, label) ->
+                                    FilterChip(
+                                        selected = typeFilter == f,
+                                        onClick = { typeFilter = f },
+                                        label = { Text(label) }
+                                    )
+                                }
+                            }
                         }
                     }
-                )
+                }
             },
             bottomBar = {
-                NavigationBar(containerColor = Color.Black) {
+                NavigationBar {
                     NavigationBarItem(
                         selected = tab == Tab.PHOTOS,
-                        onClick = { tab = Tab.PHOTOS; albumFilter = null },
+                        onClick = {
+                            tab = Tab.PHOTOS; albumFilter = null
+                            albumPathFilter = null; collectionFilter = null
+                        },
                         icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = "照片") },
                         label = { Text("照片") }
                     )
@@ -386,7 +677,7 @@ fun GalleryApp() {
                     )
                 }
             },
-            containerColor = Color.Black
+            containerColor = MaterialTheme.colorScheme.background
         ) { padding ->
             Box(Modifier.padding(padding).fillMaxSize()) {
                 if (loading) {
@@ -395,8 +686,15 @@ fun GalleryApp() {
                     )
                 } else when (tab) {
                     Tab.PHOTOS -> {
-                        val shown = if (albumFilter == null) items
-                        else items.filter { it.bucketId == albumFilter }
+                        val shown = remember(
+                            items, albumFilter, albumPathFilter, collectionFilter,
+                            searchQuery, typeFilter, sortMode
+                        ) {
+                            applyFilters(
+                                items, albumFilter, albumPathFilter, collectionFilter,
+                                searchQuery, typeFilter, sortMode
+                            )
+                        }
                         androidx.compose.material3.pulltorefresh.PullToRefreshBox(
                             isRefreshing = scanning,
                             onRefresh = {
@@ -409,8 +707,25 @@ fun GalleryApp() {
                         ) {
                             PhotoGrid(
                                 items = shown,
+                                columns = gridColumns,
+                                groupMode = groupMode,
+                                selection = selection,
+                                sharedScope = this@SharedTransitionLayout,
+                                animatedScope = this@AnimatedContent,
+                                onColumnsChange = { c ->
+                                    gridColumns = c
+                                    GalleryPrefs.setGridColumns(context, c)
+                                },
                                 onOpen = { item ->
-                                    viewerIndex = items.indexOfFirst { it.id == item.id }
+                                    if (selectionMode) {
+                                        selection = toggleSelection(selection, item.id)
+                                    } else {
+                                        viewerItems = shown
+                                        viewerIndex = shown.indexOfFirst { it.id == item.id }
+                                    }
+                                },
+                                onLongPress = { item ->
+                                    selection = toggleSelection(selection, item.id)
                                 }
                             )
                         }
@@ -419,8 +734,24 @@ fun GalleryApp() {
                         items = items,
                         onOpenAlbum = { bucketId ->
                             albumFilter = bucketId
+                            albumPathFilter = null
+                            collectionFilter = null
                             tab = Tab.PHOTOS
-                        }
+                        },
+                        onOpenPath = { path ->
+                            albumPathFilter = path
+                            albumFilter = null
+                            collectionFilter = null
+                            tab = Tab.PHOTOS
+                        },
+                        onOpenCollection = { kind ->
+                            collectionFilter = kind
+                            albumFilter = null
+                            albumPathFilter = null
+                            tab = Tab.PHOTOS
+                        },
+                        onOpenHidden = { showHidden = true },
+                        onAlbumMenu = { album -> albumMenuTarget = album }
                     )
                     Tab.ORGANIZE -> {
                         val filtered = filterForOrganize(
@@ -534,6 +865,124 @@ fun GalleryApp() {
                 }
             }
         }
+        if (showCreateAlbum) {
+            var albumName by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { showCreateAlbum = false },
+                title = { Text("新建相册") },
+                text = {
+                    OutlinedTextField(
+                        value = albumName,
+                        onValueChange = { albumName = it },
+                        label = { Text("相册名称") },
+                        singleLine = true
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        if (albumName.isNotBlank()) {
+                            GalleryPrefs.addCustomAlbum(context, albumName)
+                            showCreateAlbum = false
+                            Toast.makeText(context, "相册已创建，把照片移进来即可", Toast.LENGTH_SHORT).show()
+                        }
+                    }) { Text("创建") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showCreateAlbum = false }) { Text("取消") }
+                }
+            )
+        }
+
+        albumMenuTarget?.let { album ->
+            var renameText by remember(album.bucketId) { mutableStateOf(album.name) }
+            var showRename by remember { mutableStateOf(false) }
+            var showDelete by remember { mutableStateOf(false) }
+            AlertDialog(
+                onDismissRequest = { albumMenuTarget = null },
+                title = { Text(album.name) },
+                text = {
+                    Column {
+                        TextButton(onClick = { showRename = true }) { Text("重命名相册") }
+                        TextButton(onClick = {
+                            // Cover = newest item of the album
+                            items.filter { it.bucketId == album.bucketId }
+                                .maxByOrNull { it.displayDateMs }?.let {
+                                    GalleryPrefs.setAlbumCoverId(context, album.bucketId, it.id)
+                                }
+                            albumMenuTarget = null
+                            Toast.makeText(context, "封面已更新", Toast.LENGTH_SHORT).show()
+                        }) { Text("用最新一张做封面") }
+                        TextButton(onClick = { showDelete = true }) {
+                            Text("删除相册（照片保留）", color = Color(0xFFFF5252))
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { albumMenuTarget = null }) { Text("关闭") }
+                }
+            )
+            if (showRename) {
+                AlertDialog(
+                    onDismissRequest = { showRename = false },
+                    title = { Text("重命名相册") },
+                    text = {
+                        OutlinedTextField(
+                            value = renameText,
+                            onValueChange = { renameText = it },
+                            singleLine = true
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val newPath = "Pictures/${renameText.trim()}/"
+                            val albumItems = items.filter { it.bucketId == album.bucketId }
+                            if (albumItems.isNotEmpty()) {
+                                launchConsent(
+                                    MediaRepository.moveToAlbum(
+                                        context, albumItems.map { it.uri }, newPath
+                                    )
+                                )
+                            }
+                            GalleryPrefs.renameCustomAlbum(context, album.relativePath, renameText)
+                            showRename = false
+                            albumMenuTarget = null
+                        }) { Text("确定") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showRename = false }) { Text("取消") }
+                    }
+                )
+            }
+            if (showDelete) {
+                AlertDialog(
+                    onDismissRequest = { showDelete = false },
+                    title = { Text("删除相册？") },
+                    text = { Text("相册里的照片会移到「Pictures」根目录，不会被删除。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val albumItems = items.filter { it.bucketId == album.bucketId }
+                            if (albumItems.isNotEmpty()) {
+                                launchConsent(
+                                    MediaRepository.moveToAlbum(
+                                        context, albumItems.map { it.uri }, "Pictures/"
+                                    )
+                                )
+                            }
+                            GalleryPrefs.removeCustomAlbum(context, album.relativePath)
+                            showDelete = false
+                            albumMenuTarget = null
+                        }) { Text("删除相册") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showDelete = false }) { Text("取消") }
+                    }
+                )
+            }
+        }
+                } // else (Scaffold)
+            } // AnimatedContent
+        } // SharedTransitionLayout
 
         if (showManageMediaTip) {
             AlertDialog(
@@ -596,88 +1045,125 @@ private fun PermissionScreen(onRequest: () -> Unit) {
 }
 
 @OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun PhotoGrid(items: List<MediaItem>, onOpen: (MediaItem) -> Unit) {
+private fun PhotoGrid(
+    items: List<MediaItem>,
+    columns: Int,
+    groupMode: GroupMode,
+    selection: Set<Long>,
+    sharedScope: SharedTransitionScope,
+    animatedScope: androidx.compose.animation.AnimatedVisibilityScope,
+    onColumnsChange: (Int) -> Unit,
+    onOpen: (MediaItem) -> Unit,
+    onLongPress: (MediaItem) -> Unit
+) {
     if (items.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("没有照片", color = Color.Gray)
+            Text("没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
     }
-    val grouped = remember(items) { groupByDate(items) }
+    val grouped = remember(items, groupMode) {
+        when (groupMode) {
+            GroupMode.DAY -> groupByDate(items)
+            GroupMode.MONTH -> items.groupBy { monthLabel(it.displayDateMs) }
+                .entries.map { it.key to it.value }
+            GroupMode.NONE -> listOf("" to items)
+        }
+    }
+    var pinchAccum by remember { mutableFloatStateOf(1f) }
     LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
-        modifier = Modifier.fillMaxSize(),
+        columns = GridCells.Fixed(columns),
+        state = rememberLazyGridState(),
+        modifier = Modifier.fillMaxSize()
+            .pointerInput(columns) {
+                detectTransformGestures { _, _, zoom, _ ->
+                    pinchAccum *= zoom
+                    if (pinchAccum > 1.25f && columns > 2) {
+                        onColumnsChange(columns - 1)
+                        pinchAccum = 1f
+                    } else if (pinchAccum < 0.8f && columns < 6) {
+                        onColumnsChange(columns + 1)
+                        pinchAccum = 1f
+                    }
+                }
+            },
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         grouped.forEach { (label, group) ->
-            item(span = { GridItemSpan(3) }) {
-                Text(
-                    label,
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                )
+            if (label.isNotEmpty()) {
+                item(span = { GridItemSpan(columns) }, key = "h_$label") {
+                    Text(
+                        label,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
             }
             items(group, key = { it.id }) { item ->
-                GridThumb(item) { onOpen(item) }
+                GridThumb(
+                    item = item,
+                    selected = item.id in selection,
+                    sharedScope = sharedScope,
+                    animatedScope = animatedScope,
+                    onClick = { onOpen(item) },
+                    onLongClick = { onLongPress(item) },
+                    modifier = Modifier.animateItem(
+                        placementSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
+                )
             }
         }
     }
 }
 
+@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun GridThumb(item: MediaItem, onClick: () -> Unit) {
+private fun GridThumb(
+    item: MediaItem,
+    selected: Boolean,
+    sharedScope: SharedTransitionScope,
+    animatedScope: androidx.compose.animation.AnimatedVisibilityScope,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
-    var bmp by remember(item.id) { mutableStateOf<Bitmap?>(null) }
+    var bmp by remember(item.id) { mutableStateOf(ThumbLoader.peek(item)) }
     LaunchedEffect(item.id) {
-        bmp = withContext(Dispatchers.IO) {
-            try {
-                context.contentResolver.loadThumbnail(item.uri, Size(360, 360), null)
-            } catch (e: Exception) {
-                // File/SAF items: decode or extract a frame directly
-                try {
-                    if (item.isVideo) {
-                        val r = android.media.MediaMetadataRetriever()
-                        try {
-                            if (item.filePath != null) r.setDataSource(item.filePath)
-                            else r.setDataSource(context, item.uri)
-                            r.getFrameAtTime(
-                                0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                            )
-                        } finally {
-                            r.release()
-                        }
-                    } else if (item.filePath != null) {
-                        val opts = android.graphics.BitmapFactory.Options()
-                            .apply { inSampleSize = 4 }
-                        android.graphics.BitmapFactory.decodeFile(item.filePath, opts)
-                    } else {
-                        context.contentResolver.openInputStream(item.uri)?.use {
-                            android.graphics.BitmapFactory.decodeStream(it)
-                        }
-                    }
-                } catch (e2: Exception) {
-                    null
-                }
-            }
-        }
+        if (bmp == null) bmp = ThumbLoader.load(context, item)
     }
+    val placeholder = MaterialTheme.colorScheme.surfaceVariant
     Box(
-        Modifier
+        modifier
             .aspectRatio(1f)
-            .background(Color.DarkGray)
-            .clickable { onClick() }
+            .background(placeholder)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
-        if (bmp != null) {
-            Image(
-                bitmap = bmp!!.asImageBitmap(),
-                contentDescription = item.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
+        Crossfade(targetState = bmp, animationSpec = tween(220), label = "thumb") { b ->
+            if (b != null) {
+                with(sharedScope) {
+                    Image(
+                        bitmap = b.asImageBitmap(),
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                            .sharedElement(
+                                rememberSharedContentState(key = "media_${item.id}"),
+                                animatedVisibilityScope = animatedScope
+                            )
+                    )
+                }
+            } else {
+                Box(Modifier.fillMaxSize().background(placeholder))
+            }
         }
         if (item.isVideo) {
             Row(
@@ -713,6 +1199,26 @@ private fun GridThumb(item: MediaItem, onClick: () -> Unit) {
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             )
         }
+        AnimatedVisibility(
+            visible = selected,
+            enter = scaleIn(spring(Spring.DampingRatioMediumBouncy)) + fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
+        ) {
+            Icon(
+                Icons.Filled.CheckCircle,
+                contentDescription = "已选",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp)
+                    .background(Color.White, CircleShape)
+            )
+        }
+        if (selected) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
+            )
+        }
     }
 }
 
@@ -738,58 +1244,196 @@ private fun networkVideoItem(url: String): MediaItem {
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AlbumList(items: List<MediaItem>, onOpenAlbum: (Long) -> Unit) {
+private fun AlbumList(
+    items: List<MediaItem>,
+    onOpenAlbum: (Long) -> Unit,
+    onOpenPath: (String) -> Unit,
+    onOpenCollection: (CollectionKind) -> Unit,
+    onOpenHidden: () -> Unit,
+    onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit
+) {
+    val context = LocalContext.current
     val albums = remember(items) { MediaRepository.albumsOf(items) }
+    val custom = remember { GalleryPrefs.customAlbums(context) }
+    val collections = listOf(
+        CollectionKind.FAVORITES to items.count { it.isFavorite },
+        CollectionKind.SCREENSHOTS to items.count { isScreenshot(it) },
+        CollectionKind.DOWNLOADS to items.count { isDownload(it) },
+        CollectionKind.VIDEOS to items.count { it.isVideo },
+        CollectionKind.GIF to items.count { isGif(it) },
+        CollectionKind.LARGE to minOf(100, items.size)
+    )
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        items(albums, key = { it.bucketId }) { album ->
-            Column(
-                Modifier
-                    .padding(4.dp)
-                    .clickable { onOpenAlbum(album.bucketId) }
-            ) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.DarkGray)
-                ) {
-                    if (album.coverUri != null) {
-                        AsyncImage(
-                            model = album.coverUri,
-                            contentDescription = album.name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(album.name, color = Color.White, fontSize = 15.sp)
-                Text("${album.count} 项", color = Color.Gray, fontSize = 12.sp)
+        item(span = { GridItemSpan(2) }) {
+            Text(
+                "智能相册",
+                fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+        }
+        items(collections, key = { it.first.name }) { (kind, count) ->
+            val cover = when (kind) {
+                CollectionKind.FAVORITES -> items.firstOrNull { it.isFavorite }
+                CollectionKind.SCREENSHOTS -> items.firstOrNull { isScreenshot(it) }
+                CollectionKind.DOWNLOADS -> items.firstOrNull { isDownload(it) }
+                CollectionKind.VIDEOS -> items.firstOrNull { it.isVideo }
+                CollectionKind.GIF -> items.firstOrNull { isGif(it) }
+                CollectionKind.LARGE -> items.maxByOrNull { it.sizeBytes }
             }
+            AlbumCard(
+                name = collectionLabel(kind),
+                subtitle = "$count 项",
+                coverItem = cover,
+                onClick = { onOpenCollection(kind) },
+                onLongClick = {}
+            )
+        }
+        item(key = "hidden") {
+            AlbumCard(
+                name = "隐藏相册",
+                subtitle = "需要验证",
+                coverItem = null,
+                lockIcon = true,
+                onClick = onOpenHidden,
+                onLongClick = {}
+            )
+        }
+        item(span = { GridItemSpan(2) }) {
+            Text(
+                "我的相册",
+                fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+        }
+        items(custom, key = { "c_" + it.relativePath }) { c ->
+            val albumItems = items.filter {
+                it.relativePath.startsWith(c.relativePath, ignoreCase = true)
+            }
+            if (albumItems.isEmpty()) {
+                AlbumCard(
+                    name = c.name,
+                    subtitle = "0 项 · 把照片移进来",
+                    coverItem = null,
+                    onClick = { onOpenPath(c.relativePath) },
+                    onLongClick = {}
+                )
+            }
+        }
+        items(albums, key = { it.bucketId }) { album ->
+            val albumItems = items.filter { it.bucketId == album.bucketId }
+            val coverId = GalleryPrefs.albumCoverId(context, album.bucketId)
+            val cover = albumItems.firstOrNull { it.id == coverId } ?: albumItems.firstOrNull()
+            AlbumCard(
+                name = album.name,
+                subtitle = "${album.count} 项 · ${formatBytes(albumItems.sumOf { it.sizeBytes })}",
+                coverItem = cover,
+                onClick = { onOpenAlbum(album.bucketId) },
+                onLongClick = { onAlbumMenu(album) }
+            )
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun AlbumCard(
+    name: String,
+    subtitle: String,
+    coverItem: MediaItem?,
+    lockIcon: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    Column(
+        Modifier
+            .padding(4.dp)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center
+        ) {
+            if (lockIcon) {
+                Icon(
+                    Icons.Filled.Lock,
+                    contentDescription = name,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(40.dp)
+                )
+            } else if (coverItem != null) {
+                AsyncImage(
+                    model = coverItem.uri,
+                    contentDescription = name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(name, color = MaterialTheme.colorScheme.onBackground, fontSize = 15.sp)
+        Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+    }
+}
+
+@OptIn(
+    ExperimentalFoundationApi::class,
+    ExperimentalSharedTransitionApi::class,
+    androidx.activity.compose.ExperimentalActivityApi::class
+)
+@Composable
 private fun ViewerScreen(
     items: List<MediaItem>,
     startIndex: Int,
+    sharedScope: SharedTransitionScope,
+    animatedScope: androidx.compose.animation.AnimatedVisibilityScope,
     onClose: () -> Unit,
     onTrash: (MediaItem) -> Unit,
-    onFavorite: (MediaItem) -> Unit
+    onFavorite: (MediaItem) -> Unit,
+    onMove: (MediaItem, String) -> Unit,
+    onHide: (MediaItem) -> Unit,
+    onSaved: () -> Unit,
+    albums: List<Pair<String, String>>
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = startIndex) { items.size }
     val current = items.getOrNull(pagerState.currentPage)
     var isFullscreen by remember { mutableStateOf(false) }
+    var chromeVisible by remember { mutableStateOf(true) }
+    var showDetails by remember { mutableStateOf(false) }
+    var showOcr by remember { mutableStateOf(false) }
+    var showEditor by remember { mutableStateOf(false) }
+    var showOverflow by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
+    var showWallpaper by remember { mutableStateOf(false) }
+    var moveMode by remember { mutableStateOf<String?>(null) } // "move" | "copy"
+    var slideshow by remember { mutableStateOf(false) }
+    var dragY by remember { mutableFloatStateOf(0f) }
+    var backProgress by remember { mutableFloatStateOf(0f) }
+
+    // Predictive back: shrink toward the grid while swiping; cancel restores.
+    PredictiveBackHandler { progress ->
+        try {
+            progress.collect { event -> backProgress = event.progress }
+            onClose()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            backProgress = 0f
+            throw e
+        }
+    }
 
     LaunchedEffect(isFullscreen) {
         val activity = context as? Activity ?: return@LaunchedEffect
@@ -800,53 +1444,402 @@ private fun ViewerScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // Slideshow
+    LaunchedEffect(slideshow, pagerState.currentPage) {
+        if (slideshow && items.size > 1) {
+            delay(GalleryPrefs.slideshowIntervalSec(context) * 1000L)
+            if (slideshow) {
+                val next = (pagerState.currentPage + 1) % items.size
+                pagerState.animateScrollToPage(next)
+            }
+        }
+    }
+
+    if (showEditor && current != null && !current.isVideo) {
+        BackHandler { showEditor = false }
+        PhotoEditor(
+            item = current,
+            onClose = { showEditor = false },
+            onSaved = onSaved
+        )
+        return
+    }
+
+    val dismissScale = 1f - 0.18f * backProgress
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
+            .graphicsLayer {
+                scaleX = dismissScale
+                scaleY = dismissScale
+                alpha = 1f - 0.35f * backProgress
+                translationY = dragY
+            }
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragEnd = {
+                        if (dragY > 220f) onClose()
+                        dragY = 0f
+                    },
+                    onDragCancel = { dragY = 0f }
+                ) { change, dragAmount ->
+                    if (dragAmount > 0) {
+                        change.consume()
+                        dragY += dragAmount
+                    }
+                }
+            }
+    ) {
         HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
             val item = items[page]
-            if (item.isVideo) {
-                VideoPlayer(
-                    uri = item.uri,
-                    modifier = Modifier.fillMaxSize(),
-                    autoPlay = page == pagerState.currentPage,
-                    onFullscreen = { isFullscreen = !isFullscreen },
-                    cacheKey = item.cacheKey,
-                    filePath = item.filePath,
-                    displayName = item.name
-                )
-            } else {
-                ZoomablePhoto(item)
+            with(sharedScope) {
+                Box(
+                    Modifier.fillMaxSize().sharedElement(
+                        rememberSharedContentState(key = "media_${item.id}"),
+                        animatedVisibilityScope = animatedScope
+                    )
+                ) {
+                    if (item.isVideo) {
+                        VideoPlayer(
+                            uri = item.uri,
+                            modifier = Modifier.fillMaxSize(),
+                            autoPlay = page == pagerState.currentPage && !slideshow,
+                            onFullscreen = { isFullscreen = !isFullscreen },
+                            cacheKey = item.cacheKey,
+                            filePath = item.filePath,
+                            displayName = item.name,
+                            chromeVisible = chromeVisible,
+                            onToggleChrome = { chromeVisible = !chromeVisible },
+                            mediaItem = item,
+                            onMediaSaved = onSaved
+                        )
+                    } else {
+                        ZoomablePhoto(item, onTap = { chromeVisible = !chromeVisible })
+                    }
+                }
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth().padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Top chrome
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { -it } + fadeIn(),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { -it } + fadeOut()
         ) {
-            IconButton(onClick = onClose) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+            Row(
+                Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.45f))
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+                }
+                Text(
+                    current?.name ?: "",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f)
+                )
+                if (current != null) {
+                    IconButton(onClick = { showDetails = true }) {
+                        Icon(Icons.Filled.Info, contentDescription = "详情", tint = Color.White)
+                    }
+                    BackupButton(current)
+                    Box {
+                        IconButton(onClick = { showOverflow = true }) {
+                            Icon(Icons.Filled.MoreVert, contentDescription = "更多", tint = Color.White)
+                        }
+                        DropdownMenu(
+                            expanded = showOverflow,
+                            onDismissRequest = { showOverflow = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("详情") },
+                                onClick = { showOverflow = false; showDetails = true }
+                            )
+                            if (!current.isVideo) {
+                                DropdownMenuItem(
+                                    text = { Text("设为壁纸") },
+                                    onClick = { showOverflow = false; showWallpaper = true }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("提取文字") },
+                                    onClick = { showOverflow = false; showOcr = true }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("重命名") },
+                                onClick = { showOverflow = false; showRename = true }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("移到相册") },
+                                onClick = { showOverflow = false; moveMode = "move" }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制到相册") },
+                                onClick = { showOverflow = false; moveMode = "copy" }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("设为相册封面") },
+                                onClick = {
+                                    showOverflow = false
+                                    GalleryPrefs.setAlbumCoverId(context, current.bucketId, current.id)
+                                    Toast.makeText(context, "已设为封面", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (slideshow) "停止幻灯片" else "幻灯片播放") },
+                                onClick = { showOverflow = false; slideshow = !slideshow }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("用其他应用打开") },
+                                onClick = {
+                                    showOverflow = false
+                                    runCatching { context.startActivity(MediaOps.openWithIntent(current)) }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("隐藏") },
+                                onClick = { showOverflow = false; onHide(current) }
+                            )
+                        }
+                    }
+                }
             }
-            Text(
-                current?.name ?: "",
-                color = Color.White,
-                fontSize = 14.sp,
-                modifier = Modifier.weight(1f)
-            )
-            if (current != null) {
-                BackupButton(current)
-                IconButton(onClick = { onFavorite(current) }) {
-                    Icon(
-                        if (current.isFavorite) Icons.Filled.Favorite
-                        else Icons.Filled.FavoriteBorder,
-                        contentDescription = "收藏",
-                        tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White
+        }
+
+        // Bottom chrome: filmstrip + action bar
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it } + fadeIn(),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it } + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.55f))
+                    .padding(vertical = 6.dp)
+            ) {
+                if (items.size > 1) {
+                    Filmstrip(
+                        items = items,
+                        currentIndex = pagerState.currentPage,
+                        onJump = { idx ->
+                            scope.launch { pagerState.animateScrollToPage(idx) }
+                        }
                     )
                 }
-                IconButton(onClick = {
-                    onTrash(current)
-                    Toast.makeText(context, "已移到回收站", Toast.LENGTH_SHORT).show()
-                    onClose()
-                }) {
-                    Icon(Icons.Filled.Delete, contentDescription = "删除", tint = Color.White)
+                if (current != null) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ViewerAction(
+                            icon = if (current.isFavorite) Icons.Filled.Favorite
+                            else Icons.Filled.FavoriteBorder,
+                            label = "收藏",
+                            tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White
+                        ) { onFavorite(current) }
+                        if (!current.isVideo) {
+                            ViewerAction(Icons.Filled.AutoAwesome, "增强") { showEditor = true }
+                            ViewerAction(Icons.Filled.Edit, "编辑") { showEditor = true }
+                        }
+                        ViewerAction(Icons.Filled.Share, "分享") {
+                            context.startActivity(MediaOps.shareIntent(context, listOf(current)))
+                        }
+                        ViewerAction(Icons.Filled.Delete, "删除") {
+                            onTrash(current)
+                            Toast.makeText(context, "已移到回收站", Toast.LENGTH_SHORT).show()
+                            onClose()
+                        }
+                    }
+                }
+            }
+        }
+
+        if (slideshow) {
+            Text(
+                "幻灯片播放中 · 点按任意处停止",
+                color = Color.White, fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 64.dp)
+                    .background(Color.Black.copy(alpha = 0.5f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .clickable { slideshow = false }
+            )
+        }
+    }
+
+    if (showDetails && current != null) {
+        DetailsSheet(item = current, onDismiss = { showDetails = false })
+    }
+    if (showOcr && current != null) {
+        OcrDialog(item = current, onDismiss = { showOcr = false })
+    }
+    if (showRename && current != null) {
+        var newName by remember(current.id) {
+            mutableStateOf(current.name.substringBeforeLast('.'))
+        }
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            title = { Text("重命名") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRename = false
+                    val pending = MediaOps.renameRequest(context, current, newName)
+                    if (pending != null) {
+                        Toast.makeText(context, "需要系统确认后生效", Toast.LENGTH_SHORT).show()
+                    }
+                    onSaved()
+                }) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRename = false }) { Text("取消") }
+            }
+        )
+    }
+    if (showWallpaper && current != null) {
+        AlertDialog(
+            onDismissRequest = { showWallpaper = false },
+            title = { Text("设为壁纸") },
+            text = {
+                Column {
+                    listOf(
+                        android.app.WallpaperManager.FLAG_SYSTEM to "主屏幕",
+                        android.app.WallpaperManager.FLAG_LOCK to "锁屏",
+                        (android.app.WallpaperManager.FLAG_SYSTEM or
+                            android.app.WallpaperManager.FLAG_LOCK) to "主屏幕和锁屏"
+                    ).forEach { (flag, label) ->
+                        TextButton(onClick = {
+                            showWallpaper = false
+                            scope.launch {
+                                val ok = MediaOps.setWallpaper(context, current, flag)
+                                Toast.makeText(
+                                    context,
+                                    if (ok) "壁纸已设置" else "设置失败",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }) { Text(label) }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showWallpaper = false }) { Text("取消") }
+            }
+        )
+    }
+    moveMode?.let { mode ->
+        if (current != null) {
+            AlbumPickerSheet(
+                albums = albums,
+                title = if (mode == "move") "移到相册" else "复制到相册",
+                onDismiss = { moveMode = null },
+                onPick = { path ->
+                    moveMode = null
+                    if (mode == "move") {
+                        onMove(current, path)
+                    } else {
+                        scope.launch {
+                            val ok = MediaOps.copyToAlbum(context, current, path)
+                            Toast.makeText(
+                                context,
+                                if (ok) "已复制" else "复制失败",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            if (ok) onSaved()
+                        }
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ViewerAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color = Color.White,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.clickable { onClick() }.padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(24.dp))
+        Text(label, color = Color.White, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun Filmstrip(
+    items: List<MediaItem>,
+    currentIndex: Int,
+    onJump: (Int) -> Unit
+) {
+    val context = LocalContext.current
+    val listState = rememberLazyListState()
+    LaunchedEffect(currentIndex) {
+        if (items.isNotEmpty()) {
+            listState.animateScrollToItem(
+                index = currentIndex.coerceIn(0, items.size - 1),
+                scrollOffset = -160
+            )
+        }
+    }
+    LazyRow(
+        state = listState,
+        modifier = Modifier.fillMaxWidth().height(58.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        rowItems(items.indices.toList(), key = { items[it].id }) { idx ->
+            val item = items[idx]
+            var bmp by remember(item.id) { mutableStateOf(ThumbLoader.peek(item)) }
+            LaunchedEffect(item.id) {
+                if (bmp == null) bmp = ThumbLoader.load(context, item)
+            }
+            val selected = idx == currentIndex
+            val size by animateFloatAsState(
+                targetValue = if (selected) 52f else 42f,
+                animationSpec = spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMedium),
+                label = "filmstripSize"
+            )
+            Box(
+                Modifier.size(size.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.DarkGray)
+                    .clickable { onJump(idx) }
+            ) {
+                bmp?.let {
+                    Image(
+                        bitmap = it.asImageBitmap(),
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                if (selected) {
+                    Box(
+                        Modifier.fillMaxSize()
+                            .background(Color.White.copy(alpha = 0.12f))
+                    )
                 }
             }
         }
@@ -949,9 +1942,21 @@ private fun BackupButton(item: MediaItem) {
 }
 
 @Composable
-private fun ZoomablePhoto(item: MediaItem) {
+private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
+    val context = LocalContext.current
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+    val animatedScale by animateFloatAsState(
+        targetValue = scale,
+        animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
+        label = "photoZoom"
+    )
+    // Motion photo (Samsung/Google): embedded MP4, plays on long-press
+    var motionFile by remember(item.id) { mutableStateOf<java.io.File?>(null) }
+    var motionPlaying by remember(item.id) { mutableStateOf(false) }
+    LaunchedEffect(item.id) {
+        motionFile = MediaOps.extractMotionVideo(context, item)
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -960,6 +1965,30 @@ private fun ZoomablePhoto(item: MediaItem) {
                     scale = (scale * zoom).coerceIn(1f, 5f)
                     offset = if (scale <= 1f) Offset.Zero else offset + pan
                 }
+            }
+            .pointerInput(item.id) {
+                detectTapGestures(
+                    onTap = { onTap() },
+                    onDoubleTap = { tapOffset ->
+                        if (scale > 1f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
+                            offset = Offset(
+                                (size.width / 2f - tapOffset.x) * 1.5f,
+                                (size.height / 2f - tapOffset.y) * 1.5f
+                            )
+                        }
+                    },
+                    onLongPress = {
+                        if (motionFile != null) motionPlaying = true
+                    },
+                    onPress = {
+                        tryAwaitRelease()
+                        motionPlaying = false
+                    }
+                )
             },
         contentAlignment = Alignment.Center
     ) {
@@ -970,12 +1999,52 @@ private fun ZoomablePhoto(item: MediaItem) {
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
+                    scaleX = animatedScale
+                    scaleY = animatedScale
                     translationX = offset.x
                     translationY = offset.y
                 }
         )
+        if (motionPlaying && motionFile != null) {
+            VideoPlayer(
+                uri = android.net.Uri.fromFile(motionFile!!),
+                modifier = Modifier.fillMaxSize(),
+                autoPlay = true,
+                chromeVisible = false,
+                cacheKey = "motion_${item.id}"
+            )
+        }
+        if (motionFile != null && !motionPlaying) {
+            Text(
+                "动态照片 · 长按播放",
+                color = Color.White, fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 120.dp)
+                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrashThumb(item: MediaItem) {
+    val context = LocalContext.current
+    var bmp by remember(item.id) { mutableStateOf(ThumbLoader.peek(item)) }
+    LaunchedEffect(item.id) {
+        if (bmp == null) bmp = ThumbLoader.load(context, item)
+    }
+    Box(
+        Modifier.fillMaxWidth().aspectRatio(1f)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        bmp?.let {
+            Image(
+                bitmap = it.asImageBitmap(),
+                contentDescription = item.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
     }
 }
 
@@ -991,15 +2060,22 @@ private fun TrashList(
         }
         return
     }
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
-        modifier = Modifier.fillMaxSize(),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
+    Column(Modifier.fillMaxSize()) {
+        Text(
+            "回收站保留 ${GalleryPrefs.trashRetentionDays(LocalContext.current)} 天，过期自动清理（系统回收站由安卓管理）",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+        )
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
         items(items, key = { it.id }) { item ->
             Column {
-                GridThumb(item) {}
+                TrashThumb(item)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     IconButton(onClick = { onRestore(item) }) {
                         Icon(
@@ -1018,6 +2094,7 @@ private fun TrashList(
                 }
             }
         }
+    }
     }
 }
 
@@ -1084,6 +2161,83 @@ private fun OrganizeFilterBar(
             }
         }
     }
+}
+
+private fun toggleSelection(current: Set<Long>, id: Long): Set<Long> =
+    if (id in current) current - id else current + id
+
+private fun isScreenshot(item: MediaItem): Boolean =
+    item.bucketName.contains("Screenshot", ignoreCase = true) ||
+        item.bucketName.contains("截图") ||
+        item.relativePath.contains("Screenshots", ignoreCase = true)
+
+private fun isGif(item: MediaItem): Boolean =
+    item.name.endsWith(".gif", ignoreCase = true)
+
+private fun isDownload(item: MediaItem): Boolean =
+    item.relativePath.contains("Download", ignoreCase = true) ||
+        item.bucketName.contains("Download", ignoreCase = true) ||
+        (item.filePath?.contains("Download", ignoreCase = true) == true)
+
+private fun collectionLabel(kind: CollectionKind): String = when (kind) {
+    CollectionKind.FAVORITES -> "收藏"
+    CollectionKind.SCREENSHOTS -> "截图"
+    CollectionKind.DOWNLOADS -> "下载"
+    CollectionKind.VIDEOS -> "视频"
+    CollectionKind.GIF -> "GIF 动图"
+    CollectionKind.LARGE -> "大文件"
+}
+
+private fun applyFilters(
+    items: List<MediaItem>,
+    albumFilter: Long?,
+    albumPathFilter: String?,
+    collection: CollectionKind?,
+    query: String,
+    type: TypeFilter,
+    sort: SortMode
+): List<MediaItem> {
+    var result = items
+    if (albumFilter != null) result = result.filter { it.bucketId == albumFilter }
+    if (albumPathFilter != null) {
+        result = result.filter {
+            it.relativePath.equals(albumPathFilter, ignoreCase = true) ||
+                it.relativePath.startsWith(albumPathFilter, ignoreCase = true)
+        }
+    }
+    result = when (collection) {
+        null -> result
+        CollectionKind.FAVORITES -> result.filter { it.isFavorite }
+        CollectionKind.SCREENSHOTS -> result.filter { isScreenshot(it) }
+        CollectionKind.DOWNLOADS -> result.filter { isDownload(it) }
+        CollectionKind.VIDEOS -> result.filter { it.isVideo }
+        CollectionKind.GIF -> result.filter { isGif(it) }
+        CollectionKind.LARGE -> result.sortedByDescending { it.sizeBytes }.take(100)
+    }
+    result = when (type) {
+        TypeFilter.ALL -> result
+        TypeFilter.PHOTOS -> result.filter { !it.isVideo }
+        TypeFilter.VIDEOS -> result.filter { it.isVideo }
+        TypeFilter.GIF -> result.filter { isGif(it) }
+        TypeFilter.SCREENSHOTS -> result.filter { isScreenshot(it) }
+        TypeFilter.FAVORITES -> result.filter { it.isFavorite }
+    }
+    if (query.isNotBlank()) {
+        val q = query.trim().lowercase()
+        result = result.filter {
+            it.name.lowercase().contains(q) ||
+                it.bucketName.lowercase().contains(q) ||
+                SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+                    .format(java.util.Date(it.displayDateMs)).contains(q)
+        }
+    }
+    result = when (sort) {
+        SortMode.DATE_NEW -> result.sortedByDescending { it.displayDateMs }
+        SortMode.DATE_OLD -> result.sortedBy { it.displayDateMs }
+        SortMode.NAME -> result.sortedBy { it.name.lowercase() }
+        SortMode.SIZE -> result.sortedByDescending { it.sizeBytes }
+    }
+    return result
 }
 
 private fun filterForOrganize(

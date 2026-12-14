@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -121,7 +122,8 @@ fun SettingsScreen(
     onClose: () -> Unit,
     onRescan: () -> Unit,
     onOpenDuplicates: () -> Unit,
-    onOpenNetworkVideo: (String) -> Unit
+    onOpenNetworkVideo: (String) -> Unit,
+    onThemeChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -187,6 +189,127 @@ fun SettingsScreen(
         LazyColumn(
             Modifier.padding(padding).fillMaxSize().padding(horizontal = 16.dp)
         ) {
+            item { SectionTitle("外观") }
+            item {
+                var themeMode by remember {
+                    mutableStateOf(com.cjy.gallery.data.GalleryPrefs.themeMode(context))
+                }
+                var dynColor by remember {
+                    mutableStateOf(com.cjy.gallery.data.GalleryPrefs.dynamicColor(context))
+                }
+                var gridCols by remember {
+                    mutableStateOf(com.cjy.gallery.data.GalleryPrefs.gridColumns(context).toFloat())
+                }
+                Column {
+                    Text("主题", color = Color.White)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            com.cjy.gallery.data.ThemeMode.SYSTEM to "跟随系统",
+                            com.cjy.gallery.data.ThemeMode.LIGHT to "浅色",
+                            com.cjy.gallery.data.ThemeMode.DARK to "深色"
+                        ).forEach { (m, label) ->
+                            androidx.compose.material3.FilterChip(
+                                selected = themeMode == m,
+                                onClick = {
+                                    themeMode = m
+                                    com.cjy.gallery.data.GalleryPrefs.setThemeMode(context, m)
+                                    onThemeChanged()
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    SettingSwitch("动态取色（Material You）", "按壁纸生成配色", dynColor) {
+                        dynColor = it
+                        com.cjy.gallery.data.GalleryPrefs.setDynamicColor(context, it)
+                        onThemeChanged()
+                    }
+                    Text("网格列数 ${gridCols.toInt()}", color = Color.White)
+                    Slider(
+                        value = gridCols,
+                        onValueChange = {
+                            gridCols = it
+                            com.cjy.gallery.data.GalleryPrefs.setGridColumns(context, it.toInt())
+                            onThemeChanged()
+                        },
+                        valueRange = 2f..6f,
+                        steps = 3
+                    )
+                }
+            }
+
+            item { SectionTitle("回收站与隐私") }
+            item {
+                var retention by remember {
+                    mutableStateOf(
+                        com.cjy.gallery.data.GalleryPrefs.trashRetentionDays(context).toFloat()
+                    )
+                }
+                var pinText by remember { mutableStateOf("") }
+                Column {
+                    Text("回收站保留 ${retention.toInt()} 天", color = Color.White)
+                    Slider(
+                        value = retention,
+                        onValueChange = {
+                            retention = it
+                            com.cjy.gallery.data.GalleryPrefs
+                                .setTrashRetentionDays(context, it.toInt())
+                        },
+                        valueRange = 7f..90f,
+                        steps = 10
+                    )
+                    Text(
+                        "隐藏相册 PIN（指纹/面容不可用时使用，留空清除）",
+                        color = Color.White
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.OutlinedTextField(
+                            value = pinText,
+                            onValueChange = { pinText = it.filter { c -> c.isDigit() }.take(8) },
+                            label = { Text("新 PIN（4-8 位数字）") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            com.cjy.gallery.data.GalleryPrefs.setHiddenPin(
+                                context, pinText.ifEmpty { null }
+                            )
+                            pinText = ""
+                            android.widget.Toast.makeText(
+                                context, "已保存", android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }) { Text("保存") }
+                    }
+                }
+            }
+
+            item { SectionTitle("关于") }
+            item {
+                val version = remember {
+                    runCatching {
+                        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                    }.getOrNull() ?: "1.0"
+                }
+                Column {
+                    Text("拉画相册 ScrubGallery", color = Color.White)
+                    Text("版本 $version", color = Color.Gray, fontSize = 13.sp)
+                    TextButton(onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse(
+                                        "https://github.com/603253925kk-pixel/GalleryApp/blob/main/THIRD-PARTY-NOTICES.md"
+                                    )
+                                )
+                            )
+                        }
+                    }) { Text("开源许可证") }
+                }
+            }
+
             item { SectionTitle("扫描") }
             item {
                 SettingSwitch("每次打开自动扫描", "冷启动时自动发现新照片和视频", autoScan) {

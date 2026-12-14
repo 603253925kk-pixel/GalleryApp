@@ -30,6 +30,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -88,56 +91,6 @@ fun formatTime(ms: Long): String {
     }
 }
 
-/** Extracts and caches preview frames for scrubbing, Samsung-Gallery style. */
-class FrameExtractor(
-    context: android.content.Context,
-    uri: Uri,
-    headers: Map<String, String> = emptyMap()
-) {
-    private val retriever = MediaMetadataRetriever()
-    private val cache = LruCache<Long, Bitmap>(64)
-    @Volatile private var ready = false
-
-    init {
-        try {
-            if (uri.scheme == "http" || uri.scheme == "https") {
-                retriever.setDataSource(uri.toString(), headers)
-            } else {
-                retriever.setDataSource(context, uri)
-            }
-            ready = true
-        } catch (e: Exception) {
-            ready = false
-        }
-    }
-
-    /** Frame at [positionMs], bucketed to 250ms for cache reuse. Returns null on failure. */
-    fun frameAt(positionMs: Long): Bitmap? {
-        if (!ready) return null
-        val bucket = positionMs / 250
-        cache.get(bucket)?.let { return it }
-        return try {
-            val bmp = retriever.getFrameAtTime(
-                positionMs * 1000,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-            ) ?: return null
-            val scaled = if (bmp.width > 480) {
-                val ratio = 480f / bmp.width
-                Bitmap.createScaledBitmap(bmp, 480, (bmp.height * ratio).roundToInt(), true)
-            } else bmp
-            cache.put(bucket, scaled)
-            scaled
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    fun release() {
-        runCatching { retriever.release() }
-        cache.evictAll()
-    }
-}
-
 @Composable
 fun VideoPlayer(
     uri: Uri,
@@ -147,7 +100,11 @@ fun VideoPlayer(
     onFullscreen: () -> Unit = {},
     cacheKey: String = uri.toString(),
     filePath: String? = null,
-    displayName: String = ""
+    displayName: String = "",
+    chromeVisible: Boolean = true,
+    onToggleChrome: () -> Unit = {},
+    mediaItem: com.cjy.gallery.data.MediaItem? = null,
+    onMediaSaved: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -180,7 +137,6 @@ fun VideoPlayer(
                 playWhenReady = autoPlay
             }
     }
-    val extractor = remember(uri) { FrameExtractor(context, uri, headers) }
 
     var isPlaying by remember { mutableStateOf(autoPlay) }
     var playerError by remember { mutableStateOf<String?>(null) }
@@ -188,13 +144,15 @@ fun VideoPlayer(
     var positionMs by remember { mutableLongStateOf(0L) }
     var muted by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(1f) }
+    var looping by remember { mutableStateOf(false) }
+    var showTrim by remember { mutableStateOf(false) }
+    var trimRange by remember { mutableStateOf(0f..1f) }
+    var trimming by remember { mutableStateOf(false) }
+    var trimProgress by remember { mutableFloatStateOf(0f) }
 
     // Scrub state
     var scrubbing by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
-    var scrubBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
-    var filmstrip by remember { mutableStateOf<List<Bitmap?>>(emptyList()) }
 
     // ---- Subtitle state ----
     var subtitleTracks by remember {
@@ -348,9 +306,6 @@ fun VideoPlayer(
     LaunchedEffect(player, autoPlay) {
         player.playWhenReady = autoPlay
     }
-    DisposableEffect(extractor) {
-        onDispose { extractor.release() }
-    }
 
     // Position ticker
     LaunchedEffect(player, scrubbing) {
@@ -363,27 +318,23 @@ fun VideoPlayer(
         }
     }
 
-    // Build filmstrip once duration is known
-    LaunchedEffect(durationMs) {
-        if (durationMs > 0 && filmstrip.isEmpty()) {
-            filmstrip = withContext(Dispatchers.IO) {
-                val count = 20
-                (0 until count).map { i ->
-                    extractor.frameAt(durationMs * i / count)
-                }
+    // Samsung-style filmstrip: extract frames progressively (disk-cached)
+    var filmFrames by remember { mutableStateOf<List<Bitmap?>>(emptyList()) }
+    var scrubTimeMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(durationMs, uri) {
+        if (durationMs > 0) {
+            loadFilmstrip(context, uri, headers, cacheKey, durationMs) { frames ->
+                filmFrames = frames
             }
         }
     }
 
-    // While scrubbing: fetch preview frame + live-seek (throttled by bucket change)
-    LaunchedEffect(scrubbing, scrubFraction) {
-        if (scrubbing && durationMs > 0) {
-            val target = (durationMs * scrubFraction).toLong()
-            val bmp = withContext(Dispatchers.IO) { extractor.frameAt(target) }
-            if (bmp != null) scrubBitmap = bmp
-            player.seekTo(target)
-        }
-    }
+    // Nearest extracted frame shown in the main view while scrubbing
+    val scrubFrame: Bitmap? = if (scrubbing && filmFrames.isNotEmpty() && durationMs > 0) {
+        val idx = ((scrubTimeMs.toFloat() / durationMs) * (filmFrames.size - 1))
+            .roundToInt().coerceIn(0, filmFrames.size - 1)
+        filmFrames[idx] ?: filmFrames.firstOrNull { it != null }
+    } else null
 
     Box(modifier.background(Color.Black)) {
         AndroidView(
@@ -431,17 +382,17 @@ fun VideoPlayer(
             }
         }
 
-        // Live frame preview overlay while scrubbing (follows the finger)
-        if (scrubbing && scrubBitmap != null) {
+        // While scrubbing, the main view shows the frame under the playhead
+        if (scrubbing && scrubFrame != null) {
             Image(
-                bitmap = scrubBitmap!!.asImageBitmap(),
+                bitmap = scrubFrame.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize()
             )
         }
 
-        // Double-tap sides: -10s / +10s ; single tap toggles play
+        // Double-tap sides: -10s / +10s ; single tap toggles chrome (Samsung-style)
         Row(Modifier.fillMaxSize()) {
             Box(
                 Modifier
@@ -449,7 +400,7 @@ fun VideoPlayer(
                     .fillMaxSize()
                     .pointerInput(player) {
                         detectTapGestures(
-                            onTap = { if (player.isPlaying) player.pause() else player.play() },
+                            onTap = { onToggleChrome() },
                             onDoubleTap = {
                                 player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
                             }
@@ -462,7 +413,7 @@ fun VideoPlayer(
                     .fillMaxSize()
                     .pointerInput(player) {
                         detectTapGestures(
-                            onTap = { if (player.isPlaying) player.pause() else player.play() },
+                            onTap = { onToggleChrome() },
                             onDoubleTap = {
                                 player.seekTo(
                                     (player.currentPosition + 10_000).coerceAtMost(durationMs)
@@ -556,14 +507,17 @@ fun VideoPlayer(
             )
         }
 
-        // Center play indicator when paused
+        // Center play indicator when paused (tap to play)
         if (!isPlaying && !scrubbing && playerError == null) {
             Box(
                 Modifier
                     .align(Alignment.Center)
                     .size(72.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.55f)),
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .pointerInput(player) {
+                        detectTapGestures(onTap = { player.play() })
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -575,49 +529,52 @@ fun VideoPlayer(
             }
         }
 
-        // Bottom controls
+        // Bottom controls (spring slide/fade with viewer chrome)
+        androidx.compose.animation.AnimatedVisibility(
+            visible = chromeVisible,
+            enter = androidx.compose.animation.slideInVertically(
+                animationSpec = androidx.compose.animation.core.spring(
+                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                )
+            ) { it } + androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.slideOutVertically(
+                animationSpec = androidx.compose.animation.core.spring(
+                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                )
+            ) { it } + androidx.compose.animation.fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
         Column(
             Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .background(Color.Black.copy(alpha = 0.45f))
                 .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
-            // Filmstrip
-            if (filmstrip.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth().height(28.dp)) {
-                    filmstrip.forEach { bmp ->
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.weight(1f).height(28.dp)
-                            )
-                        } else {
-                            Box(Modifier.weight(1f).height(28.dp).background(Color.DarkGray))
-                        }
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-            }
-
-            ScrubBar(
-                fraction = if (scrubbing) scrubFraction
-                else if (durationMs > 0) positionMs.toFloat() / durationMs else 0f,
-                previewBitmap = if (scrubbing) scrubBitmap else null,
-                previewTimeMs = (durationMs * scrubFraction).toLong(),
-                onScrubStart = { f ->
+            // Samsung-style filmstrip scrubber: drag the strip under the
+            // fixed center playhead; main view follows live.
+            FilmstripScrubber(
+                frames = filmFrames,
+                durationMs = durationMs,
+                positionMs = positionMs,
+                isPlaying = isPlaying,
+                onScrubStart = {
                     wasPlayingBeforeScrub = player.isPlaying
                     player.pause()
                     scrubbing = true
-                    scrubFraction = f
                 },
-                onScrub = { f -> scrubFraction = f },
-                onScrubEnd = { f ->
+                onScrub = { t ->
+                    scrubTimeMs = t
+                    player.seekTo(t)
+                },
+                onScrubEnd = { t ->
                     scrubbing = false
-                    player.seekTo((durationMs * f).toLong())
+                    player.seekTo(t)
                     if (wasPlayingBeforeScrub) player.play()
+                },
+                onTogglePlay = {
+                    if (player.isPlaying) player.pause() else player.play()
                 }
             )
 
@@ -625,20 +582,27 @@ fun VideoPlayer(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = {
-                    if (player.isPlaying) player.pause() else player.play()
-                }) {
-                    Icon(
-                        if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (isPlaying) "暂停" else "播放",
-                        tint = Color.White
-                    )
+                if (mediaItem != null) {
+                    IconButton(onClick = {
+                        val pos = player.currentPosition
+                        scope.launch {
+                            val saved = com.cjy.gallery.data.MediaOps
+                                .captureFrame(context, mediaItem, pos)
+                            android.widget.Toast.makeText(
+                                context,
+                                if (saved != null) "已保存当前帧" else "截取失败",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            if (saved != null) onMediaSaved()
+                        }
+                    }) {
+                        Icon(
+                            Icons.Filled.PhotoCamera,
+                            contentDescription = "截取当前帧",
+                            tint = Color.White
+                        )
+                    }
                 }
-                Text(
-                    "${formatTime(if (scrubbing) (durationMs * scrubFraction).toLong() else positionMs)} / ${formatTime(durationMs)}",
-                    color = Color.White,
-                    fontSize = 13.sp
-                )
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = {
                     speed = when (speed) {
@@ -729,6 +693,29 @@ fun VideoPlayer(
                         }
                     }
                 }
+                IconButton(onClick = {
+                    looping = !looping
+                    player.repeatMode = if (looping) Player.REPEAT_MODE_ONE
+                    else Player.REPEAT_MODE_OFF
+                }) {
+                    Icon(
+                        Icons.Filled.Repeat,
+                        contentDescription = "循环播放",
+                        tint = if (looping) Color(0xFF8AB4F8) else Color.White
+                    )
+                }
+                if (mediaItem != null) {
+                    IconButton(onClick = {
+                        trimRange = 0f..1f
+                        showTrim = true
+                    }) {
+                        Icon(
+                            Icons.Filled.ContentCut,
+                            contentDescription = "剪辑",
+                            tint = Color.White
+                        )
+                    }
+                }
                 IconButton(onClick = onFullscreen) {
                     Icon(
                         Icons.Filled.Fullscreen,
@@ -738,111 +725,329 @@ fun VideoPlayer(
                 }
             }
         }
+        } // AnimatedVisibility
+
+        // Trim dialog
+        if (showTrim && mediaItem != null) {
+            AlertDialog(
+                onDismissRequest = { if (!trimming) showTrim = false },
+                title = { Text("剪辑视频") },
+                text = {
+                    Column {
+                        Text(
+                            "保留 ${formatTime((durationMs * trimRange.start).toLong())}" +
+                                " – ${formatTime((durationMs * trimRange.endInclusive).toLong())}" +
+                                "，导出为新视频（原视频不动）"
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        androidx.compose.material3.RangeSlider(
+                            value = trimRange,
+                            onValueChange = { trimRange = it },
+                            valueRange = 0f..1f,
+                            enabled = !trimming
+                        )
+                        if (trimming) {
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(
+                                progress = { trimProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !trimming,
+                        onClick = {
+                            trimming = true
+                            scope.launch {
+                                val saved = com.cjy.gallery.data.MediaOps.trimVideo(
+                                    context, mediaItem,
+                                    (durationMs * trimRange.start).toLong(),
+                                    (durationMs * trimRange.endInclusive).toLong()
+                                ) { f -> trimProgress = f }
+                                trimming = false
+                                showTrim = false
+                                android.widget.Toast.makeText(
+                                    context,
+                                    if (saved != null) "剪辑已保存" else "剪辑失败",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                                if (saved != null) onMediaSaved()
+                            }
+                        }
+                    ) { Text("导出") }
+                },
+                dismissButton = {
+                    TextButton(enabled = !trimming, onClick = { showTrim = false }) {
+                        Text("取消")
+                    }
+                }
+            )
+        }
     }
 }
 
+/**
+ * Samsung Gallery-style filmstrip scrubber.
+ *
+ * A strip of real frame thumbnails sits at the bottom; a fixed center
+ * playhead marks the position. Dragging moves the strip under the playhead
+ * and the main view follows live. During playback the strip auto-scrolls.
+ * A time pill above the strip center shows "current / total" with the
+ * pause/play button inside.
+ */
 @Composable
-private fun ScrubBar(
-    fraction: Float,
-    previewBitmap: Bitmap?,
-    previewTimeMs: Long,
-    onScrubStart: (Float) -> Unit,
-    onScrub: (Float) -> Unit,
-    onScrubEnd: (Float) -> Unit
+private fun FilmstripScrubber(
+    frames: List<Bitmap?>,
+    durationMs: Long,
+    positionMs: Long,
+    isPlaying: Boolean,
+    onScrubStart: () -> Unit,
+    onScrub: (Long) -> Unit,
+    onScrubEnd: (Long) -> Unit,
+    onTogglePlay: () -> Unit
 ) {
     val density = LocalDensity.current
-    BoxWithConstraints(
-        Modifier
-            .fillMaxWidth()
-            .height(64.dp)
-    ) {
-        val widthPx = with(density) { maxWidth.toPx() }
-        var dragFraction by remember { mutableFloatStateOf(fraction) }
-        val shown = if (previewBitmap != null) dragFraction else fraction
+    val scope = rememberCoroutineScope()
+    val scrollState = androidx.compose.foundation.rememberScrollState()
+    val cellW = 54.dp
+    val cellH = 64.dp
+    var scrubbing by remember { mutableStateOf(false) }
+    var displayTimeMs by remember { mutableLongStateOf(positionMs) }
+    var lastSeekAt by remember { mutableLongStateOf(0L) }
 
-        // Preview bubble following the finger
-        if (previewBitmap != null) {
-            val bubbleW = 120.dp
-            val xPx = (widthPx * shown).roundToInt() -
-                with(density) { (bubbleW / 2).toPx() }.roundToInt()
-            Column(
-                Modifier
-                    .offset { IntOffset(xPx.coerceIn(0, (widthPx - with(density) { bubbleW.toPx() }).roundToInt().coerceAtLeast(0)), 0) }
-                    .width(bubbleW),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Image(
-                    bitmap = previewBitmap.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .width(bubbleW)
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(8.dp))
-                )
-                Text(formatTime(previewTimeMs), color = Color.White, fontSize = 11.sp)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val viewportW = maxWidth
+        val cellWPx = with(density) { cellW.toPx() }
+        val count = frames.size.coerceAtLeast(1)
+        val maxScrollPx = ((count - 1) * cellWPx).coerceAtLeast(1f)
+        val sidePad = ((viewportW - cellW) / 2).coerceAtLeast(0.dp)
+
+        fun timeForScroll(scrollPx: Int): Long =
+            if (durationMs <= 0) 0L
+            else (durationMs * (scrollPx / maxScrollPx)).toLong().coerceIn(0, durationMs)
+
+        fun scrollForTime(t: Long): Int =
+            if (durationMs <= 0) 0
+            else (maxScrollPx * t / durationMs).roundToInt()
+
+        // Track scroll position: user drag => scrub; programmatic => ignore
+        LaunchedEffect(scrollState.value) {
+            if (scrollState.isScrollInProgress) {
+                if (!scrubbing) {
+                    scrubbing = true
+                    onScrubStart()
+                }
+                val t = timeForScroll(scrollState.value)
+                displayTimeMs = t
+                val now = System.currentTimeMillis()
+                if (now - lastSeekAt >= 80) {
+                    lastSeekAt = now
+                    onScrub(t)
+                }
+            }
+        }
+        LaunchedEffect(scrollState.isScrollInProgress) {
+            if (!scrollState.isScrollInProgress && scrubbing) {
+                scrubbing = false
+                onScrubEnd(timeForScroll(scrollState.value))
+            }
+        }
+        // Auto-scroll during playback
+        LaunchedEffect(positionMs, scrubbing) {
+            if (!scrubbing && !scrollState.isScrollInProgress && durationMs > 0) {
+                displayTimeMs = positionMs
+                val target = scrollForTime(positionMs)
+                if (kotlin.math.abs(scrollState.value - target) > 2) {
+                    scrollState.scrollTo(target)
+                }
             }
         }
 
-        // Track + thumb + gestures
-        Box(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(28.dp)
-                .pointerInput(widthPx) {
-                    detectTapGestures { offset ->
-                        val f = (offset.x / widthPx).coerceIn(0f, 1f)
-                        dragFraction = f
-                        onScrubStart(f)
-                        onScrubEnd(f)
+        Column(Modifier.fillMaxWidth()) {
+            // Time pill (pause button + current / total), centered above strip
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onTogglePlay,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (isPlaying) "暂停" else "播放",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        "${formatTime(displayTimeMs)} / ${formatTime(durationMs)}",
+                        color = Color.White,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+
+            Box(Modifier.fillMaxWidth().height(cellH + 8.dp)) {
+                Row(
+                    Modifier
+                        .fillMaxSize()
+                        .androidx.compose.foundation.horizontalScroll(scrollState)
+                        .padding(horizontal = sidePad),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (frames.isEmpty()) {
+                        // Placeholder cells while frames extract
+                        repeat(12) {
+                            Box(
+                                Modifier.size(cellW, cellH)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color.DarkGray)
+                            )
+                        }
+                    } else {
+                        frames.forEachIndexed { idx, bmp ->
+                            Box(
+                                Modifier.size(cellW, cellH)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color.DarkGray)
+                                    .pointerInput(idx) {
+                                        detectTapGestures {
+                                            scope.launch {
+                                                scrollState.animateScrollTo(
+                                                    (idx * cellWPx).roundToInt()
+                                                )
+                                            }
+                                        }
+                                    }
+                            ) {
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-                .pointerInput(widthPx) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            val f = (offset.x / widthPx).coerceIn(0f, 1f)
-                            dragFraction = f
-                            onScrubStart(f)
-                        },
-                        onDragEnd = { onScrubEnd(dragFraction) },
-                        onDragCancel = { onScrubEnd(dragFraction) }
-                    ) { change, _ ->
-                        change.consume()
-                        val f = (change.position.x / widthPx).coerceIn(0f, 1f)
-                        dragFraction = f
-                        onScrub(f)
+                // Fixed center playhead
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .width(3.dp)
+                        .height(cellH + 8.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White)
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Extract filmstrip frames progressively with a per-video disk cache
+ * (cacheDir/filmstrip/<keyHash>/f<i>.jpg). ~0.5s spacing for short clips,
+ * capped at 100 frames for long ones. Placeholders (nulls) are emitted
+ * first and filled in as extraction proceeds.
+ */
+private suspend fun loadFilmstrip(
+    context: android.content.Context,
+    uri: Uri,
+    headers: Map<String, String>,
+    cacheKey: String,
+    durationMs: Long,
+    onUpdate: (List<Bitmap?>) -> Unit
+) {
+    val count = when {
+        durationMs <= 0 -> 0
+        durationMs <= 60_000 -> (durationMs / 500).toInt().coerceIn(12, 120)
+        else -> 100
+    }
+    if (count <= 0) return
+    val frames = MutableList<Bitmap?>(count) { null }
+    onUpdate(frames.toList())
+    withContext(Dispatchers.IO) {
+        val dir = java.io.File(
+            context.cacheDir,
+            "filmstrip/${cacheKey.hashCode().toString(16)}_$count"
+        ).apply { mkdirs() }
+        // Disk cache first
+        var allCached = true
+        for (i in 0 until count) {
+            val f = java.io.File(dir, "f$i.jpg")
+            if (f.exists() && f.length() > 0) {
+                frames[i] = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+            } else {
+                allCached = false
+            }
+        }
+        if (frames.any { it != null }) onUpdate(frames.toList())
+        if (allCached) return@withContext
+
+        val retriever = MediaMetadataRetriever()
+        try {
+            if (uri.scheme == "http" || uri.scheme == "https") {
+                retriever.setDataSource(uri.toString(), headers)
+            } else {
+                retriever.setDataSource(context, uri)
+            }
+            for (i in 0 until count) {
+                if (frames[i] != null) continue
+                val tMs = if (count == 1) 0L else durationMs * i / (count - 1)
+                val bmp = try {
+                    retriever.getScaledFrameAtTime(
+                        tMs * 1000,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        162, 192
+                    ) ?: retriever.getFrameAtTime(
+                        tMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    )?.let { raw ->
+                        val ratio = 162f / raw.width.coerceAtLeast(1)
+                        if (raw.width > 162) {
+                            Bitmap.createScaledBitmap(
+                                raw, 162,
+                                (raw.height * ratio).roundToInt().coerceAtLeast(1), true
+                            )
+                        } else raw
                     }
+                } catch (e: Exception) {
+                    null
                 }
-        ) {
-            // Track
-            Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(Color.White.copy(alpha = 0.35f))
-            )
-            // Progress
-            Box(
-                Modifier
-                    .align(Alignment.CenterStart)
-                    .fillMaxWidth(shown.coerceIn(0f, 1f))
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(Color(0xFF7C4DFF))
-            )
-            // Thumb
-            val thumbX = (widthPx * shown).roundToInt() - with(density) { 8.dp.toPx() }.roundToInt()
-            Box(
-                Modifier
-                    .offset { IntOffset(thumbX, 0) }
-                    .align(Alignment.CenterStart)
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(Color.White)
-            )
+                if (bmp != null) {
+                    frames[i] = bmp
+                    runCatching {
+                        java.io.FileOutputStream(java.io.File(dir, "f$i.jpg")).use {
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 75, it)
+                        }
+                    }
+                    onUpdate(frames.toList())
+                }
+            }
+        } catch (e: Exception) {
+            // Filmstrip is best-effort; playback works without it
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 }

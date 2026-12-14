@@ -4,13 +4,42 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Mountains (violet) -->
     <path
-        android:fillColor="#7C4DFF"
-        android:pathData="M0,0h108v108h-108z" />
+        android:fillColor="#7B2FF7"
+        android:pathData="M27,69 L43,49 L54,61 L62,53 L81,69 Z" />
+    <!-- Sun -->
+    <path
+        android:fillColor="#FFC24D"
+        android:pathData="M63,35a5,5 0 1,0 0.01,0zM63,30a5,5 0 1,1 -0.01,0z" />
+    <path
+        android:strokeColor="#FFC24D"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M63,27v-3M63,46v3M54,38h-3M75,38h-3M57,32l-2,-2M71,46l-2,-2M69,32l2,-2M55,46l2,-2" />
+    <!-- Scrub bar track -->
+    <path
+        android:fillColor="#FFD9D2"
+        android:pathData="M32,73.5h44a1.5,1.5 0 0,1 0,3h-44a1.5,1.5 0 0,1 0,-3z" />
+    <!-- Preview bubble -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M24,30h60a6,6 0 0,1 6,6v36a6,6 0 0,1 -6,6h-60a6,6 0 0,1 -6,-6v-36a6,6 0 0,1 6,-6zM30,68l14,-16 10,10 8,-8 16,14z" />
+        android:pathData="M47,57h14a4,4 0 0,1 4,4v5a4,4 0 0,1 -4,4h-5l-2,3 -2,-3h-5a4,4 0 0,1 -4,-4v-5a4,4 0 0,1 4,-4z" />
     <path
-        android:fillColor="#FFD54F"
-        android:pathData="M40,46a5,5 0 1,0 0.01,0zM40,41a5,5 0 1,1 -0.01,0z" />
+        android:fillColor="#FF8A75"
+        android:pathData="M46,68 L51,62 L55,66 L57,64 L62,68 Z" />
+    <path
+        android:fillColor="#FFC24D"
+        android:pathData="M58,61a1.6,1.6 0 1,0 0.01,0zM58,59.4a1.6,1.6 0 1,1 -0.01,0z" />
+    <!-- Scrub thumb -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#7B2FF7"
+        android:strokeWidth="2"
+        android:pathData="M54,70a5,5 0 1,0 0.01,0zM54,65a5,5 0 1,1 -0.01,0z" />
+    <!-- Photo frame -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4.5"
+        android:pathData="M34,26h40a8,8 0 0,1 8,8v40a8,8 0 0,1 -8,8h-40a8,8 0 0,1 -8,-8v-40a8,8 0 0,1 8,-8z" />
 </vector>

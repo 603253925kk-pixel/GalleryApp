@@ -1,0 +1,121 @@
+package com.cjy.gallery.data
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class SortMode { DATE_NEW, DATE_OLD, NAME, SIZE }
+enum class GroupMode { DAY, MONTH, NONE }
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+data class CustomAlbum(val name: String, val relativePath: String)
+
+/** User preferences + custom album registry + hidden-album PIN. */
+object GalleryPrefs {
+    private fun prefs(context: Context) =
+        context.getSharedPreferences("gallery_prefs", Context.MODE_PRIVATE)
+
+    fun gridColumns(context: Context): Int =
+        prefs(context).getInt("grid_columns", 3).coerceIn(2, 6)
+
+    fun setGridColumns(context: Context, v: Int) =
+        prefs(context).edit().putInt("grid_columns", v.coerceIn(2, 6)).apply()
+
+    fun sortMode(context: Context): SortMode =
+        runCatching { SortMode.valueOf(prefs(context).getString("sort", "DATE_NEW")!!) }
+            .getOrDefault(SortMode.DATE_NEW)
+
+    fun setSortMode(context: Context, v: SortMode) =
+        prefs(context).edit().putString("sort", v.name).apply()
+
+    fun groupMode(context: Context): GroupMode =
+        runCatching { GroupMode.valueOf(prefs(context).getString("group", "DAY")!!) }
+            .getOrDefault(GroupMode.DAY)
+
+    fun setGroupMode(context: Context, v: GroupMode) =
+        prefs(context).edit().putString("group", v.name).apply()
+
+    fun themeMode(context: Context): ThemeMode =
+        runCatching { ThemeMode.valueOf(prefs(context).getString("theme", "DARK")!!) }
+            .getOrDefault(ThemeMode.DARK)
+
+    fun setThemeMode(context: Context, v: ThemeMode) =
+        prefs(context).edit().putString("theme", v.name).apply()
+
+    fun dynamicColor(context: Context): Boolean =
+        prefs(context).getBoolean("dynamic_color", true)
+
+    fun setDynamicColor(context: Context, v: Boolean) =
+        prefs(context).edit().putBoolean("dynamic_color", v).apply()
+
+    fun trashRetentionDays(context: Context): Int =
+        prefs(context).getInt("trash_retention", 30)
+
+    fun setTrashRetentionDays(context: Context, v: Int) =
+        prefs(context).edit().putInt("trash_retention", v).apply()
+
+    fun slideshowIntervalSec(context: Context): Int =
+        prefs(context).getInt("slideshow_sec", 3).coerceIn(1, 30)
+
+    fun setSlideshowIntervalSec(context: Context, v: Int) =
+        prefs(context).edit().putInt("slideshow_sec", v.coerceIn(1, 30)).apply()
+
+    // ---- Custom albums (registry so empty albums exist before any file lands) ----
+    fun customAlbums(context: Context): List<CustomAlbum> {
+        val raw = prefs(context).getString("custom_albums", "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map {
+                val o = arr.getJSONObject(it)
+                CustomAlbum(o.getString("name"), o.getString("path"))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveCustomAlbums(context: Context, albums: List<CustomAlbum>) {
+        val arr = JSONArray()
+        albums.forEach {
+            arr.put(JSONObject().put("name", it.name).put("path", it.relativePath))
+        }
+        prefs(context).edit().putString("custom_albums", arr.toString()).apply()
+    }
+
+    fun addCustomAlbum(context: Context, name: String): CustomAlbum {
+        val clean = name.trim().replace(Regex("[/\\\\]"), "_")
+        val album = CustomAlbum(clean, "Pictures/$clean/")
+        val all = customAlbums(context).filter { it.relativePath != album.relativePath } + album
+        saveCustomAlbums(context, all)
+        return album
+    }
+
+    fun removeCustomAlbum(context: Context, relativePath: String) {
+        saveCustomAlbums(context, customAlbums(context).filter { it.relativePath != relativePath })
+    }
+
+    fun renameCustomAlbum(context: Context, relativePath: String, newName: String) {
+        val clean = newName.trim().replace(Regex("[/\\\\]"), "_")
+        saveCustomAlbums(
+            context,
+            customAlbums(context).map {
+                if (it.relativePath == relativePath) it.copy(name = clean) else it
+            }
+        )
+    }
+
+    // ---- Album cover choice: bucketId -> media id ----
+    fun albumCoverId(context: Context, bucketId: Long): Long =
+        prefs(context).getLong("cover_$bucketId", -1L)
+
+    fun setAlbumCoverId(context: Context, bucketId: Long, mediaId: Long) =
+        prefs(context).edit().putLong("cover_$bucketId", mediaId).apply()
+
+    // ---- Hidden album PIN (fallback when biometric unavailable) ----
+    fun hiddenPin(context: Context): String? =
+        prefs(context).getString("hidden_pin", null)
+
+    fun setHiddenPin(context: Context, pin: String?) {
+        val e = prefs(context).edit()
+        if (pin.isNullOrEmpty()) e.remove("hidden_pin") else e.putString("hidden_pin", pin)
+        e.apply()
+    }
+}

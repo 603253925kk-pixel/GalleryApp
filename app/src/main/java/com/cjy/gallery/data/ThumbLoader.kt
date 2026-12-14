@@ -1,0 +1,154 @@
+package com.cjy.gallery.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.util.LruCache
+import android.util.Size
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+
+/**
+ * Thumbnail pipeline: memory LRU + persistent disk cache (keyed by
+ * id+size+date so edits invalidate), MediaStore thumbnails first for
+ * content:// items, grid-size decode only, bounded IO pool so scrolling
+ * never janks. In-flight requests are de-duplicated.
+ */
+object ThumbLoader {
+    private const val THUMB_PX = 360
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(4))
+    private val memCache = object : LruCache<String, Bitmap>(
+        ((Runtime.getRuntime().maxMemory() / 1024) / 8).toInt().coerceAtLeast(16 * 1024)
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+    private val inFlight = mutableMapOf<String, Deferred<Bitmap?>>()
+
+    private fun key(item: MediaItem): String =
+        "${item.id}_${item.sizeBytes}_${item.dateAddedSec}_${item.filePath?.hashCode() ?: 0}"
+
+    private fun diskFile(context: Context, key: String): File {
+        val dir = File(context.cacheDir, "thumbs").apply { mkdirs() }
+        val hash = MessageDigest.getInstance("MD5")
+            .digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
+        return File(dir, "$hash.jpg")
+    }
+
+    fun peek(item: MediaItem): Bitmap? = memCache.get(key(item))
+
+    suspend fun load(context: Context, item: MediaItem): Bitmap? {
+        val k = key(item)
+        memCache.get(k)?.let { return it }
+        val deferred = synchronized(inFlight) {
+            inFlight.getOrPut(k) {
+                scope.async { loadInternal(context, item, k) }
+            }
+        }
+        return try {
+            deferred.await()
+        } finally {
+            synchronized(inFlight) { inFlight.remove(k) }
+        }
+    }
+
+    private suspend fun loadInternal(context: Context, item: MediaItem, k: String): Bitmap? {
+        // 1) Disk cache
+        val disk = diskFile(context, k)
+        if (disk.exists() && disk.length() > 0) {
+            BitmapFactory.decodeFile(disk.absolutePath)?.let {
+                memCache.put(k, it)
+                return it
+            }
+        }
+        // 2) MediaStore thumbnail (fast, pre-generated) for content:// items
+        var bmp: Bitmap? = null
+        if (item.uri.scheme == "content") {
+            bmp = runCatching {
+                context.contentResolver.loadThumbnail(item.uri, Size(THUMB_PX, THUMB_PX), null)
+            }.getOrNull()
+        }
+        // 3) Fallback decode at grid size
+        if (bmp == null) {
+            bmp = if (item.isVideo) videoFrame(context, item) else decodeImage(context, item)
+        }
+        if (bmp != null) {
+            val scaled = scaleTo(bmp, THUMB_PX)
+            memCache.put(k, scaled)
+            runCatching {
+                FileOutputStream(disk).use {
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 80, it)
+                }
+            }
+            return scaled
+        }
+        return null
+    }
+
+    private fun scaleTo(bmp: Bitmap, maxPx: Int): Bitmap {
+        if (bmp.width <= maxPx && bmp.height <= maxPx) return bmp
+        val ratio = maxPx.toFloat() / maxOf(bmp.width, bmp.height)
+        return Bitmap.createScaledBitmap(
+            bmp,
+            (bmp.width * ratio).toInt().coerceAtLeast(1),
+            (bmp.height * ratio).toInt().coerceAtLeast(1),
+            true
+        )
+    }
+
+    private fun decodeImage(context: Context, item: MediaItem): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        if (item.filePath != null) {
+            BitmapFactory.decodeFile(item.filePath, bounds)
+        } else {
+            context.contentResolver.openInputStream(item.uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+        }
+        var sample = 1
+        while (bounds.outWidth / sample > THUMB_PX * 2 ||
+            bounds.outHeight / sample > THUMB_PX * 2
+        ) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        if (item.filePath != null) {
+            BitmapFactory.decodeFile(item.filePath, opts)
+        } else {
+            context.contentResolver.openInputStream(item.uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+        }
+    }.getOrNull()
+
+    private fun videoFrame(context: Context, item: MediaItem): Bitmap? {
+        val r = MediaMetadataRetriever()
+        return try {
+            when {
+                item.uri.scheme == "http" || item.uri.scheme == "https" ->
+                    r.setDataSource(item.uri.toString(), emptyMap())
+                item.filePath != null -> r.setDataSource(item.filePath)
+                else -> r.setDataSource(context, item.uri)
+            }
+            r.getScaledFrameAtTime(
+                0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, THUMB_PX, THUMB_PX
+            ) ?: r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { r.release() }
+        }
+    }
+
+    /** Warm the cache for a batch (e.g. first screen after load). */
+    fun prefetch(context: Context, items: List<MediaItem>) {
+        scope.async {
+            items.take(60).forEach { load(context, it) }
+        }
+    }
+}

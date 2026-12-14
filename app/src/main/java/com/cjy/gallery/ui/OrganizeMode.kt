@@ -97,6 +97,7 @@ fun OrganizeMode(
     var lastAction by remember { mutableStateOf<LastAction?>(null) }
     var showAlbumPicker by remember { mutableStateOf(false) }
     var offsetX by remember { mutableFloatStateOf(0f) }
+    var dragging by remember { mutableStateOf(false) }
     var offsetY by remember { mutableFloatStateOf(0f) }
 
     val total = items.size
@@ -173,7 +174,9 @@ fun OrganizeMode(
                 .padding(12.dp)
                 .pointerInput(current.id) {
                     detectDragGestures(
+                        onDragStart = { dragging = true },
                         onDragEnd = {
+                            dragging = false
                             val threshold = 140f
                             when {
                                 offsetX > threshold -> advance(OrganizeAction.KEEP)
@@ -186,6 +189,7 @@ fun OrganizeMode(
                             }
                         },
                         onDragCancel = {
+                            dragging = false
                             offsetX = 0f
                             offsetY = 0f
                         }
@@ -197,11 +201,32 @@ fun OrganizeMode(
                 },
             contentAlignment = Alignment.Center
         ) {
-            val rotation by animateFloatAsState(offsetX / 40f, label = "rot")
+            // Spring settle: stiff while dragging (follows finger), bouncy on release
+            val settleSpec = if (dragging) {
+                androidx.compose.animation.core.spring<Float>(
+                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessHigh
+                )
+            } else {
+                androidx.compose.animation.core.spring<Float>(
+                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                )
+            }
+            val displayX by animateFloatAsState(offsetX, settleSpec, label = "cardX")
+            val displayY by animateFloatAsState(offsetY, settleSpec, label = "cardY")
+            val rotation by animateFloatAsState(
+                displayX / 40f,
+                androidx.compose.animation.core.spring(
+                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
+                ),
+                label = "rot"
+            )
             Box(
                 Modifier
                     .fillMaxSize()
-                    .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                    .offset { IntOffset(displayX.roundToInt(), displayY.roundToInt()) }
                     .graphicsLayer { rotationZ = rotation }
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color.DarkGray)

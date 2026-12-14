@@ -109,6 +109,13 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-common:1.5.1")
     implementation("androidx.media3:media3-datasource:1.5.1")
+    implementation("androidx.media3:media3-transformer:1.5.1")
+    implementation("androidx.media3:media3-effect:1.5.1")
+
+    // EXIF details, biometric lock for hidden album, ML Kit OCR (Chinese+Latin)
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 
     // SAF document access
     implementation("androidx.documentfile:documentfile:1.0.1")
