@@ -1,3 +1,13 @@
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.kotlin.dsl.support.serviceOf
+import org.gradle.tooling.events.FinishEvent
+import org.gradle.tooling.events.OperationCompletionListener
+import org.gradle.tooling.events.failure.Failure
+import org.gradle.tooling.events.task.TaskFailureResult
+import org.gradle.tooling.events.task.TaskFinishEvent
+
 plugins {
     id("com.android.application")
     // Kotlin support is built into AGP 9; only the Compose compiler plugin is applied.
@@ -180,3 +190,50 @@ val verify16k by tasks.registering {
     }
 }
 tasks.named("assembleDebug") { dependsOn(verify16k) }
+
+// ---- CI failure reporter: print concise causes at end of build (issue #1 log tail) ----
+abstract class FailureReporter :
+    BuildService<BuildServiceParameters.None>,
+    OperationCompletionListener,
+    AutoCloseable {
+
+    private val failures = mutableListOf<String>()
+
+    override fun onFinish(event: FinishEvent) {
+        if (event is TaskFinishEvent && event.result is TaskFailureResult) {
+            val path = event.descriptor.taskPath
+            (event.result as TaskFailureResult).failures.forEach { f ->
+                failures += "TASK $path: " + describe(f)
+            }
+        }
+    }
+
+    private fun describe(f: Failure): String {
+        val sb = StringBuilder()
+        sb.append(f.message ?: f.description ?: f.toString())
+        var causes = f.causes
+        var depth = 0
+        while (causes.isNotEmpty() && depth < 4) {
+            val c = causes.first()
+            sb.append(" <-CAUSED-BY- ").append(c.message ?: c.description ?: c.toString())
+            causes = c.causes
+            depth++
+        }
+        return sb.toString().replace("\n", " | ").take(1600)
+    }
+
+    override fun close() {
+        if (failures.isNotEmpty()) {
+            println("::error::FAILURE-REPORT-BEGIN")
+            failures.forEach { println("::error::$it") }
+            println("::error::FAILURE-REPORT-END")
+        } else {
+            println("::notice::FAILURE-REPORT no task failures recorded")
+        }
+    }
+}
+
+val failureReporter = gradle.sharedServices.registerIfAbsent(
+    "failureReporter", FailureReporter::class
+) {}
+gradle.serviceOf<BuildEventsListenerRegistry>().onTaskCompletion(failureReporter)
