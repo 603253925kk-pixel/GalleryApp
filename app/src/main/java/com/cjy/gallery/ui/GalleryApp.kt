@@ -372,8 +372,16 @@ fun GalleryApp() {
     var reloading by remember { mutableStateOf(false) }
     var trashStale by remember { mutableStateOf(true) }
     suspend fun reloadTrash() {
-        MediaRepository.loadMediaResult(context, trashedOnly = true)
-            .onSuccess { trashed = it; trashStale = false }
+        // Build-44: trash tab shows MediaStore trash AND app-trash
+        // items (the latter were invisible before, looking deleted).
+        val mediaStoreTrashed = MediaRepository.loadMediaResult(context, trashedOnly = true)
+            .getOrDefault(emptyList())
+        val appTrashed = withContext(Dispatchers.IO) {
+            com.cjy.gallery.data.AppTrash.loadItems(context)
+        }
+        trashed = (mediaStoreTrashed + appTrashed)
+            .sortedByDescending { it.displayDateMs }
+        trashStale = false
     }
     suspend fun reload() {
         if (reloading) return
@@ -408,25 +416,43 @@ fun GalleryApp() {
     var afterConsentCancelled by remember { mutableStateOf<(() -> Unit)?>(null) }
     var consentMoveId by remember { mutableLongStateOf(-1L) }
     var consentRenameId by remember { mutableLongStateOf(-1L) }
+    var consentTrashId by remember { mutableLongStateOf(-1L) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         val moveId = consentMoveId
         val renameId = consentRenameId
+        val trashId = consentTrashId
         consentMoveId = -1L
         consentRenameId = -1L
+        consentTrashId = -1L
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
                 if (moveId >= 0) MediaRepository.retryPendingMove(context, moveId)
                 if (renameId >= 0) MediaOps.retryPendingRename(context, renameId)
+                if (trashId >= 0) {
+                    // Build-44: approval must RETRY the trash write
+                    // (the old chain launched consent and never
+                    // retried, so nothing was ever trashed).
+                    val outcome = MediaRepository.retryPendingTrash(context, trashId)
+                    if (outcome.failedNames.isNotEmpty()) {
+                        Toast.makeText(
+                            context,
+                            "有 ${outcome.failedNames.size} 项没能移到回收站",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
                 afterConsent?.invoke()
                 afterConsent = null
                 afterConsentCancelled = null
                 reload()
+                reloadTrash()
             }
         } else {
             if (moveId >= 0) MediaRepository.clearPendingMove(moveId)
             if (renameId >= 0) MediaOps.clearPendingRename(renameId)
+            if (trashId >= 0) MediaRepository.clearPendingTrash(trashId)
             afterConsentCancelled?.invoke()
             afterConsent = null
             afterConsentCancelled = null
@@ -447,9 +473,33 @@ fun GalleryApp() {
             afterConsentCancelled = onCancelled
             consentMoveId = MediaRepository.pendingMove?.requestId ?: -1L
             consentRenameId = MediaOps.pendingRename?.requestId ?: -1L
+            consentTrashId = MediaRepository.pendingTrash?.requestId ?: -1L
             consentLauncher.launch(
                 IntentSenderRequest.Builder(pending.intentSender).build()
             )
+        }
+    }
+
+    // Build-44: every trash/restore action goes through the
+    // verified engine; failures toast instead of vanishing silently.
+    fun trashWithFeedback(toTrash: List<MediaItem>, trash: Boolean = true) {
+        if (toTrash.isEmpty()) return
+        scope.launch {
+            val outcome = MediaRepository.trashItems(context, toTrash, trash)
+            if (outcome.consent != null) {
+                launchConsent(outcome.consent)
+            } else {
+                if (outcome.failedNames.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        if (trash) "有 ${outcome.failedNames.size} 项没能移到回收站"
+                        else "有 ${outcome.failedNames.size} 项恢复失败",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                reload()
+                reloadTrash()
+            }
         }
     }
 
@@ -736,9 +786,15 @@ fun GalleryApp() {
             // Purge app file-trash older than retention; warm thumbnail cache
             withContext(Dispatchers.IO) {
                 val retentionMs = GalleryPrefs.trashRetentionDays(context) * 86_400_000L
+                com.cjy.gallery.data.AppTrash.purgeExpired(context, retentionMs)
+                // Legacy app-trash files without manifest entries.
+                val known = com.cjy.gallery.data.AppTrash.entries(context)
+                    .mapTo(HashSet()) { it.trashFileName }
                 val trashDir = java.io.File(context.getExternalFilesDir(null), "trash")
                 trashDir.listFiles()?.forEach { f ->
-                    if (System.currentTimeMillis() - f.lastModified() > retentionMs) f.delete()
+                    if (f.name !in known &&
+                        System.currentTimeMillis() - f.lastModified() > retentionMs
+                    ) f.delete()
                 }
             }
             ThumbLoader.prefetch(context, items)
@@ -1021,47 +1077,8 @@ fun GalleryApp() {
                             externalItems = emptyList()
                             startInEditor = false
                         },
-                        onTrash = { item ->
-                            if (item.uri.scheme == "content") {
-                                launchConsent(
-                                    MediaRepository.trashRequest(context, listOf(item.uri), true)
-                                )
-                            } else if (item.filePath != null) {
-                                scope.launch(Dispatchers.IO) {
-                                    val trashDir = java.io.File(
-                                        context.getExternalFilesDir(null), "trash"
-                                    ).apply { mkdirs() }
-                                    val src = java.io.File(item.filePath)
-                                    if (src.exists()) {
-                                        runCatching {
-                                            src.renameTo(java.io.File(trashDir, src.name))
-                                        }
-                                    }
-                                    reload()
-                                }
-                            }
-                        },
-                        onRestore = { item ->
-                            if (item.uri.scheme == "content") {
-                                launchConsent(
-                                    MediaRepository.trashRequest(context, listOf(item.uri), false)
-                                )
-                            } else if (item.filePath != null) {
-                                scope.launch(Dispatchers.IO) {
-                                    val trashDir = java.io.File(
-                                        context.getExternalFilesDir(null), "trash"
-                                    )
-                                    val src = java.io.File(
-                                        trashDir, java.io.File(item.filePath).name
-                                    )
-                                    val dst = java.io.File(item.filePath)
-                                    if (src.exists()) {
-                                        runCatching { src.renameTo(dst) }
-                                    }
-                                    reload()
-                                }
-                            }
-                        },
+                        onTrash = { item -> trashWithFeedback(listOf(item), true) },
+                        onRestore = { item -> trashWithFeedback(listOf(item), false) },
                         onFavorite = { item ->
                             launchConsent(
                                 MediaRepository.favoriteRequest(
@@ -1235,11 +1252,7 @@ fun GalleryApp() {
                                     Icon(Icons.Filled.Favorite, contentDescription = "收藏")
                                 }
                                 IconButton(onClick = {
-                                    launchConsent(
-                                        MediaRepository.trashRequest(
-                                            context, selectedItems.map { it.uri }, true
-                                        )
-                                    )
+                                    trashWithFeedback(selectedItems, true)
                                     selection = emptySet()
                                 }) {
                                     Icon(Icons.Filled.Delete, contentDescription = "删除")
@@ -1466,11 +1479,7 @@ fun GalleryApp() {
                                 Text("移动")
                             }
                             Button(onClick = {
-                                launchConsent(
-                                    MediaRepository.trashRequest(
-                                        context, selectedItems.map { it.uri }, true
-                                    )
-                                )
+                                trashWithFeedback(selectedItems, true)
                                 selection = emptySet()
                             }) { Text("移到回收站") }
                         }
@@ -1675,13 +1684,7 @@ fun GalleryApp() {
                                     viewerStartId = item.id
                                 },
                                 albumPaths = albums.map { it.name to it.relativePath },
-                                onTrash = { item ->
-                                    launchConsent(
-                                        MediaRepository.trashRequest(
-                                            context, listOf(item.uri), true
-                                        )
-                                    )
-                                },
+                                onTrash = { item -> trashWithFeedback(listOf(item), true) },
                                 onFavorite = { item ->
                                     launchConsent(
                                         MediaRepository.favoriteRequest(
@@ -1731,11 +1734,8 @@ fun GalleryApp() {
                                 },
                                 onUndo = { last ->
                                     when (last.action) {
-                                        OrganizeAction.TRASH -> launchConsent(
-                                            MediaRepository.trashRequest(
-                                                context, listOf(last.item.uri), false
-                                            )
-                                        )
+                                        OrganizeAction.TRASH ->
+                                            trashWithFeedback(listOf(last.item), false)
                                         OrganizeAction.FAVORITE -> launchConsent(
                                             MediaRepository.favoriteRequest(
                                                 context, listOf(last.item.uri), false
@@ -1759,38 +1759,53 @@ fun GalleryApp() {
                     Tab.TRASH -> TrashList(
                         items = trashed,
                         gridState = trashGridState,
-                        onRestore = { item ->
-                            // Build-39: repository requests no longer
-                            // throw, but keep a UI-level guard so a
-                            // trash action can never crash the app.
-                            runCatching {
-                                launchConsent(
-                                    MediaRepository.trashRequest(context, listOf(item.uri), false)
-                                )
-                            }.onFailure {
-                                Toast.makeText(
-                                    context, "恢复失败，请重试", Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        },
+                        onRestore = { item -> trashWithFeedback(listOf(item), false) },
                         onDeleteForever = { item ->
-                            runCatching {
-                                launchConsent(
-                                    MediaRepository.deleteRequest(context, listOf(item.uri))
-                                )
-                            }.onFailure {
-                                Toast.makeText(
-                                    context, "删除失败，请重试", Toast.LENGTH_SHORT
-                                ).show()
+                            scope.launch {
+                                val appTrash = withContext(Dispatchers.IO) {
+                                    com.cjy.gallery.data.AppTrash.isAppTrashItem(context, item)
+                                }
+                                if (appTrash) {
+                                    withContext(Dispatchers.IO) {
+                                        com.cjy.gallery.data.AppTrash.deleteForever(context, item)
+                                    }
+                                    reloadTrash()
+                                } else {
+                                    runCatching {
+                                        launchConsent(
+                                            MediaRepository.deleteRequest(context, listOf(item.uri))
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context, "删除失败，请重试", Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
                             }
                         },
                         onEmptyTrash = {
-                            runCatching {
-                                emptyTrashChain(trashed.map { it.uri })
-                            }.onFailure {
-                                Toast.makeText(
-                                    context, "清空失败，请重试", Toast.LENGTH_SHORT
-                                ).show()
+                            scope.launch {
+                                val appItems = withContext(Dispatchers.IO) {
+                                    trashed.filter {
+                                        com.cjy.gallery.data.AppTrash.isAppTrashItem(context, it)
+                                    }
+                                }
+                                withContext(Dispatchers.IO) {
+                                    appItems.forEach {
+                                        com.cjy.gallery.data.AppTrash.deleteForever(context, it)
+                                    }
+                                }
+                                val mediaUris = trashed
+                                    .filter { it !in appItems }
+                                    .map { it.uri }
+                                runCatching {
+                                    if (mediaUris.isNotEmpty()) emptyTrashChain(mediaUris)
+                                    else reloadTrash()
+                                }.onFailure {
+                                    Toast.makeText(
+                                        context, "清空失败，请重试", Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             }
                         }
                     )
@@ -1991,26 +2006,7 @@ fun GalleryApp() {
             BackHandler { showCleanup = false }
             CleanupScreen(
                 items = items,
-                onTrash = { item ->
-                    if (item.uri.scheme == "content") {
-                        launchConsent(
-                            MediaRepository.trashRequest(context, listOf(item.uri), true)
-                        )
-                    } else if (item.filePath != null) {
-                        scope.launch(Dispatchers.IO) {
-                            val trashDir = java.io.File(
-                                context.getExternalFilesDir(null), "trash"
-                            ).apply { mkdirs() }
-                            val src = java.io.File(item.filePath)
-                            if (src.exists()) {
-                                runCatching {
-                                    src.renameTo(java.io.File(trashDir, src.name))
-                                }
-                            }
-                            reload()
-                        }
-                    }
-                },
+                onTrash = { item -> trashWithFeedback(listOf(item), true) },
                 onClose = { showCleanup = false }
             )
         }
@@ -2100,35 +2096,7 @@ fun GalleryApp() {
                 DuplicatesScreen(
                     items = items,
                     onClose = { showDuplicates = false },
-                    onTrashItems = { toTrash ->
-                        val mediaStoreUris = toTrash
-                            .filter { it.uri.scheme == "content" }
-                            .map { it.uri }
-                        if (mediaStoreUris.isNotEmpty()) {
-                            launchConsent(
-                                MediaRepository.trashRequest(context, mediaStoreUris, true)
-                            )
-                        }
-                        // File-based items: move into app trash dir (recoverable by file)
-                        scope.launch(Dispatchers.IO) {
-                            val trashDir = java.io.File(
-                                context.getExternalFilesDir(null), "trash"
-                            ).apply { mkdirs() }
-                            toTrash.filter { it.filePath != null && it.uri.scheme != "content" }
-                                .forEach { item ->
-                                    runCatching {
-                                        val src = java.io.File(item.filePath!!)
-                                        src.renameTo(
-                                            java.io.File(
-                                                trashDir,
-                                                "${System.currentTimeMillis()}_${src.name}"
-                                            )
-                                        )
-                                    }
-                                }
-                            reload()
-                        }
-                    }
+                    onTrashItems = { toTrash -> trashWithFeedback(toTrash, true) }
                 )
             }
         }

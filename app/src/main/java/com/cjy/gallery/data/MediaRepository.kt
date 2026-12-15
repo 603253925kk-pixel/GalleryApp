@@ -303,17 +303,22 @@ object MediaRepository {
             MediaStore.MediaColumns.VOLUME_NAME
         )
         val row = runCatching {
-            val cursor = if (Build.VERSION.SDK_INT >= 30) {
-                val args = Bundle().apply {
-                    putInt(
-                        MediaStore.QUERY_ARG_MATCH_TRASHED,
-                        MediaStore.MATCH_INCLUDE
-                    )
+            // Bundle-args query first (sees trashed rows); some
+            // providers reject query args on item URIs, so fall back
+            // to a plain query before giving up (build-44).
+            val cursor = runCatching {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val args = Bundle().apply {
+                        putInt(
+                            MediaStore.QUERY_ARG_MATCH_TRASHED,
+                            MediaStore.MATCH_INCLUDE
+                        )
+                    }
+                    resolver.query(candidate, projection, args, null)
+                } else {
+                    resolver.query(candidate, projection, null, null, null)
                 }
-                resolver.query(candidate, projection, args, null)
-            } else {
-                resolver.query(candidate, projection, null, null, null)
-            }
+            }.getOrNull() ?: resolver.query(candidate, projection, null, null, null)
             cursor?.use { c ->
                 if (!c.moveToFirst()) return@use null
                 val id = c.getLong(0)
@@ -361,41 +366,230 @@ object MediaRepository {
         uris.mapNotNull { resolveRow(context, it) }
             .distinctBy { it.uri }
 
+    // -----------------------------------------------------------------
+    // Build-44: unified, verified trash engine.
+    //
+    // User retest 2026-12-15: organize-mode delete never landed in
+    // the trash. Device evidence: MediaStore trashing itself works
+    // (IS_TRASHED update renames to .trashed-*), but no .trashed-*
+    // file had ever been produced by the app — the old trashRequest
+    // chain failed silently (rows dropped by sanitize, or
+    // createTrashRequest throwing for Files-collection URIs, or the
+    // IS_TRASHED fallback throwing a RecoverableSecurityException
+    // whose consent was launched but never retried). Worse, items
+    // moved to the app file-trash dir were invisible in the trash
+    // tab, which only loaded MediaStore-trashed rows.
+    //
+    // The engine below is the ONLY trash path now:
+    //  1. direct IS_TRASHED update (MATCH_INCLUDE), then VERIFY by
+    //     re-querying the row;
+    //  2. RecoverableSecurityException -> stage a pending retry and
+    //     return the consent intent (approval retries the update);
+    //  3. createTrashRequest consent for typed-collection URIs
+    //     (approval re-verifies; still failing falls through);
+    //  4. app-trash move (file into the app trash dir + manifest),
+    //     shown in the trash tab alongside MediaStore trash;
+    //  5. anything left is reported as failed — the UI toasts it.
+    // No step ever permanently deletes. Every outcome is appended
+    // to files/trash-log.txt for silent diagnosis.
+    // -----------------------------------------------------------------
+
+    data class TrashOutcome(
+        val consent: PendingIntent?,
+        val doneIds: List<Long>,
+        val failedNames: List<String>
+    )
+
+    data class PendingTrash(val requestId: Long, val items: List<MediaItem>, val trash: Boolean)
+
+    @Volatile
+    var pendingTrash: PendingTrash? = null
+        private set
+
+    private val trashSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun clearPendingTrash(requestId: Long) {
+        if (pendingTrash?.requestId == requestId) pendingTrash = null
+    }
+
+    private fun trashLog(context: Context, line: String) {
+        runCatching {
+            val f = java.io.File(context.filesDir, "trash-log.txt")
+            if (f.exists() && f.length() > 200_000) f.writeText("")
+            f.appendText("${System.currentTimeMillis()} $line\n")
+        }
+    }
+
+    private fun matchIncludeArgs(): Bundle = Bundle().apply {
+        putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+    }
+
+    /** Current IS_TRASHED for [uri], or null when unreadable. */
+    private fun queryTrashed(context: Context, uri: Uri): Boolean? {
+        val projection = arrayOf(MediaStore.Files.FileColumns.IS_TRASHED)
+        val viaArgs = runCatching {
+            if (Build.VERSION.SDK_INT >= 30) {
+                context.contentResolver.query(uri, projection, matchIncludeArgs(), null)
+            } else {
+                context.contentResolver.query(uri, projection, null, null, null)
+            }?.use { c -> if (c.moveToFirst()) c.getInt(0) == 1 else null }
+        }.getOrNull()
+        if (viaArgs != null) return viaArgs
+        // Plain-query fallback: a live row is visible, a trashed one is not.
+        return runCatching {
+            context.contentResolver.query(uri, projection, null, null, null)
+                ?.use { c -> if (c.moveToFirst()) c.getInt(0) == 1 else true }
+        }.getOrNull()
+    }
+
+    /** Direct IS_TRASHED write; returns rows changed, or -1 on exception. */
+    private fun writeTrashed(context: Context, uri: Uri, trash: Boolean): Int {
+        val values = ContentValues().apply {
+            put(MediaStore.Files.FileColumns.IS_TRASHED, if (trash) 1 else 0)
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                context.contentResolver.update(uri, values, matchIncludeArgs())
+            } else {
+                context.contentResolver.update(uri, values, null, null)
+            }
+        } catch (e: Exception) {
+            throw e
+        }
+    }
+
+    /**
+     * Trash (or restore) [items] through the verified engine.
+     * Returns a consent intent to launch when user approval is
+     * required; approval must call [retryPendingTrash].
+     */
+    suspend fun trashItems(
+        context: Context,
+        items: List<MediaItem>,
+        trash: Boolean
+    ): TrashOutcome = withContext(Dispatchers.IO) {
+        trashItemsInternal(context, items, trash, allowConsent = true)
+    }
+
+    suspend fun retryPendingTrash(context: Context, requestId: Long): TrashOutcome =
+        withContext(Dispatchers.IO) {
+            val pending = pendingTrash
+            if (pending == null || pending.requestId != requestId) {
+                return@withContext TrashOutcome(null, emptyList(), emptyList())
+            }
+            pendingTrash = null
+            trashLog(context, "retry pendingTrash id=$requestId items=${pending.items.size}")
+            trashItemsInternal(context, pending.items, pending.trash, allowConsent = false)
+        }
+
+    private fun trashItemsInternal(
+        context: Context,
+        items: List<MediaItem>,
+        trash: Boolean,
+        allowConsent: Boolean
+    ): TrashOutcome {
+        val done = mutableListOf<Long>()
+        val failed = mutableListOf<String>()
+        var consent: PendingIntent? = null
+        val consentItems = mutableListOf<MediaItem>()
+        val platformConsentItems = mutableListOf<MediaItem>()
+
+        for (item in items) {
+            // App-trash items restore/delete through the manifest.
+            if (!trash && AppTrash.isAppTrashItem(context, item)) {
+                if (AppTrash.restore(context, item)) {
+                    done += item.id
+                    trashLog(context, "restore app-trash ok ${item.name}")
+                } else {
+                    failed += item.name
+                    trashLog(context, "restore app-trash FAILED ${item.name}")
+                }
+                continue
+            }
+            val row = resolveRow(context, item.uri)
+                ?: item.filePath?.let { lookupUriByPath(context, it) }
+                    ?.let { resolveRow(context, it) }
+            if (row == null) {
+                // Unindexed/scanned file: app-trash move is the only route.
+                if (trash && AppTrash.moveIn(context, item)) {
+                    done += item.id
+                    trashLog(context, "trash app-move (unresolved) ok ${item.name}")
+                } else {
+                    failed += item.name
+                    trashLog(context, "trash unresolved FAILED ${item.name} uri=${item.uri}")
+                }
+                continue
+            }
+            val uri = row.uri
+            var settled = false
+            try {
+                val rows = writeTrashed(context, uri, trash)
+                val verified = queryTrashed(context, uri) == trash
+                if (rows > 0 && verified) {
+                    done += item.id
+                    settled = true
+                    trashLog(context, "trash direct ok ${item.name} rows=$rows")
+                } else {
+                    trashLog(
+                        context,
+                        "trash direct unverified ${item.name} rows=$rows verified=$verified"
+                    )
+                }
+            } catch (e: Exception) {
+                val intent = recoverableIntent(e)
+                if (intent != null && allowConsent) {
+                    if (consent == null) consent = intent
+                    consentItems += item
+                    settled = true // deferred to consent retry
+                    trashLog(context, "trash needs consent ${item.name}")
+                } else {
+                    trashLog(context, "trash direct threw ${item.name}: ${e.message}")
+                }
+            }
+            if (settled) continue
+            // Platform trash request (typed collections only).
+            if (allowConsent && Build.VERSION.SDK_INT >= 30 && isTypedCollection(uri)) {
+                val intent = runCatching {
+                    MediaStore.createTrashRequest(context.contentResolver, listOf(uri), trash)
+                }.onFailure {
+                    trashLog(context, "createTrashRequest threw ${item.name}: ${it.message}")
+                }.getOrNull()
+                if (intent != null) {
+                    if (consent == null) consent = intent
+                    platformConsentItems += item
+                    trashLog(context, "trash via platform consent ${item.name}")
+                    continue
+                }
+            }
+            // Last resort: app-trash move (trash only; restore has no fallback).
+            if (trash && AppTrash.moveIn(context, item, uri)) {
+                done += item.id
+                trashLog(context, "trash app-move ok ${item.name}")
+            } else {
+                failed += item.name
+                trashLog(context, "trash FAILED ${item.name}")
+            }
+        }
+
+        val deferred = consentItems + platformConsentItems
+        if (consent != null && deferred.isNotEmpty()) {
+            pendingTrash = PendingTrash(trashSeq.incrementAndGet(), deferred, trash)
+        }
+        return TrashOutcome(consent, done, failed)
+    }
+
+    private fun isTypedCollection(uri: Uri): Boolean {
+        val s = uri.toString()
+        return s.contains("/images/media") || s.contains("/video/media") ||
+            s.contains("/audio/media")
+    }
+
     private fun recoverableIntent(e: Exception): PendingIntent? =
         (e as? android.app.RecoverableSecurityException)?.userAction?.actionIntent
 
-    /** Returns a PendingIntent the caller must launch, or null if done directly. */
-    fun trashRequest(context: Context, uris: List<Uri>, trash: Boolean): PendingIntent? {
-        val rows = sanitizeRequestUris(context, uris)
-        if (rows.isEmpty()) return null
-        val canonical = rows.map { it.uri }
-        if (Build.VERSION.SDK_INT >= 30) {
-            runCatching {
-                return MediaStore.createTrashRequest(context.contentResolver, canonical, trash)
-            }.onFailure {
-                android.util.Log.w("MediaRepository", "createTrashRequest failed", it)
-            }
-            // Fallback: direct IS_TRASHED update (app-owned / manage-media),
-            // or the recoverable-consent intent when approval is required.
-            val values = ContentValues().apply {
-                put(MediaStore.Files.FileColumns.IS_TRASHED, if (trash) 1 else 0)
-            }
-            var consent: PendingIntent? = null
-            canonical.forEach { uri ->
-                try {
-                    context.contentResolver.update(uri, values, null, null)
-                } catch (e: Exception) {
-                    if (consent == null) consent = recoverableIntent(e)
-                }
-            }
-            return consent
-        }
-        // API 29 fallback: direct delete only when un-trashing is impossible; delete outright
-        if (trash) {
-            canonical.forEach { runCatching { context.contentResolver.delete(it, null, null) } }
-        }
-        return null
-    }
+    // trashRequest was replaced by the verified trashItems engine
+    // above (build-44). Its API<30 branch permanently deleted —
+    // removed so no trash path can ever degrade into a delete.
 
     fun favoriteRequest(context: Context, uris: List<Uri>, favorite: Boolean): PendingIntent? {
         val rows = sanitizeRequestUris(context, uris)
