@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Undo
@@ -99,7 +102,10 @@ fun OrganizeMode(
     onExit: () -> Unit,
     // H8: changes only when the user picks a different organize filter —
     // a fresh snapshot is taken then, never when trash/move shrinks items.
-    sessionKey: Any = Unit
+    sessionKey: Any = Unit,
+    // Inner screen: card in the center, album target rail on the right
+    // (tap a target or drag the card onto it to move).
+    expanded: Boolean = false
 ) {
     val context = LocalContext.current
     // H8: snapshot the queue on entry. Trash/move reloads shrink `items`,
@@ -181,13 +187,16 @@ fun OrganizeMode(
             return@Column
         }
 
-        // Card area with swipe gestures
+        @Composable
+        fun CardArea(areaModifier: Modifier) {
+        val cur = current ?: return
         Box(
-            Modifier
-                .weight(1f)
-                .fillMaxWidth()
+            areaModifier
                 .padding(12.dp)
-                .pointerInput(current.id) {
+                // Inner screen: long-press drag the card onto an album
+                // target. Quick swipes still win (drag needs long-press).
+                .mediaDragSource(expanded, cur.id, emptySet())
+                .pointerInput(cur.id) {
                     detectDragGestures(
                         onDragStart = { dragging = true },
                         onDragEnd = {
@@ -246,15 +255,15 @@ fun OrganizeMode(
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color.DarkGray)
             ) {
-                if (current.isVideo) {
-                    VideoThumb(current)
+                if (cur.isVideo) {
+                    VideoThumb(cur)
                 } else {
                     AsyncImage(
                         model = coil.request.ImageRequest.Builder(LocalContext.current)
-                            .data(current.uri)
+                            .data(cur.uri)
                             .size(1080)
                             .build(),
-                        contentDescription = current.name,
+                        contentDescription = cur.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -266,6 +275,35 @@ fun OrganizeMode(
                     offsetY < -60f -> HintBadge("收藏", Color(0xFFAD1457), Alignment.TopCenter)
                 }
             }
+        }
+
+
+        }
+
+        if (expanded) {
+            Row(Modifier.weight(1f).fillMaxWidth()) {
+                CardArea(Modifier.weight(1f).fillMaxHeight())
+                OrganizeAlbumRail(
+                    albumPaths = albumPaths,
+                    currentPath = current.relativePath,
+                    onPick = { path, name ->
+                        android.widget.Toast.makeText(
+                            context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        advance(OrganizeAction.MOVE, toPath = path)
+                    },
+                    onNewAlbum = { showAlbumPicker = true },
+                    onDropCurrent = { path, name ->
+                        android.widget.Toast.makeText(
+                            context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        advance(OrganizeAction.MOVE, toPath = path)
+                    },
+                    currentId = current.id
+                )
+            }
+        } else {
+            CardArea(Modifier.weight(1f).fillMaxWidth())
         }
 
         Text(
@@ -323,6 +361,106 @@ fun OrganizeMode(
                 advance(OrganizeAction.MOVE, toPath = path)
             }
         )
+    }
+}
+
+
+/**
+ * Inner-screen organize target rail: tap an album to move the current
+ * card there, or drag the card onto it. Swipe gestures and the bottom
+ * buttons keep working exactly as on the cover screen.
+ */
+@Composable
+private fun OrganizeAlbumRail(
+    albumPaths: List<Pair<String, String>>,
+    currentPath: String,
+    currentId: Long,
+    onPick: (String, String) -> Unit,
+    onNewAlbum: () -> Unit,
+    onDropCurrent: (String, String) -> Unit
+) {
+    var dropHighlight by remember { mutableStateOf<String?>(null) }
+    Column(
+        Modifier.width(260.dp).fillMaxHeight()
+            .background(Color(0xFF101014))
+            .padding(vertical = 8.dp)
+    ) {
+        Text(
+            "移动到相册",
+            color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+        )
+        Text(
+            "点相册直接移动，或长按卡片拖过来",
+            color = Color.Gray, fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 14.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        LazyColumn(Modifier.weight(1f)) {
+            items(albumPaths, key = { it.second }) { (name, path) ->
+                val isCurrent = path == currentPath
+                val highlighted = dropHighlight == path
+                Row(
+                    Modifier.fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .mediaDropTarget(
+                            onHover = { hover ->
+                                dropHighlight = if (hover) path else null
+                            },
+                            onDrop = { ids ->
+                                if (currentId in ids && !isCurrent) {
+                                    onDropCurrent(path, name)
+                                }
+                            }
+                        )
+                        .background(
+                            if (highlighted) Color.White.copy(alpha = 0.14f)
+                            else Color.Transparent
+                        )
+                        .then(
+                            if (highlighted) {
+                                Modifier.border(
+                                    2.dp, MaterialTheme.colorScheme.primary,
+                                    RoundedCornerShape(8.dp)
+                                )
+                            } else Modifier
+                        )
+                        .clickable(enabled = !isCurrent) { onPick(path, name) }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Folder,
+                        contentDescription = null,
+                        tint = if (isCurrent) Color.Gray else Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        name,
+                        color = if (isCurrent) Color.Gray else Color.White,
+                        fontSize = 14.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (isCurrent) {
+                        Text("当前", color = Color.Gray, fontSize = 11.sp)
+                    } else if (highlighted) {
+                        Text(
+                            "松手移动", color = MaterialTheme.colorScheme.primary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+        }
+        TextButton(
+            onClick = onNewAlbum,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
+        ) {
+            Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("新建相册并移动")
+        }
     }
 }
 

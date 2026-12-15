@@ -133,6 +133,11 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.foundation:foundation")
 
+    // Foldable dual interaction systems: WindowSizeClass breakpoints +
+    // Jetpack WindowManager folding-feature posture (tabletop / book).
+    implementation("androidx.compose.material3:material3-window-size-class")
+    implementation("androidx.window:window:1.3.0")
+
     // Media3 ExoPlayer (+ HLS for m3u8, DASH, RTSP)
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")

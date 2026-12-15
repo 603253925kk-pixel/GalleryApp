@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -1019,405 +1021,19 @@ fun VideoPlayer(
             } else null
     } else null
 
-    Box(modifier.background(Color.Black)) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    this.player = player
-                    useController = false
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    setShutterBackgroundColor(android.graphics.Color.BLACK)
-                    playerViewRef = this
-                    // Re-cap the upscale output when the view size changes
-                    // (fold/rotate, M2). applyEnhance skips unchanged
-                    // effect lists, so this never rebuilds needlessly.
-                    addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
-                        if (r - l != orr - ol || b - t != ob - ot) {
-                            applyEnhance()
-                        }
-                    }
-                }
-            },
-            update = { view ->
-                // Player instance changes when uri changes; rebind so the
-                // view never keeps a released player.
-                if (view.player !== player) view.player = player
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+    // Foldable player layouts: inner screen adds a right side panel
+    // (info / chapters / subtitles / AI), half-opened (flex) puts the
+    // video on the top half and the full control deck below the hinge.
+    // The player and every state holder above survive the switch —
+    // only containers change, playback never resets.
+    val fold = LocalFoldState.current
+    BoxWithConstraints(modifier.background(Color.Black)) {
+        val flex = fold.isTabletop
+        val expandedPanel = !flex && maxWidth >= 720.dp
+        val totalHeight = maxHeight
 
-        // Playback error overlay: a failure must never look like a silent
-        // black screen.
-        playerError?.let { err ->
-            Column(
-                Modifier
-                    .align(Alignment.Center)
-                    .padding(24.dp)
-                    .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
-                    .padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    err,
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                )
-                Spacer(Modifier.height(12.dp))
-                TextButton(onClick = {
-                    playerError = null
-                    player.prepare()
-                    player.playWhenReady = true
-                }) {
-                    Text("重试", color = Color(0xFF8AB4F8), fontSize = 15.sp)
-                }
-            }
-        }
-
-        // While scrubbing, the main view shows the frame under the playhead
-        if (scrubbing && scrubFrame != null) {
-            Image(
-                bitmap = scrubFrame.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        // Double-tap sides: -10s / +10s ; single tap toggles chrome (Samsung-style)
-        Row(Modifier.fillMaxSize()) {
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxSize()
-                    .pointerInput(player) {
-                        detectTapGestures(
-                            onTap = { onToggleChrome() },
-                            onDoubleTap = {
-                                player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
-                            },
-                            onLongPress = {
-                                if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
-                                    // Enhancement on: long-press compares original.
-                                    enhanceParams.showOriginal = true
-                                } else {
-                                    // Enhancement off: long-press = 2x speed.
-                                    speedBeforeBoost = speed
-                                    player.setPlaybackSpeed(2f)
-                                    boost2x = true
-                                }
-                            },
-                            onPress = {
-                                tryAwaitRelease()
-                                enhanceParams.showOriginal = false
-                                if (boost2x) {
-                                    boost2x = false
-                                    player.setPlaybackSpeed(speedBeforeBoost)
-                                }
-                            }
-                        )
-                    }
-            )
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxSize()
-                    .pointerInput(player) {
-                        detectTapGestures(
-                            onTap = { onToggleChrome() },
-                            onDoubleTap = {
-                                player.seekTo(
-                                    (player.currentPosition + 10_000).coerceAtMost(durationMs)
-                                )
-                            },
-                            onLongPress = {
-                                if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
-                                    enhanceParams.showOriginal = true
-                                } else {
-                                    speedBeforeBoost = speed
-                                    player.setPlaybackSpeed(2f)
-                                    boost2x = true
-                                }
-                            },
-                            onPress = {
-                                tryAwaitRelease()
-                                enhanceParams.showOriginal = false
-                                if (boost2x) {
-                                    boost2x = false
-                                    player.setPlaybackSpeed(speedBeforeBoost)
-                                }
-                            }
-                        )
-                    }
-            )
-        }
-
-        // Subtitle overlay. Bottom offset always clears the bottom chrome
-        // (time pill + scrubber + action bar + nav inset) when it is shown,
-        // so subtitles never sit on top of the controls.
-        val navBottom = WindowInsets.navigationBars.asPaddingValues()
-            .calculateBottomPadding()
-        val chromeClearance = navBottom + 196.dp +
-            (if (showMore) 64.dp else 0.dp) +
-            (if (showEnhancePanel) 170.dp else 0.dp) +
-            (if (scrubbing) 12.dp else 0.dp)
-        val subBottom by animateDpAsState(
-            targetValue = if (chromeVisible) {
-                maxOf(subBottomDp.dp, chromeClearance + 8.dp)
-            } else {
-                subBottomDp.dp
-            },
-            animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
-            label = "subBottom"
-        )
-        val activeCues = subtitleTracks.getOrNull(activeTrack)?.second
-        // derivedStateOf: the cue lookup re-runs per frame internally but
-        // only invalidates readers when the cue itself changes.
-        val currentCue by remember(activeCues, subOffsetMs) {
-            derivedStateOf {
-                val pos = positionState.longValue - subOffsetMs
-                activeCues?.firstOrNull { pos in it.startMs..it.endMs }
-            }
-        }
-        // Local capture: smart cast does not apply to delegated properties.
-        val cue = currentCue
-        if (embeddedActive && embeddedCueTexts.isNotEmpty()) {
-            Column(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                embeddedCueTexts.forEach { line ->
-                    Text(
-                        line,
-                        color = Color.White,
-                        fontSize = subFontSize.sp,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier
-                            .background(Color.Black.copy(alpha = subBgAlpha))
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
-            }
-        } else if (cue != null) {
-            Column(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                val lines = when (subtitleMode) {
-                    com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL ->
-                        listOf(cue.text)
-                    com.cjy.gallery.subtitle.SubtitleMode.CHINESE ->
-                        listOf(cue.translated ?: cue.text)
-                    com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL ->
-                        listOfNotNull(cue.translated, cue.text)
-                }
-                lines.forEach { line ->
-                    Text(
-                        line,
-                        color = Color.White,
-                        fontSize = subFontSize.sp,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier
-                            .background(Color.Black.copy(alpha = subBgAlpha))
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
-            }
-        }
-
-        // Live stream note
-        if (player.isCurrentMediaItemLive) {
-            Text(
-                "直播流：拉画面预览不可用",
-                color = Color.White,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp)
-                    .background(Color.Black.copy(alpha = 0.5f))
-                    .padding(horizontal = 8.dp, vertical = 2.dp)
-            )
-        }
-
-        // Background subtitle generation: dismissible progress sheet.
-        // Closing it (swipe/back/后台生成) does NOT stop generation.
-        if (showGenSheet && genState != null && !genState.done) {
-            androidx.compose.material3.ModalBottomSheet(
-                onDismissRequest = { showGenSheet = false }
-            ) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 24.dp)
-                ) {
-                    Text(
-                        "生成字幕",
-                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "${genState.stage} · ${(genState.fraction * 100).toInt()}%",
-                        style = androidx.compose.material3.MaterialTheme.typography.bodyMedium
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { genState.fraction.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "生成在后台进行：可以继续看这个视频、切换到别的视频，" +
-                            "甚至离开应用；生成完成后会自动挂上字幕。",
-                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(onClick = {
-                            com.cjy.gallery.subtitle.SubtitleGenQueue
-                                .cancel(context, cacheKey)
-                            showGenSheet = false
-                        }) { Text("取消生成") }
-                        Spacer(Modifier.width(8.dp))
-                        if (genState.paused) {
-                            TextButton(onClick = {
-                                com.cjy.gallery.subtitle.SubtitleGenQueue
-                                    .setPaused(context, false)
-                            }) { Text("继续") }
-                        } else if (genState.active) {
-                            TextButton(onClick = {
-                                com.cjy.gallery.subtitle.SubtitleGenQueue
-                                    .setPaused(context, true)
-                            }) { Text("暂停") }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        androidx.compose.material3.Button(
-                            onClick = { showGenSheet = false }
-                        ) { Text("后台生成") }
-                    }
-                    Text(
-                        "想盯着进度也可以留在这个页面等它完成（立即生成并等待）。",
-                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-        // In-player generation chip (tap to reopen the sheet).
-        if (genState != null && !genState.done && genState.error == null) {
-            Row(
-                Modifier
-                    .align(Alignment.TopStart)
-                    .padding(top = 48.dp, start = 12.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .pointerInput(Unit) {
-                        detectTapGestures(onTap = { showGenSheet = true })
-                    }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "字幕生成中 ${(genState.fraction * 100).toInt()}% · ${genState.stage}",
-                    color = Color.White,
-                    style = androidx.compose.material3.MaterialTheme.typography.labelSmall
-                )
-            }
-        }
-        // Long-press 2x indicator.
-        if (boost2x) {
-            Text(
-                "2x 快进中",
-                color = Color.White,
-                style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 48.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .padding(horizontal = 12.dp, vertical = 5.dp)
-            )
-        }
-        // AB loop indicator.
-        if (abA != null) {
-            Text(
-                if (abB != null) {
-                    "A-B 循环 ${formatTime(abA!!)} – ${formatTime(abB!!)}"
-                } else {
-                    "已设 A 点 ${formatTime(abA!!)}，再点一次设 B"
-                },
-                color = Color.White,
-                style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = if (boost2x) 84.dp else 48.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
-            )
-        }
-        subtitleError?.let { err ->
-            AlertDialog(
-                onDismissRequest = { subtitleError = null },
-                title = { Text("字幕") },
-                text = { Text(err) },
-                confirmButton = {
-                    TextButton(onClick = { subtitleError = null }) { Text("知道了") }
-                }
-            )
-        }
-
-        // Center play indicator when paused (tap to play)
-        if (!isPlaying && !scrubbing && playerError == null) {
-            Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .size(72.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .pointerInput(player) {
-                        detectTapGestures(onTap = { player.play() })
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Filled.PlayArrow,
-                    contentDescription = "播放",
-                    tint = Color.White,
-                    modifier = Modifier.size(44.dp)
-                )
-            }
-        }
-
-        // Bottom chrome (video mode owns the ONLY bottom bar; the viewer
-        // suppresses its photo chrome for videos, Samsung-style).
-        // Layout order top→bottom: time pill, frame scrubber, optional
-        // "more" panel, action bar. Explicit heights + nav-bar insets keep
-        // every element clear of its neighbours on any screen.
-        androidx.compose.animation.AnimatedVisibility(
-            visible = chromeVisible && !isInPip,
-            enter = androidx.compose.animation.slideInVertically(
-                animationSpec = androidx.compose.animation.core.spring(
-                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
-                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
-                )
-            ) { it } + androidx.compose.animation.fadeIn(),
-            exit = androidx.compose.animation.slideOutVertically(
-                animationSpec = androidx.compose.animation.core.spring(
-                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
-                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
-                )
-            ) { it } + androidx.compose.animation.fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter)
-        ) {
+        @Composable
+        fun BottomChrome() {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val wide = maxWidth >= 720.dp
                 val landscape = maxWidth > maxHeight
@@ -2081,7 +1697,416 @@ fun VideoPlayer(
                     }
                 }
             }
-        } // AnimatedVisibility
+        } // BottomChrome
+
+        @Composable
+        fun Stage(stageModifier: Modifier, showBottomChrome: Boolean) {
+        Box(stageModifier) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    this.player = player
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    playerViewRef = this
+                    // Re-cap the upscale output when the view size changes
+                    // (fold/rotate, M2). applyEnhance skips unchanged
+                    // effect lists, so this never rebuilds needlessly.
+                    addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+                        if (r - l != orr - ol || b - t != ob - ot) {
+                            applyEnhance()
+                        }
+                    }
+                }
+            },
+            update = { view ->
+                // Player instance changes when uri changes; rebind so the
+                // view never keeps a released player.
+                if (view.player !== player) view.player = player
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Playback error overlay: a failure must never look like a silent
+        // black screen.
+        playerError?.let { err ->
+            Column(
+                Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp)
+                    .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    err,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                Spacer(Modifier.height(12.dp))
+                TextButton(onClick = {
+                    playerError = null
+                    player.prepare()
+                    player.playWhenReady = true
+                }) {
+                    Text("重试", color = Color(0xFF8AB4F8), fontSize = 15.sp)
+                }
+            }
+        }
+
+        // While scrubbing, the main view shows the frame under the playhead
+        if (scrubbing && scrubFrame != null) {
+            Image(
+                bitmap = scrubFrame.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Double-tap sides: -10s / +10s ; single tap toggles chrome (Samsung-style)
+        Row(Modifier.fillMaxSize()) {
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxSize()
+                    .pointerInput(player) {
+                        detectTapGestures(
+                            onTap = { onToggleChrome() },
+                            onDoubleTap = {
+                                player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
+                            },
+                            onLongPress = {
+                                if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                                    // Enhancement on: long-press compares original.
+                                    enhanceParams.showOriginal = true
+                                } else {
+                                    // Enhancement off: long-press = 2x speed.
+                                    speedBeforeBoost = speed
+                                    player.setPlaybackSpeed(2f)
+                                    boost2x = true
+                                }
+                            },
+                            onPress = {
+                                tryAwaitRelease()
+                                enhanceParams.showOriginal = false
+                                if (boost2x) {
+                                    boost2x = false
+                                    player.setPlaybackSpeed(speedBeforeBoost)
+                                }
+                            }
+                        )
+                    }
+            )
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxSize()
+                    .pointerInput(player) {
+                        detectTapGestures(
+                            onTap = { onToggleChrome() },
+                            onDoubleTap = {
+                                player.seekTo(
+                                    (player.currentPosition + 10_000).coerceAtMost(durationMs)
+                                )
+                            },
+                            onLongPress = {
+                                if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                                    enhanceParams.showOriginal = true
+                                } else {
+                                    speedBeforeBoost = speed
+                                    player.setPlaybackSpeed(2f)
+                                    boost2x = true
+                                }
+                            },
+                            onPress = {
+                                tryAwaitRelease()
+                                enhanceParams.showOriginal = false
+                                if (boost2x) {
+                                    boost2x = false
+                                    player.setPlaybackSpeed(speedBeforeBoost)
+                                }
+                            }
+                        )
+                    }
+            )
+        }
+
+        // Subtitle overlay. Bottom offset always clears the bottom chrome
+        // (time pill + scrubber + action bar + nav inset) when it is shown,
+        // so subtitles never sit on top of the controls.
+        val navBottom = WindowInsets.navigationBars.asPaddingValues()
+            .calculateBottomPadding()
+        val chromeClearance = if (flex) {
+            navBottom + 8.dp
+        } else {
+            navBottom + 196.dp +
+                (if (showMore) 64.dp else 0.dp) +
+                (if (showEnhancePanel) 170.dp else 0.dp) +
+                (if (scrubbing) 12.dp else 0.dp)
+        }
+        val subBottom by animateDpAsState(
+            targetValue = if (chromeVisible) {
+                maxOf(subBottomDp.dp, chromeClearance + 8.dp)
+            } else {
+                subBottomDp.dp
+            },
+            animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
+            label = "subBottom"
+        )
+        val activeCues = subtitleTracks.getOrNull(activeTrack)?.second
+        // derivedStateOf: the cue lookup re-runs per frame internally but
+        // only invalidates readers when the cue itself changes.
+        val currentCue by remember(activeCues, subOffsetMs) {
+            derivedStateOf {
+                val pos = positionState.longValue - subOffsetMs
+                activeCues?.firstOrNull { pos in it.startMs..it.endMs }
+            }
+        }
+        // Local capture: smart cast does not apply to delegated properties.
+        val cue = currentCue
+        if (embeddedActive && embeddedCueTexts.isNotEmpty()) {
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                embeddedCueTexts.forEach { line ->
+                    Text(
+                        line,
+                        color = Color.White,
+                        fontSize = subFontSize.sp,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = subBgAlpha))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        } else if (cue != null) {
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                val lines = when (subtitleMode) {
+                    com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL ->
+                        listOf(cue.text)
+                    com.cjy.gallery.subtitle.SubtitleMode.CHINESE ->
+                        listOf(cue.translated ?: cue.text)
+                    com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL ->
+                        listOfNotNull(cue.translated, cue.text)
+                }
+                lines.forEach { line ->
+                    Text(
+                        line,
+                        color = Color.White,
+                        fontSize = subFontSize.sp,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = subBgAlpha))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+
+        // Live stream note
+        if (player.isCurrentMediaItemLive) {
+            Text(
+                "直播流：拉画面预览不可用",
+                color = Color.White,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
+                    .background(Color.Black.copy(alpha = 0.5f))
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            )
+        }
+
+        // Background subtitle generation: dismissible progress sheet.
+        // Closing it (swipe/back/后台生成) does NOT stop generation.
+        if (showGenSheet && genState != null && !genState.done) {
+            androidx.compose.material3.ModalBottomSheet(
+                onDismissRequest = { showGenSheet = false }
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 24.dp)
+                ) {
+                    Text(
+                        "生成字幕",
+                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "${genState.stage} · ${(genState.fraction * 100).toInt()}%",
+                        style = androidx.compose.material3.MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { genState.fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "生成在后台进行：可以继续看这个视频、切换到别的视频，" +
+                            "甚至离开应用；生成完成后会自动挂上字幕。",
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = {
+                            com.cjy.gallery.subtitle.SubtitleGenQueue
+                                .cancel(context, cacheKey)
+                            showGenSheet = false
+                        }) { Text("取消生成") }
+                        Spacer(Modifier.width(8.dp))
+                        if (genState.paused) {
+                            TextButton(onClick = {
+                                com.cjy.gallery.subtitle.SubtitleGenQueue
+                                    .setPaused(context, false)
+                            }) { Text("继续") }
+                        } else if (genState.active) {
+                            TextButton(onClick = {
+                                com.cjy.gallery.subtitle.SubtitleGenQueue
+                                    .setPaused(context, true)
+                            }) { Text("暂停") }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        androidx.compose.material3.Button(
+                            onClick = { showGenSheet = false }
+                        ) { Text("后台生成") }
+                    }
+                    Text(
+                        "想盯着进度也可以留在这个页面等它完成（立即生成并等待）。",
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        // In-player generation chip (tap to reopen the sheet).
+        if (genState != null && !genState.done && genState.error == null) {
+            Row(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(top = 48.dp, start = 12.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { showGenSheet = true })
+                    }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "字幕生成中 ${(genState.fraction * 100).toInt()}% · ${genState.stage}",
+                    color = Color.White,
+                    style = androidx.compose.material3.MaterialTheme.typography.labelSmall
+                )
+            }
+        }
+        // Long-press 2x indicator.
+        if (boost2x) {
+            Text(
+                "2x 快进中",
+                color = Color.White,
+                style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+            )
+        }
+        // AB loop indicator.
+        if (abA != null) {
+            Text(
+                if (abB != null) {
+                    "A-B 循环 ${formatTime(abA!!)} – ${formatTime(abB!!)}"
+                } else {
+                    "已设 A 点 ${formatTime(abA!!)}，再点一次设 B"
+                },
+                color = Color.White,
+                style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = if (boost2x) 84.dp else 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            )
+        }
+        subtitleError?.let { err ->
+            AlertDialog(
+                onDismissRequest = { subtitleError = null },
+                title = { Text("字幕") },
+                text = { Text(err) },
+                confirmButton = {
+                    TextButton(onClick = { subtitleError = null }) { Text("知道了") }
+                }
+            )
+        }
+
+        // Center play indicator when paused (tap to play)
+        if (!isPlaying && !scrubbing && playerError == null) {
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .pointerInput(player) {
+                        detectTapGestures(onTap = { player.play() })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = "播放",
+                    tint = Color.White,
+                    modifier = Modifier.size(44.dp)
+                )
+            }
+        }
+
+        // Bottom chrome (video mode owns the ONLY bottom bar; the viewer
+        // suppresses its photo chrome for videos, Samsung-style).
+        // Layout order top→bottom: time pill, frame scrubber, optional
+        // "more" panel, action bar. Explicit heights + nav-bar insets keep
+        // every element clear of its neighbours on any screen.
+
+        if (showBottomChrome) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = chromeVisible && !isInPip,
+                enter = androidx.compose.animation.slideInVertically(
+                    animationSpec = androidx.compose.animation.core.spring(
+                        dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                        stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                    )
+                ) { it } + androidx.compose.animation.fadeIn(),
+                exit = androidx.compose.animation.slideOutVertically(
+                    animationSpec = androidx.compose.animation.core.spring(
+                        dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                        stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                    )
+                ) { it } + androidx.compose.animation.fadeOut(),
+                modifier = Modifier.align(Alignment.BottomCenter)
+            ) { BottomChrome() }
+        }
 
 
         // Bookmarks sheet
@@ -2300,6 +2325,419 @@ fun VideoPlayer(
                     }
                 }
             )
+        }
+        } // Stage Box
+        } // Stage
+
+        @Composable
+        fun PlayerSidePanel() {
+            var panelTab by androidx.compose.runtime.saveable.rememberSaveable {
+                mutableIntStateOf(0)
+            }
+            Column(
+                Modifier.width(320.dp).fillMaxHeight()
+                    .background(Color(0xFF141419))
+                    .windowInsetsPadding(WindowInsets.statusBars)
+            ) {
+                androidx.compose.material3.TabRow(
+                    selectedTabIndex = panelTab,
+                    containerColor = Color(0xFF141419),
+                    contentColor = Color.White
+                ) {
+                    listOf("信息", "章节", "字幕", "AI增强").forEachIndexed { idx, label ->
+                        androidx.compose.material3.Tab(
+                            selected = panelTab == idx,
+                            onClick = { panelTab = idx },
+                            text = { Text(label, fontSize = 13.sp) }
+                        )
+                    }
+                }
+                when (panelTab) {
+                    0 -> Column(
+                        Modifier.weight(1f).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            displayName.ifEmpty { mediaItem?.name ?: "视频" },
+                            color = Color.White, fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        fun infoRow(label: String, value: String) {
+                            Row(Modifier.fillMaxWidth()) {
+                                Text(label, color = Color.Gray, fontSize = 13.sp)
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    value, color = Color.White, fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        if (videoW > 0) infoRow("分辨率", "${videoW}×${videoH}")
+                        if (outputW > 0 && outputW != videoW) {
+                            infoRow("增强输出", "${outputW}×${outputH}")
+                        }
+                        if (durationMs > 0) infoRow("时长", formatTime(durationMs))
+                        mediaItem?.let { item ->
+                            infoRow("大小", formatBytes(item.sizeBytes))
+                            infoRow("相册", item.bucketName)
+                            if (item.relativePath.isNotEmpty()) {
+                                infoRow("路径", item.relativePath)
+                            }
+                            item.badge?.let { infoRow("格式", it) }
+                        }
+                        if (isHdr) infoRow("动态范围", "HDR")
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            androidx.compose.material3.Button(
+                                onClick = onFavorite,
+                                modifier = Modifier.weight(1f)
+                            ) { Text(if (isFavorite) "已收藏" else "收藏") }
+                            androidx.compose.material3.Button(
+                                onClick = onShare,
+                                modifier = Modifier.weight(1f)
+                            ) { Text("分享") }
+                        }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = onShowDetails,
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("完整详情") }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = onOpenMediaStrip,
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("切换到其他媒体") }
+                    }
+                    1 -> Column(Modifier.weight(1f)) {
+                        if (mediaItem == null) {
+                            Text(
+                                "云端/网络视频暂不支持章节",
+                                color = Color.Gray, fontSize = 13.sp,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        } else if (chapters.isEmpty()) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text(
+                                    "按画面切换和字幕停顿自动分章，点章节直接跳播。",
+                                    color = Color.Gray, fontSize = 13.sp
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                androidx.compose.material3.Button(
+                                    onClick = {
+                                        if (!chaptersLoading) {
+                                            chaptersLoading = true
+                                            scope.launch {
+                                                val cues =
+                                                    if (activeTrack in subtitleTracks.indices) {
+                                                        subtitleTracks[activeTrack].second
+                                                    } else emptyList()
+                                                chapters =
+                                                    com.cjy.gallery.data.Chapters
+                                                        .compute(context, mediaItem, cues)
+                                                chaptersLoading = false
+                                            }
+                                        }
+                                    },
+                                    enabled = !chaptersLoading,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (chaptersLoading) "分析中…" else "生成章节")
+                                }
+                            }
+                        } else {
+                            androidx.compose.foundation.lazy.LazyColumn(
+                                Modifier.weight(1f)
+                            ) {
+                                androidx.compose.foundation.lazy.items(
+                                    chapters, key = { it.startMs }
+                                ) { chapter ->
+                                    val active = positionState.longValue in
+                                        chapter.startMs until chapter.endMs
+                                    Row(
+                                        Modifier.fillMaxWidth()
+                                            .heightIn(min = 52.dp)
+                                            .background(
+                                                if (active) Color.White.copy(alpha = 0.1f)
+                                                else Color.Transparent
+                                            )
+                                            .clickable { player.seekTo(chapter.startMs) }
+                                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            formatTime(chapter.startMs),
+                                            color = if (active) Color(0xFF8AB4F8)
+                                            else Color.Gray,
+                                            fontSize = 12.sp
+                                        )
+                                        Spacer(Modifier.width(12.dp))
+                                        Text(
+                                            chapter.title,
+                                            color = Color.White, fontSize = 13.sp,
+                                            maxLines = 2,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    2 -> Column(
+                        Modifier.weight(1f).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("字幕轨道", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                activeTrack = -1
+                                embeddedActive = false
+                                player.trackSelectionParameters =
+                                    player.trackSelectionParameters.buildUpon()
+                                        .setTrackTypeDisabled(
+                                            androidx.media3.common.C.TRACK_TYPE_TEXT, true
+                                        ).build()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (activeTrack < 0 && !embeddedActive) "✓ 关闭字幕" else "关闭字幕",
+                                color = Color.White
+                            )
+                        }
+                        subtitleTracks.forEachIndexed { idx, (name, _) ->
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    activeTrack = idx
+                                    embeddedActive = false
+                                    player.trackSelectionParameters =
+                                        player.trackSelectionParameters.buildUpon()
+                                            .setTrackTypeDisabled(
+                                                androidx.media3.common.C.TRACK_TYPE_TEXT, true
+                                            ).build()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    if (idx == activeTrack && !embeddedActive) "✓ $name" else name,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                        embeddedTracks.forEach { (name, group) ->
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    embeddedActive = true
+                                    player.trackSelectionParameters =
+                                        player.trackSelectionParameters.buildUpon()
+                                            .setTrackTypeDisabled(
+                                                androidx.media3.common.C.TRACK_TYPE_TEXT, false
+                                            )
+                                            .setOverrideForType(
+                                                androidx.media3.common.TrackSelectionOverride(
+                                                    group.mediaTrackGroup, 0
+                                                )
+                                            ).build()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (embeddedActive) "✓ $name" else name, color = Color.White)
+                            }
+                        }
+                        HorizontalDivider(color = Color.DarkGray)
+                        Text("显示模式", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL to "原文",
+                                com.cjy.gallery.subtitle.SubtitleMode.CHINESE to "中文",
+                                com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL to "双语"
+                            ).forEach { (mode, label) ->
+                                val selected = subtitleMode == mode
+                                Box(
+                                    Modifier.clip(RoundedCornerShape(50))
+                                        .background(
+                                            if (selected) Color(0xFF8AB4F8)
+                                            else Color.White.copy(alpha = 0.15f)
+                                        )
+                                        .clickable {
+                                            subtitleMode = mode
+                                            com.cjy.gallery.subtitle.SubtitleTranslator
+                                                .setSubtitleMode(context, mode)
+                                            val cues =
+                                                subtitleTracks.getOrNull(activeTrack)?.second
+                                            if (cues != null &&
+                                                mode != com.cjy.gallery.subtitle
+                                                    .SubtitleMode.ORIGINAL &&
+                                                cues.any { it.translated == null }
+                                            ) {
+                                                scope.launch {
+                                                    com.cjy.gallery.subtitle
+                                                        .SubtitleTranslator
+                                                        .translateCues(context, cues)
+                                                    subtitleTracks = subtitleTracks.toList()
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        label,
+                                        color = if (selected) Color.Black else Color.White,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "偏移 ${if (subOffsetMs >= 0) "+" else ""}${subOffsetMs / 1000.0}s",
+                                color = Color.White, fontSize = 13.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            androidx.compose.material3.TextButton(
+                                onClick = { setSubOffset(subOffsetMs + 500) }
+                            ) { Text("提前") }
+                            androidx.compose.material3.TextButton(
+                                onClick = { setSubOffset(subOffsetMs - 500) }
+                            ) { Text("延后") }
+                            androidx.compose.material3.TextButton(
+                                onClick = { setSubOffset(0) }
+                            ) { Text("归零") }
+                        }
+                        HorizontalDivider(color = Color.DarkGray)
+                        if (genState != null && !genState.done) {
+                            Text(
+                                "字幕生成中 ${(genState.fraction * 100).toInt()}% · ${genState.stage}",
+                                color = Color(0xFF8AB4F8), fontSize = 13.sp
+                            )
+                            LinearProgressIndicator(
+                                progress = { genState.fraction.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        androidx.compose.material3.Button(
+                            onClick = { generateSubtitles() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("生成字幕（后台）") }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = { subtitlePicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("选择字幕文件…") }
+                        if (activeTrack >= 0 && !embeddedActive) {
+                            androidx.compose.material3.OutlinedButton(
+                                onClick = {
+                                    val base = displayName.substringBeforeLast('.')
+                                        .ifEmpty { "subtitle" }
+                                    srtExportLauncher.launch("$base.srt")
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("导出字幕（SRT）") }
+                        }
+                    }
+                    else -> Column(
+                        Modifier.weight(1f).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("AI增强", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.cjy.gallery.player.EnhanceMode.entries.forEach { mode ->
+                                val selected = enhanceMode == mode
+                                Box(
+                                    Modifier.clip(RoundedCornerShape(50))
+                                        .background(
+                                            if (selected) Color(0xFF8AB4F8)
+                                            else Color.White.copy(alpha = 0.15f)
+                                        )
+                                        .clickable { setEnhanceMode(mode) }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        mode.label,
+                                        color = if (selected) Color.Black else Color.White,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            buildString {
+                                append("当前：${enhanceMode.label}")
+                                if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                                    if (outputW > 0) append(" · 输出 ${outputW}×${outputH}")
+                                    if (videoW > 0) append("（源 ${videoW}×${videoH}）")
+                                    when {
+                                        isHdr -> append(" · HDR视频已跳过增强以保画质")
+                                        downgradeLevel >= 2 -> append(" · 已自动关闭（性能保护）")
+                                        downgradeLevel == 1 -> append(" · 仅锐化（性能保护）")
+                                        videoH >= 1440 -> append(" · 源已是高清，只做锐化色彩")
+                                    }
+                                }
+                            },
+                            color = Color(0xFFB0BEC5), fontSize = 12.sp
+                        )
+                        if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "原画对比（左原画右增强）",
+                                    color = Color.White, fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                androidx.compose.material3.Switch(
+                                    checked = splitCompare,
+                                    onCheckedChange = { splitCompare = it }
+                                )
+                            }
+                            if (splitCompare) {
+                                androidx.compose.material3.Slider(
+                                    value = splitPos,
+                                    onValueChange = { splitPos = it },
+                                    valueRange = 0.05f..0.95f
+                                )
+                            }
+                            Text(
+                                "长按画面可临时看原画；增强开启时截帧保存增强后的画面。",
+                                color = Color(0xFFB0BEC5), fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        @Composable
+        fun FlexDeck() {
+            Column(
+                Modifier.fillMaxSize().background(Color(0xFF101014))
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        displayName.ifEmpty { mediaItem?.name ?: "视频" },
+                        color = Color.White, fontSize = 14.sp, maxLines = 1,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "半折模式 · 控制台",
+                        color = Color.Gray, fontSize = 11.sp
+                    )
+                }
+                Box(Modifier.weight(1f)) { BottomChrome() }
+            }
+        }
+
+        when {
+            flex -> Column(Modifier.fillMaxSize()) {
+                Stage(
+                    Modifier.fillMaxWidth().height(fold.topPaneHeight(totalHeight)),
+                    showBottomChrome = false
+                )
+                Box(Modifier.weight(1f)) { FlexDeck() }
+            }
+            expandedPanel -> Row(Modifier.fillMaxSize()) {
+                Stage(Modifier.weight(1f).fillMaxHeight(), showBottomChrome = true)
+                PlayerSidePanel()
+            }
+            else -> Stage(Modifier.fillMaxSize(), showBottomChrome = true)
         }
     }
 }

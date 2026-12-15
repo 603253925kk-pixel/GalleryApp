@@ -11,10 +11,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,6 +40,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -245,78 +251,18 @@ fun MpvPlayer(
         }
     }
 
-    Box(modifier.background(Color.Black)) {
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            surfaceRef = holder.surface
-                            engine.attachSurface(holder.surface)
-                        }
+    // Foldable layouts mirror VideoPlayer: inner screen gets a right
+    // info/track panel, half-opened puts controls in the bottom deck.
+    val fold = LocalFoldState.current
+    BoxWithConstraints(modifier.background(Color.Black)) {
+        val flex = fold.isTabletop
+        val expandedPanel = !flex && maxWidth >= 720.dp
+        val totalHeight = maxHeight
 
-                        override fun surfaceChanged(
-                            holder: SurfaceHolder, format: Int, width: Int, height: Int
-                        ) {
-                        }
-
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            surfaceRef = null
-                            engine.attachSurface(null)
-                        }
-                    })
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // Tap toggles chrome
-        Box(
-            Modifier.fillMaxSize().clickable { onToggleChrome() }
-        )
-
-        // Engine badge + AI note
-        Column(
-            Modifier.align(Alignment.TopStart).padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Box(
-                Modifier.clip(RoundedCornerShape(50))
-                    .background(Color(0xFF6A1B9A).copy(alpha = 0.85f))
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-            ) {
-                Text("备用引擎 · mpv", color = Color.White, fontSize = 11.sp)
-            }
-            if (videoInfo.isNotEmpty()) {
-                Text(videoInfo, color = Color(0xFFB0BEC5), fontSize = 11.sp)
-            }
-            Text(
-                "此引擎不支持 AI 增强",
-                color = Color(0xFF90A4AE), fontSize = 11.sp
-            )
-        }
-
-        if (errorText != null) {
+        @Composable
+        fun MpvChrome() {
             Column(
-                Modifier.align(Alignment.Center).padding(24.dp)
-                    .background(Color.Black.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
-                    .padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(errorText!!, color = Color.White, fontSize = 14.sp)
-                Spacer(Modifier.size(12.dp))
-                TextButton(onClick = {
-                    // L22: bump the attempt counter so the load effect
-                    // re-runs for every target kind, content:// included.
-                    errorText = null
-                    loadAttempt++
-                }) { Text("重试", color = Color(0xFF8AB4F8)) }
-            }
-        }
-
-        if (chromeVisible) {
-            Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                Modifier.fillMaxWidth()
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
@@ -479,6 +425,201 @@ fun MpvPlayer(
                     }
                 }
             }
+        }
+
+        @Composable
+        fun Stage(stageModifier: Modifier, showChrome: Boolean) {
+        Box(stageModifier) {
+        AndroidView(
+            factory = { ctx ->
+                SurfaceView(ctx).apply {
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {
+                            surfaceRef = holder.surface
+                            engine.attachSurface(holder.surface)
+                        }
+
+                        override fun surfaceChanged(
+                            holder: SurfaceHolder, format: Int, width: Int, height: Int
+                        ) {
+                        }
+
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            surfaceRef = null
+                            engine.attachSurface(null)
+                        }
+                    })
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+        // Tap toggles chrome
+        Box(
+            Modifier.fillMaxSize().clickable { onToggleChrome() }
+        )
+
+        // Engine badge + AI note
+        Column(
+            Modifier.align(Alignment.TopStart).padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                Modifier.clip(RoundedCornerShape(50))
+                    .background(Color(0xFF6A1B9A).copy(alpha = 0.85f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text("备用引擎 · mpv", color = Color.White, fontSize = 11.sp)
+            }
+            if (videoInfo.isNotEmpty()) {
+                Text(videoInfo, color = Color(0xFFB0BEC5), fontSize = 11.sp)
+            }
+            Text(
+                "此引擎不支持 AI 增强",
+                color = Color(0xFF90A4AE), fontSize = 11.sp
+            )
+        }
+
+        if (errorText != null) {
+            Column(
+                Modifier.align(Alignment.Center).padding(24.dp)
+                    .background(Color.Black.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(errorText!!, color = Color.White, fontSize = 14.sp)
+                Spacer(Modifier.size(12.dp))
+                TextButton(onClick = {
+                    // L22: bump the attempt counter so the load effect
+                    // re-runs for every target kind, content:// included.
+                    errorText = null
+                    loadAttempt++
+                }) { Text("重试", color = Color(0xFF8AB4F8)) }
+            }
+        }
+
+        if (showChrome && chromeVisible) {
+            Box(Modifier.align(Alignment.BottomCenter)) { MpvChrome() }
+        }
+        }
+        }
+
+        @Composable
+        fun MpvSidePanel() {
+            Column(
+                Modifier.width(320.dp).fillMaxHeight()
+                    .background(Color(0xFF141419))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    displayName.ifEmpty { "视频" },
+                    color = Color.White, fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text("备用引擎 · mpv", color = Color(0xFFCE93D8), fontSize = 12.sp)
+                if (videoInfo.isNotEmpty()) {
+                    Text(videoInfo, color = Color(0xFFB0BEC5), fontSize = 12.sp)
+                }
+                if (durationMs > 0) {
+                    Text(
+                        "时长 ${formatTime(durationMs)}",
+                        color = Color.White, fontSize = 13.sp
+                    )
+                }
+                Text(
+                    "此引擎不支持 AI 增强（主引擎支持）",
+                    color = Color(0xFF90A4AE), fontSize = 12.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                Text("音轨", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                val audioTracks = tracks.filter { it.type == "audio" }
+                if (audioTracks.isEmpty()) {
+                    Text("无可选音轨", color = Color.Gray, fontSize = 12.sp)
+                }
+                audioTracks.forEach { t ->
+                    TextButton(
+                        onClick = {
+                            engine.selectAudioTrack(t.id)
+                            tracks = engine.tracks()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            (if (t.selected) "✓ " else "") + trackLabel(t),
+                            color = Color.White
+                        )
+                    }
+                }
+                Text("字幕轨", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                TextButton(
+                    onClick = {
+                        engine.disableSubtitles()
+                        tracks = engine.tracks()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("关闭字幕", color = Color.White) }
+                tracks.filter { it.type == "sub" }.forEach { t ->
+                    TextButton(
+                        onClick = {
+                            engine.selectSubtitleTrack(t.id)
+                            tracks = engine.tracks()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            (if (t.selected) "✓ " else "") + trackLabel(t),
+                            color = Color.White
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onFavorite, modifier = Modifier.weight(1f)) {
+                        Text(if (isFavorite) "已收藏" else "收藏")
+                    }
+                    Button(onClick = onShare, modifier = Modifier.weight(1f)) {
+                        Text("分享")
+                    }
+                }
+                OutlinedButton(onClick = onDelete, modifier = Modifier.fillMaxWidth()) {
+                    Text("删除")
+                }
+            }
+        }
+
+        @Composable
+        fun MpvFlexDeck() {
+            Column(
+                Modifier.fillMaxSize().background(Color(0xFF101014))
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        displayName.ifEmpty { "视频" },
+                        color = Color.White, fontSize = 14.sp, maxLines = 1,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("半折模式 · 控制台", color = Color.Gray, fontSize = 11.sp)
+                }
+                MpvChrome()
+            }
+        }
+
+        when {
+            flex -> Column(Modifier.fillMaxSize()) {
+                Stage(
+                    Modifier.fillMaxWidth().height(fold.topPaneHeight(totalHeight)),
+                    showChrome = false
+                )
+                Box(Modifier.weight(1f)) { MpvFlexDeck() }
+            }
+            expandedPanel -> Row(Modifier.fillMaxSize()) {
+                Stage(Modifier.weight(1f).fillMaxHeight(), showChrome = true)
+                MpvSidePanel()
+            }
+            else -> Stage(Modifier.fillMaxSize(), showChrome = true)
         }
     }
 }
