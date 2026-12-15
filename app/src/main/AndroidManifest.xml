@@ -31,6 +31,7 @@
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|density|uiMode|fontScale"
             android:enableOnBackInvokedCallback="true"
             android:exported="true"
+            android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize">
@@ -38,26 +39,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Let other apps offer this gallery as an image/video viewer -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" />
-                <data android:scheme="file" />
-                <data android:mimeType="image/*" />
-                <data android:mimeType="video/*" />
-            </intent-filter>
-            <!-- No REVIEW handler: Samsung screenshot/camera previews must
-                 not pull this gallery to the foreground uninvited. -->
-            <!-- Edit image -->
-            <intent-filter>
-                <action android:name="android.intent.action.EDIT" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="content" />
-                <data android:scheme="file" />
-                <data android:mimeType="image/*" />
-            </intent-filter>
+            <!-- No VIEW/EDIT/REVIEW on the main task: Samsung's
+                 screenshot starter (SmartCapture GalleryStarterActivity)
+                 fires an implicit VIEW for the captured image; landing
+                 it here hijacked the whole gallery task to the
+                 foreground. External viewing lives in ViewMediaActivity
+                 on its own throwaway task. -->
             <!-- Pick media for other apps -->
             <intent-filter>
                 <action android:name="android.intent.action.PICK" />
@@ -94,6 +81,37 @@
             <meta-data
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
+        </activity>
+
+        <!-- External VIEW/EDIT (file managers, Samsung screenshot
+             starter, other apps): a lightweight single-item viewer on
+             its own task that never touches the main gallery task.
+             content:// only — no file://, no BROWSABLE. -->
+        <activity
+            android:name=".ViewMediaActivity"
+            android:autoRemoveFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|density|uiMode|fontScale"
+            android:enableOnBackInvokedCallback="true"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
+            android:taskAffinity="com.cjy.gallery.viewer"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.EDIT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
         </activity>
 
         <!-- Shizuku (optional privileged shell; user-activated) -->
