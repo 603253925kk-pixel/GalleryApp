@@ -9,6 +9,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -326,7 +327,7 @@ fun OrganizeMode(
                         .background(Color.Black.copy(alpha = 0.5f))
                 ) {
                     Icon(
-                        androidx.compose.material.icons.Icons.Filled.OpenInFull,
+                        Icons.Filled.OpenInFull,
                         contentDescription = "打开查看",
                         tint = Color.White,
                         modifier = Modifier.size(20.dp)
