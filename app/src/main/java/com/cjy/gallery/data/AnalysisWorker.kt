@@ -136,21 +136,38 @@ class AnalysisWorker(
                 .setRequiresBatteryNotLow(true)
                 .build()
 
-        /** Incremental pass (only new/changed files are analyzed). */
+        /**
+         * Incremental pass (only new/changed files are analyzed).
+         *
+         * Expedited (build-51): regular one-time work on
+         * Android 16 is deferred by JobScheduler flexibility
+         * for hours (observed on device: jobs sat Ready=false
+         * with FLEXIBILITY unsatisfied while results stayed
+         * stale). Expedited work bypasses flexibility, so new
+         * media is analyzed promptly; quota exhaustion falls
+         * back to a regular request. REPLACE (not KEEP) so a
+         * stale deferred request never blocks a fresh one —
+         * cancelling a running pass is safe because
+         * fingerprints persist per file.
+         */
         fun enqueueIncremental(context: Context) {
             val request = OneTimeWorkRequestBuilder<AnalysisWorker>()
-                .setConstraints(constraints)
+                .setExpedited(
+                    androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST
+                )
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
-                UNIQUE_NAME, ExistingWorkPolicy.KEEP, request
+                UNIQUE_NAME, ExistingWorkPolicy.REPLACE, request
             )
         }
 
         /** User-forced full pass （重新检测）: clears per-file caches. */
         fun enqueueFull(context: Context) {
             val request = OneTimeWorkRequestBuilder<AnalysisWorker>()
-                .setConstraints(constraints)
+                .setExpedited(
+                    androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST
+                )
                 .setInputData(workDataOf(KEY_FULL to true))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
                 .build()
