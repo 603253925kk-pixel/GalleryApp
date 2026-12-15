@@ -169,6 +169,10 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.coil-kt:coil-video:2.7.0")
     implementation("io.coil-kt:coil-svg:2.7.0")
+    // Shizuku: privileged shell for disabling Samsung Gallery (optional,
+    // user-activated; app works fully without it).
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 
     // Cloud: HTTP + encrypted token storage + Google authorization
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

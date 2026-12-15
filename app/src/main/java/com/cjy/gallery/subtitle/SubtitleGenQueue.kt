@@ -427,7 +427,7 @@ class SubtitleGenWorker(
         fraction: Float
     ) {
         SubtitleGenQueue.publish(context, item.cacheKey, stage, fraction)
-        runCatching { setForeground(foregroundInfo(context, item, stage, fraction)) }
+        runCatching { setForegroundAsync(foregroundInfo(context, item, stage, fraction)) }
     }
 
     private fun foregroundInfo(

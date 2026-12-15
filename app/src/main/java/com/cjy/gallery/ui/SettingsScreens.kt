@@ -134,7 +134,8 @@ fun SettingsScreen(
     onRescan: () -> Unit,
     onOpenDuplicates: () -> Unit,
     onOpenNetworkVideo: (String) -> Unit,
-    onThemeChanged: () -> Unit = {}
+    onThemeChanged: () -> Unit = {},
+    onOpenDefaultPage: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -458,6 +459,22 @@ fun SettingsScreen(
                         includeHiddenIdx = it
                         com.cjy.gallery.data.SmartIndexer.setIncludeHidden(context, it)
                     }
+                }
+            }
+
+            item { SectionTitle("默认相册") }
+            item {
+                SettingCard {
+                    Text("替换三星相册", fontWeight = FontWeight.Bold)
+                    Text(
+                        "把拉画相册设为默认打开图片视频的应用，还可以停用三星相册。" +
+                            "里面有「一键还原」，随时能恢复原样。",
+                        fontSize = 12.sp, color = Color.Gray
+                    )
+                    Button(
+                        onClick = onOpenDefaultPage,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("设为默认相册") }
                 }
             }
 

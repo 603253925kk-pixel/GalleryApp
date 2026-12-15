@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="restore_defaults"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="一键还原"
+        android:shortcutLongLabel="一键还原默认相册">
+        <intent
+            android:action="com.cjy.gallery.ACTION_RESTORE_DEFAULTS"
+            android:targetPackage="com.cjy.gallery"
+            android:targetClass="com.cjy.gallery.MainActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="smart_search"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="智能搜索"
+        android:shortcutLongLabel="智能搜索照片和台词">
+        <intent
+            android:action="com.cjy.gallery.ACTION_SMART_SEARCH"
+            android:targetPackage="com.cjy.gallery"
+            android:targetClass="com.cjy.gallery.MainActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>

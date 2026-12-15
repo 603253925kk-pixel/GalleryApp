@@ -166,6 +166,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.ImageLoader
+import coil.decode.ImageDecoderDecoder
 import coil.compose.AsyncImage
 import coil.compose.LocalImageLoader
 import coil.request.ImageRequest
@@ -299,6 +300,11 @@ fun GalleryApp() {
     var viewerStartMs by rememberSaveable { mutableLongStateOf(0L) }
     var showSmartSearch by rememberSaveable { mutableStateOf(false) }
     var showCleanup by rememberSaveable { mutableStateOf(false) }
+    var showDefaultPage by rememberSaveable { mutableStateOf(false) }
+    var pickMode by remember { mutableStateOf(false) }
+    var pickMultiple by remember { mutableStateOf(false) }
+    var externalItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var startInEditor by remember { mutableStateOf(false) }
     var albumFilter by rememberSaveable { mutableStateOf<Long?>(null) }
     var albumPathFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var collectionFilter by rememberSaveable(
@@ -547,12 +553,90 @@ fun GalleryApp() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // L13: opened via ACTION_VIEW from another app → show that item.
+    // External intents: VIEW/REVIEW/EDIT show the item (folder swipe
+    // resolved once the library loads), PICK/GET_CONTENT enter pick
+    // mode, SEND opens the shared items, shortcuts jump to pages.
     LaunchedEffect(Unit) {
-        val intent = (context as? Activity)?.intent ?: return@LaunchedEffect
-        if (intent.action != Intent.ACTION_VIEW) return@LaunchedEffect
-        val data = intent.data ?: return@LaunchedEffect
-        externalItem = externalViewItem(context, data, intent.type)
+        val activity = context as? Activity ?: return@LaunchedEffect
+        val intent = activity.intent ?: return@LaunchedEffect
+        when (intent.action) {
+            Intent.ACTION_VIEW, Intent.ACTION_REVIEW -> {
+                val data = intent.data ?: return@LaunchedEffect
+                externalItem = externalViewItem(context, data, intent.type)
+            }
+            Intent.ACTION_EDIT -> {
+                val data = intent.data ?: return@LaunchedEffect
+                externalItem = externalViewItem(context, data, intent.type)
+                startInEditor = true
+            }
+            Intent.ACTION_PICK, Intent.ACTION_GET_CONTENT -> {
+                pickMode = true
+                pickMultiple = intent.getBooleanExtra(
+                    Intent.EXTRA_ALLOW_MULTIPLE, false
+                )
+            }
+            Intent.ACTION_SEND -> {
+                val uri = intent.getParcelableExtra<android.net.Uri>(
+                    Intent.EXTRA_STREAM
+                ) ?: intent.data
+                if (uri != null) {
+                    externalViewItem(context, uri, intent.type)?.let {
+                        externalItems = listOf(it)
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = intent.getParcelableArrayListExtra<android.net.Uri>(
+                    Intent.EXTRA_STREAM
+                ) ?: arrayListOf()
+                externalItems = uris.mapNotNull {
+                    externalViewItem(context, it, intent.type)
+                }
+            }
+            Intent.ACTION_SET_WALLPAPER -> {
+                Toast.makeText(
+                    context, "选一张照片，打开后点「设为壁纸」", Toast.LENGTH_LONG
+                ).show()
+            }
+            "com.cjy.gallery.ACTION_RESTORE_DEFAULTS" -> showDefaultPage = true
+            "com.cjy.gallery.ACTION_SMART_SEARCH" -> showSmartSearch = true
+        }
+    }
+
+    // Folder swipe for external VIEW: once the library is loaded, if
+    // the external item is one of ours, open its whole bucket so the
+    // user can swipe within the folder like Samsung Gallery.
+    LaunchedEffect(items, externalItem) {
+        val ext = externalItem ?: return@LaunchedEffect
+        if (items.isEmpty()) return@LaunchedEffect
+        val match = items.firstOrNull { it.uri == ext.uri } ?: return@LaunchedEffect
+        viewerIds = items.filter { it.bucketId == match.bucketId }.map { it.id }
+        viewerStartId = match.id
+        externalItem = null
+    }
+
+    fun returnPick(picked: List<MediaItem>) {
+        val activity = context as? Activity ?: return
+        if (picked.isEmpty()) {
+            activity.setResult(Activity.RESULT_CANCELED)
+            activity.finish()
+            return
+        }
+        val result = Intent().apply {
+            data = picked.first().uri
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (picked.size > 1) {
+                clipData = android.content.ClipData.newUri(
+                    context.contentResolver, "picked", picked.first().uri
+                ).apply {
+                    picked.drop(1).forEach {
+                        addItem(android.content.ClipData.Item(it.uri))
+                    }
+                }
+            }
+        }
+        activity.setResult(Activity.RESULT_OK, result)
+        activity.finish()
     }
 
     LaunchedEffect(hasPermission) {
@@ -658,7 +742,7 @@ fun GalleryApp() {
             // Require resolved items so a restored viewer (process death)
             // waits for the library load instead of closing on empty.
             val viewerOpen = (viewerIds.isNotEmpty() && liveViewerItems.isNotEmpty()) ||
-                singleItem != null
+                singleItem != null || externalItems.isNotEmpty()
             AnimatedContent(
                 targetState = viewerOpen,
                 transitionSpec = {
@@ -667,8 +751,12 @@ fun GalleryApp() {
                 label = "viewerTransition"
             ) { open ->
                 if (open) {
-                    val vItems = singleItem?.let { listOf(it) } ?: liveViewerItems
-                    val vStart = if (singleItem != null) 0 else {
+                    val vItems = when {
+                        externalItems.isNotEmpty() -> externalItems
+                        singleItem != null -> listOf(singleItem)
+                        else -> liveViewerItems
+                    }
+                    val vStart = if (singleItem != null || externalItems.isNotEmpty()) 0 else {
                         liveViewerItems.indexOfFirst { it.id == viewerStartId }
                             .coerceAtLeast(0)
                     }
@@ -678,12 +766,15 @@ fun GalleryApp() {
                         sharedScope = this@SharedTransitionLayout,
                         animatedScope = this@AnimatedContent,
                         startAtMs = viewerStartMs,
+                        startInEditor = startInEditor,
                         onClose = {
                             viewerIds = emptyList()
                             viewerStartId = Long.MIN_VALUE
                             viewerStartMs = 0L
                             networkItem = null
                             externalItem = null
+                            externalItems = emptyList()
+                            startInEditor = false
                         },
                         onTrash = { item ->
                             if (item.uri.scheme == "content") {
@@ -1158,7 +1249,9 @@ fun GalleryApp() {
                                             GalleryPrefs.setGridColumns(context, c)
                                         },
                                         onOpen = { item ->
-                                            if (selectionMode) {
+                                            if (pickMode && !pickMultiple) {
+                                                returnPick(listOf(item))
+                                            } else if (pickMode || selectionMode) {
                                                 selection = toggleSelection(selection, item.id)
                                             } else {
                                                 viewerIds = shown.map { it.id }
@@ -1507,8 +1600,53 @@ fun GalleryApp() {
                     onOpenNetworkVideo = { url ->
                         showSettings = false
                         networkItem = networkVideoItem(url)
+                    },
+                    onOpenDefaultPage = {
+                        showSettings = false
+                        showDefaultPage = true
                     }
                 )
+            }
+        }
+
+        if (showDefaultPage) {
+            BackHandler { showDefaultPage = false }
+            Box(
+                Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                DefaultGalleryScreen(onClose = { showDefaultPage = false })
+            }
+        }
+
+        if (pickMode) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = { returnPick(emptyList()) }) {
+                        Text("取消")
+                    }
+                    Text(
+                        if (pickMultiple) "已选 ${selection.size} 项"
+                        else "点一张照片即可",
+                        fontSize = 14.sp
+                    )
+                    if (pickMultiple) {
+                        Button(
+                            onClick = {
+                                returnPick(items.filter { it.id in selection })
+                            },
+                            enabled = selection.isNotEmpty()
+                        ) { Text("完成") }
+                    } else {
+                        Spacer(Modifier.width(64.dp))
+                    }
+                }
             }
         }
 
@@ -2047,7 +2185,8 @@ private fun ViewerScreen(
     onRename: (MediaItem, String) -> Unit,
     onSaved: () -> Unit,
     albums: List<Pair<String, String>>,
-    startAtMs: Long = 0L
+    startAtMs: Long = 0L,
+    startInEditor: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2059,7 +2198,7 @@ private fun ViewerScreen(
     var chromeVisible by remember { mutableStateOf(true) }
     var showDetails by remember { mutableStateOf(false) }
     var showOcr by remember { mutableStateOf(false) }
-    var showEditor by remember { mutableStateOf(false) }
+    var showEditor by remember { mutableStateOf(startInEditor) }
     var showOverflow by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var showWallpaper by remember { mutableStateOf(false) }
