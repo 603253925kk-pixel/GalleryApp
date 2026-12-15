@@ -170,8 +170,12 @@ class AnalysisWorker(
          * expedited when quota allows, else non-expedited.
          */
         fun enqueueExpeditedFirstRun(context: Context) {
+            // Expedited jobs only support network/storage
+            // constraints — batteryNotLow throws
+            // IllegalArgumentException at build() (build-47
+            // crash). No constraints here; the thermal guard in
+            // doWork still defers under severe throttling.
             val request = OneTimeWorkRequestBuilder<AnalysisWorker>()
-                .setConstraints(constraints)
                 .setExpedited(
                     androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST
                 )
