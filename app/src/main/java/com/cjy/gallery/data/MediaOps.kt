@@ -180,21 +180,29 @@ object MediaOps {
         if (clean.isEmpty()) return@withContext null
         val ext = item.name.substringAfterLast('.', "")
         val finalName = if (clean.contains('.') || ext.isEmpty()) clean else "$clean.$ext"
+        // Build-39 hardening: createWriteRequest throws
+        // IllegalArgumentException on URIs MediaStore cannot validate
+        // (file:// scanned items, vanished rows) — never let a rename
+        // crash the UI; degrade to "no consent available" instead.
+        fun writeConsent(): PendingIntent? {
+            if (Build.VERSION.SDK_INT < 30) return null
+            if (item.uri.scheme != "content" || item.uri.authority != "media") return null
+            pendingRename = PendingRename(renameSeq.incrementAndGet(), item.uri, finalName)
+            return runCatching {
+                MediaStore.createWriteRequest(context.contentResolver, listOf(item.uri))
+            }.onFailure {
+                android.util.Log.w("MediaOps", "createWriteRequest failed", it)
+                pendingRename = null
+            }.getOrNull()
+        }
         try {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
             }
             val rows = context.contentResolver.update(item.uri, values, null, null)
-            if (rows > 0) null
-            else if (Build.VERSION.SDK_INT >= 30) {
-                pendingRename = PendingRename(renameSeq.incrementAndGet(), item.uri, finalName)
-                MediaStore.createWriteRequest(context.contentResolver, listOf(item.uri))
-            } else null
-        } catch (e: SecurityException) {
-            if (Build.VERSION.SDK_INT >= 30) {
-                pendingRename = PendingRename(renameSeq.incrementAndGet(), item.uri, finalName)
-                MediaStore.createWriteRequest(context.contentResolver, listOf(item.uri))
-            } else null
+            if (rows > 0) null else writeConsent()
+        } catch (e: Exception) {
+            writeConsent()
         }
     }
 

@@ -145,6 +145,12 @@ fun MpvPlayer(
     // re-attached (fold/rotation) for the same file+attempt.
     var loadedKey by remember { mutableStateOf<String?>(null) }
     var hwdecFallbackTried by remember(uri) { mutableStateOf(false) }
+    // Build-39: audio-device failures get their own fallback ladder
+    // (aaudio → silent ao=null) instead of being misclassified as
+    // hwdec failures and looping. Stage 0 = not tried, 1 = aaudio
+    // tried, 2 = silent tried.
+    var audioFallbackStage by remember(uri) { mutableIntStateOf(0) }
+    var silentNotice by remember(uri) { mutableStateOf(false) }
     var lastLogError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(engineReady, uri, loadAttempt, surfaceRef) {
         if (!engineReady) return@LaunchedEffect
@@ -233,36 +239,79 @@ fun MpvPlayer(
             }
             is MpvEngine.Event.EndFile -> {
                 if (e.reason == 4) {
-                    // mediacodec hwdec hard-fails on some exotic
-                    // streams (black screen, no fallback in mpv):
-                    // retry once with software decoding.
-                    if (!hwdecFallbackTried) {
-                        hwdecFallbackTried = true
-                        engine.setProperty("hwdec", "no")
-                        errorText = "硬件解码失败，正在切换软件解码…"
-                        com.cjy.gallery.data.PlaybackLog.record(
-                            context, displayName, "fallback",
-                            "libmpv · hwdec=mediacodec 失败，切换软件解码"
-                        )
-                        loadAttempt++
-                    } else {
-                        val detail = lastLogError?.take(160)
-                        errorText = "备用引擎播放失败" +
-                            (detail?.let { "\n$it" } ?: "")
-                        com.cjy.gallery.data.PlaybackLog.error(
-                            context, displayName, "libmpv",
-                            "end-file error" + (detail?.let { " · $it" } ?: "")
-                        )
-                        onPlaybackError?.invoke("mpv-endfile-error")
+                    // Classify before retrying (build-39): an audio-
+                    // device init failure ("Could not open/initialize
+                    // audio device") is NOT a decode failure — the old
+                    // code misread it as hwdec failure, retried software
+                    // decoding, hit the same audio error and looped.
+                    val logText = lastLogError ?: ""
+                    val isAudioError = logText.contains("audio device", true) ||
+                        logText.contains("AudioTrack", true) ||
+                        logText.contains("audio output", true) ||
+                        logText.contains("AAudio", true) ||
+                        logText.contains("OpenSL", true)
+                    when {
+                        isAudioError && audioFallbackStage == 0 -> {
+                            audioFallbackStage = 1
+                            engine.setProperty("ao", "aaudio")
+                            errorText = "音频初始化失败，正在切换音频输出…"
+                            com.cjy.gallery.data.PlaybackLog.record(
+                                context, displayName, "fallback",
+                                "libmpv · 音频设备初始化失败，切换 AAudio 输出"
+                            )
+                            loadAttempt++
+                        }
+                        isAudioError && audioFallbackStage == 1 -> {
+                            // Last resort: keep the picture, drop the
+                            // sound (ao=null) instead of failing outright.
+                            audioFallbackStage = 2
+                            silentNotice = true
+                            engine.setProperty("ao", "null")
+                            errorText = null
+                            com.cjy.gallery.data.PlaybackLog.record(
+                                context, displayName, "fallback",
+                                "libmpv · 音频仍初始化失败，静音播放（ao=null）"
+                            )
+                            loadAttempt++
+                        }
+                        !isAudioError && !hwdecFallbackTried -> {
+                            // mediacodec hwdec hard-fails on some exotic
+                            // streams (black screen, no fallback in mpv):
+                            // retry once with software decoding.
+                            hwdecFallbackTried = true
+                            engine.setProperty("hwdec", "no")
+                            errorText = "硬件解码失败，正在切换软件解码…"
+                            com.cjy.gallery.data.PlaybackLog.record(
+                                context, displayName, "fallback",
+                                "libmpv · hwdec=mediacodec 失败，切换软件解码"
+                            )
+                            loadAttempt++
+                        }
+                        else -> {
+                            val detail = lastLogError?.take(160)
+                            errorText = if (isAudioError) {
+                                "音频初始化失败，无法播放声音" +
+                                    (detail?.let { "\n$it" } ?: "")
+                            } else {
+                                "备用引擎播放失败" +
+                                    (detail?.let { "\n$it" } ?: "")
+                            }
+                            com.cjy.gallery.data.PlaybackLog.error(
+                                context, displayName, "libmpv",
+                                "end-file error" + (detail?.let { " · $it" } ?: "")
+                            )
+                            onPlaybackError?.invoke("mpv-endfile-error")
+                        }
                     }
                 } else if (e.reason == 0) {
                     paused = true
                 }
             }
             is MpvEngine.Event.LogError -> {
+                // Keep for EndFile classification + diagnostics only.
+                // Raw mpv English errors are never shown directly
+                // (build-39): the overlay shows Chinese summaries.
                 lastLogError = e.text
-                // Keep last error for the overlay if playback never starts.
-                if (durationMs <= 0) errorText = e.text.take(160)
             }
             is MpvEngine.Event.VideoReconfig -> {
                 // L22: refresh duration/tracks when the stream reconfigures.
@@ -515,6 +564,15 @@ fun MpvPlayer(
                 "此引擎不支持 AI 增强",
                 color = Color(0xFF90A4AE), fontSize = 11.sp
             )
+            if (silentNotice) {
+                Box(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(Color(0xFFB71C1C).copy(alpha = 0.85f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("无声音（音频初始化失败）", color = Color.White, fontSize = 11.sp)
+                }
+            }
         }
 
         if (errorText != null) {
@@ -529,7 +587,14 @@ fun MpvPlayer(
                 TextButton(onClick = {
                     // L22: bump the attempt counter so the load effect
                     // re-runs for every target kind, content:// included.
+                    // Build-39: a manual retry restarts the whole
+                    // fallback ladder from the default AO/hwdec.
                     errorText = null
+                    hwdecFallbackTried = false
+                    audioFallbackStage = 0
+                    silentNotice = false
+                    engine.setProperty("ao", "audiotrack,aaudio,opensles")
+                    engine.setProperty("hwdec", "mediacodec")
                     loadAttempt++
                 }) { Text("重试", color = Color(0xFF8AB4F8)) }
             }

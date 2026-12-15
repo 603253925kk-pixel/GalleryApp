@@ -1706,14 +1706,29 @@ fun GalleryApp() {
                         items = trashed,
                         gridState = trashGridState,
                         onRestore = { item ->
-                            launchConsent(
-                                MediaRepository.trashRequest(context, listOf(item.uri), false)
-                            )
+                            // Build-39: repository requests no longer
+                            // throw, but keep a UI-level guard so a
+                            // trash action can never crash the app.
+                            runCatching {
+                                launchConsent(
+                                    MediaRepository.trashRequest(context, listOf(item.uri), false)
+                                )
+                            }.onFailure {
+                                Toast.makeText(
+                                    context, "恢复失败，请重试", Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         },
                         onDeleteForever = { item ->
-                            launchConsent(
-                                MediaRepository.deleteRequest(context, listOf(item.uri))
-                            )
+                            runCatching {
+                                launchConsent(
+                                    MediaRepository.deleteRequest(context, listOf(item.uri))
+                                )
+                            }.onFailure {
+                                Toast.makeText(
+                                    context, "删除失败，请重试", Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                     )
                 }

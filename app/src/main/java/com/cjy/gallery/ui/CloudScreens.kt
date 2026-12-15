@@ -99,12 +99,28 @@ fun CloudTab() {
     var baiduConnected by remember { mutableStateOf(CloudStore.baiduConnected(context)) }
     var driveConnected by remember { mutableStateOf(CloudStore.driveConnected(context)) }
     var browsing by remember { mutableStateOf<CloudProvider?>(null) }
+    var showPhotos by remember { mutableStateOf(false) }
 
     if (browsing != null) {
         androidx.activity.compose.BackHandler { browsing = null }
         CloudBrowser(
             provider = browsing!!,
             onExit = { browsing = null }
+        )
+        return
+    }
+
+    // Build-39 crash fix: PhotosScreen owns a fillMaxSize verticalScroll
+    // column, so it must be hosted OUTSIDE this tab's scroll column.
+    // Composing it inside the scrollable column measured its inner
+    // scrollable with infinite height and crashed on open
+    // ("Vertically scrollable component was measured with an infinity
+    // maximum height constraints", 2026-12-15).
+    if (showPhotos) {
+        androidx.activity.compose.BackHandler { showPhotos = false }
+        PhotosScreen(
+            onClose = { showPhotos = false },
+            onImported = { /* grid reloads on next scan */ }
         )
         return
     }
@@ -134,7 +150,7 @@ fun CloudTab() {
             onConnectedChange = { baiduConnected = it },
             onBrowse = { browsing = CloudProvider.BAIDU }
         )
-        PhotosConnectCard(onImported = { /* grid reloads on next scan */ })
+        PhotosConnectCard(onOpen = { showPhotos = true })
     }
 }
 
@@ -258,8 +274,7 @@ private fun BaiduConnectCard(
 }
 
 @Composable
-private fun PhotosConnectCard(onImported: () -> Unit) {
-    var showPhotos by remember { mutableStateOf(false) }
+private fun PhotosConnectCard(onOpen: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         shape = RoundedCornerShape(20.dp)
@@ -275,11 +290,8 @@ private fun PhotosConnectCard(onImported: () -> Unit) {
                     "Google 不允许第三方 App 直接同步整个相册库，所以是「挑选导入」的方式。",
                 color = Color.Gray, fontSize = 12.sp
             )
-            Button(onClick = { showPhotos = true }) { Text("打开 Google 相册") }
+            Button(onClick = onOpen) { Text("打开 Google 相册") }
         }
-    }
-    if (showPhotos) {
-        PhotosScreen(onClose = { showPhotos = false }, onImported = onImported)
     }
 }
 

@@ -262,35 +262,220 @@ object MediaRepository {
             )
         }.sortedByDescending { it.count }
 
+    // -----------------------------------------------------------------
+    // MediaStore consent requests, hardened (build-39 regression fix).
+    //
+    // Crash 2026-12-15 (build-38): createDeleteRequest threw
+    // IllegalArgumentException "Invalid Uri:
+    // content://media/external/images/media/220653" from the trash
+    // screen's permanent-delete tap. Two root causes:
+    //  1. MediaStore's request validation rejects URIs whose rows it
+    //     cannot see with default query args — already-trashed items
+    //     are invisible to that validation, so permanently deleting
+    //     from the trash always threw.
+    //  2. Any stale/scanned URI (file://, vanished rows, Files-
+    //     collection URIs for typed media) poisons the whole batch.
+    // Every create*Request below therefore: (a) re-derives canonical
+    // URIs from live rows (trashed rows included), dropping URIs that
+    // no longer resolve; (b) is wrapped so it can never throw into the
+    // UI; (c) falls back to direct resolver ops, surfacing a
+    // RecoverableSecurityException's consent PendingIntent when the
+    // platform demands user approval.
+    // -----------------------------------------------------------------
+
+    private data class ResolvedRow(val uri: Uri, val isTrashed: Boolean)
+
+    /** Resolves [uri] to a canonical MediaStore item URI, or null. */
+    private fun resolveRow(context: Context, uri: Uri): ResolvedRow? {
+        val resolver = context.contentResolver
+        val candidate: Uri = when {
+            uri.scheme == "content" && uri.authority == "media" -> uri
+            uri.scheme == "file" -> {
+                val path = uri.path ?: return null
+                lookupUriByPath(context, path) ?: return null
+            }
+            else -> return null
+        }
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.Files.FileColumns.IS_TRASHED,
+            MediaStore.MediaColumns.VOLUME_NAME
+        )
+        val row = runCatching {
+            val cursor = if (Build.VERSION.SDK_INT >= 30) {
+                val args = Bundle().apply {
+                    putInt(
+                        MediaStore.QUERY_ARG_MATCH_TRASHED,
+                        MediaStore.MATCH_INCLUDE
+                    )
+                }
+                resolver.query(candidate, projection, args, null)
+            } else {
+                resolver.query(candidate, projection, null, null, null)
+            }
+            cursor?.use { c ->
+                if (!c.moveToFirst()) return@use null
+                val id = c.getLong(0)
+                val type = c.getInt(1)
+                val trashed = c.getInt(2) == 1
+                val volume = if (Build.VERSION.SDK_INT >= 29) {
+                    c.getString(3)?.takeIf { it.isNotEmpty() }
+                        ?: MediaStore.VOLUME_EXTERNAL
+                } else "external"
+                val base = when (type) {
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE ->
+                        MediaStore.Images.Media.getContentUri(volume)
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO ->
+                        MediaStore.Video.Media.getContentUri(volume)
+                    else -> MediaStore.Files.getContentUri(volume)
+                }
+                ResolvedRow(ContentUris.withAppendedId(base, id), trashed)
+            }
+        }.getOrNull()
+        return row
+    }
+
+    private fun lookupUriByPath(context: Context, path: String): Uri? =
+        runCatching {
+            val uri = if (Build.VERSION.SDK_INT >= 29) {
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            } else {
+                MediaStore.Files.getContentUri("external")
+            }
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Files.FileColumns._ID),
+                "${MediaStore.Files.FileColumns.DATA} = ?",
+                arrayOf(path),
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    ContentUris.withAppendedId(uri, c.getLong(0))
+                } else null
+            }
+        }.getOrNull()
+
+    /** Canonical, live-row URIs only; unresolvable ones are dropped. */
+    private fun sanitizeRequestUris(context: Context, uris: List<Uri>): List<ResolvedRow> =
+        uris.mapNotNull { resolveRow(context, it) }
+            .distinctBy { it.uri }
+
+    private fun recoverableIntent(e: Exception): PendingIntent? =
+        (e as? android.app.RecoverableSecurityException)?.userAction?.actionIntent
+
     /** Returns a PendingIntent the caller must launch, or null if done directly. */
     fun trashRequest(context: Context, uris: List<Uri>, trash: Boolean): PendingIntent? {
+        val rows = sanitizeRequestUris(context, uris)
+        if (rows.isEmpty()) return null
+        val canonical = rows.map { it.uri }
         if (Build.VERSION.SDK_INT >= 30) {
-            return MediaStore.createTrashRequest(context.contentResolver, uris, trash)
+            runCatching {
+                return MediaStore.createTrashRequest(context.contentResolver, canonical, trash)
+            }.onFailure {
+                android.util.Log.w("MediaRepository", "createTrashRequest failed", it)
+            }
+            // Fallback: direct IS_TRASHED update (app-owned / manage-media),
+            // or the recoverable-consent intent when approval is required.
+            val values = ContentValues().apply {
+                put(MediaStore.Files.FileColumns.IS_TRASHED, if (trash) 1 else 0)
+            }
+            var consent: PendingIntent? = null
+            canonical.forEach { uri ->
+                try {
+                    context.contentResolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    if (consent == null) consent = recoverableIntent(e)
+                }
+            }
+            return consent
         }
         // API 29 fallback: direct delete only when un-trashing is impossible; delete outright
         if (trash) {
-            uris.forEach { runCatching { context.contentResolver.delete(it, null, null) } }
+            canonical.forEach { runCatching { context.contentResolver.delete(it, null, null) } }
         }
         return null
     }
 
     fun favoriteRequest(context: Context, uris: List<Uri>, favorite: Boolean): PendingIntent? {
+        val rows = sanitizeRequestUris(context, uris)
+        if (rows.isEmpty()) return null
+        val canonical = rows.map { it.uri }
         if (Build.VERSION.SDK_INT >= 30) {
-            return MediaStore.createFavoriteRequest(context.contentResolver, uris, favorite)
+            runCatching {
+                return MediaStore.createFavoriteRequest(
+                    context.contentResolver, canonical, favorite
+                )
+            }.onFailure {
+                android.util.Log.w("MediaRepository", "createFavoriteRequest failed", it)
+            }
         }
         val values = ContentValues().apply {
             put(MediaStore.Files.FileColumns.IS_FAVORITE, if (favorite) 1 else 0)
         }
-        uris.forEach { runCatching { context.contentResolver.update(it, values, null, null) } }
-        return null
+        var consent: PendingIntent? = null
+        canonical.forEach { uri ->
+            try {
+                context.contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                if (consent == null) consent = recoverableIntent(e)
+            }
+        }
+        return consent
     }
 
     fun deleteRequest(context: Context, uris: List<Uri>): PendingIntent? {
-        if (Build.VERSION.SDK_INT >= 30) {
-            return MediaStore.createDeleteRequest(context.contentResolver, uris)
+        val rows = sanitizeRequestUris(context, uris)
+        if (rows.isEmpty()) return null
+        if (Build.VERSION.SDK_INT < 30) {
+            rows.forEach {
+                runCatching { context.contentResolver.delete(it.uri, null, null) }
+            }
+            return null
         }
-        uris.forEach { runCatching { context.contentResolver.delete(it, null, null) } }
-        return null
+        // Trashed rows are invisible to createDeleteRequest's internal
+        // validation ("Invalid Uri" crash), so delete those directly
+        // with MATCH_INCLUDE; consent comes back as a
+        // RecoverableSecurityException intent when approval is needed.
+        var consent: PendingIntent? = null
+        val live = rows.filter { !it.isTrashed }.map { it.uri }
+        rows.filter { it.isTrashed }.forEach { row ->
+            val intent = directDelete(context, row.uri)
+            if (consent == null) consent = intent
+        }
+        if (live.isNotEmpty()) {
+            runCatching {
+                return MediaStore.createDeleteRequest(context.contentResolver, live)
+            }.onFailure {
+                android.util.Log.w("MediaRepository", "createDeleteRequest failed", it)
+            }
+            live.forEach { uri ->
+                val intent = directDelete(context, uri)
+                if (consent == null) consent = intent
+            }
+        }
+        return consent
+    }
+
+    /** Direct delete that can see trashed rows; returns consent intent if required. */
+    private fun directDelete(context: Context, uri: Uri): PendingIntent? {
+        return try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val args = Bundle().apply {
+                    putInt(
+                        MediaStore.QUERY_ARG_MATCH_TRASHED,
+                        MediaStore.MATCH_INCLUDE
+                    )
+                }
+                context.contentResolver.delete(uri, args)
+            } else {
+                context.contentResolver.delete(uri, null, null)
+            }
+            null
+        } catch (e: Exception) {
+            android.util.Log.w("MediaRepository", "direct delete failed for $uri", e)
+            recoverableIntent(e)
+        }
     }
 
     /**
@@ -329,8 +514,18 @@ object MediaRepository {
         }
         if (!needsConsent) return@withContext null
         if (Build.VERSION.SDK_INT >= 30) {
-            pendingMove = PendingMove(moveSeq.incrementAndGet(), uris, relativePath)
-            MediaStore.createWriteRequest(context.contentResolver, uris)
+            // Same hardening as the other requests: canonical URIs only,
+            // and a failed request degrades to "no consent" instead of
+            // crashing the caller (build-39).
+            val canonical = sanitizeRequestUris(context, uris).map { it.uri }
+            if (canonical.isEmpty()) return@withContext null
+            pendingMove = PendingMove(moveSeq.incrementAndGet(), canonical, relativePath)
+            runCatching {
+                MediaStore.createWriteRequest(context.contentResolver, canonical)
+            }.onFailure {
+                android.util.Log.w("MediaRepository", "createWriteRequest failed", it)
+                pendingMove = null
+            }.getOrNull()
         } else null
     }
 

@@ -5,6 +5,7 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,38 @@ typedef struct {
 
 static jmethodID mid_on_event = NULL;
 static jmethodID mid_on_log = NULL;
+
+// Build-39 audio fix (root cause of "Could not open/initialize audio
+// device -> no sound" on every mpv-format file): libmpv's audiotrack
+// AO and FFmpeg's mediacodec path obtain the JavaVM through
+// av_jni_get_java_vm(), which returns NULL unless the host app called
+// av_jni_set_java_vm() first. mpv-android does that inside its own
+// libplayer.so JNI_OnLoad — which we deliberately do not ship — so
+// our embedding never registered the VM and AO init always failed.
+// Register it here, in our own JNI_OnLoad, before any mpv_create().
+typedef int (*av_jni_set_java_vm_fn)(void *vm, void *log_ctx);
+
+static void register_java_vm(JavaVM *vm) {
+    void *handle = dlopen("libavcodec.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!handle) {
+        LOGE("dlopen libavcodec.so failed: %s", dlerror());
+        return;
+    }
+    av_jni_set_java_vm_fn set_vm =
+        (av_jni_set_java_vm_fn) dlsym(handle, "av_jni_set_java_vm");
+    if (!set_vm) {
+        LOGE("av_jni_set_java_vm not found: %s", dlerror());
+        return;
+    }
+    int rc = set_vm((void *) vm, NULL);
+    if (rc < 0) LOGE("av_jni_set_java_vm failed: %d", rc);
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void) reserved;
+    register_java_vm(vm);
+    return JNI_VERSION_1_6;
+}
 
 // Event codes mirrored in MpvEngine.kt
 #define EV_FILE_LOADED 1
@@ -90,7 +123,11 @@ Java_com_cjy_gallery_player_MpvEngine_nativeCreate(JNIEnv *env, jobject thiz) {
     mpv_set_option_string(ctx->mpv, "config", "no");
     mpv_set_option_string(ctx->mpv, "vo", "gpu");
     mpv_set_option_string(ctx->mpv, "gpu-context", "android");
-    mpv_set_option_string(ctx->mpv, "ao", "audiotrack");
+    // AO preference chain: mpv tries each in order until one
+    // initializes, so a single AO's failure can no longer kill
+    // playback outright (build-39; the Kotlin layer adds a final
+    // ao=null silent retry on top of this).
+    mpv_set_option_string(ctx->mpv, "ao", "audiotrack,aaudio,opensles");
     mpv_set_option_string(ctx->mpv, "hwdec", "mediacodec");
     mpv_set_option_string(ctx->mpv, "keep-open", "yes");
     mpv_set_option_string(ctx->mpv, "idle", "yes");
