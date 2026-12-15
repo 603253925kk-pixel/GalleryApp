@@ -17,7 +17,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -160,6 +165,8 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var networkUrl by remember { mutableStateOf("") }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var showCrashLog by remember { mutableStateOf(false) }
 
     val subPrefs = remember {
         context.getSharedPreferences("subtitle_settings", android.content.Context.MODE_PRIVATE)
@@ -681,6 +688,22 @@ fun SettingsScreen(
                 OutlinedButton(onClick = onOpenDuplicates, modifier = Modifier.fillMaxWidth()) {
                     Text("重复项检测")
                 }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { showDiagnostics = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("播放诊断") }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { showCrashLog = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (com.cjy.gallery.data.CrashLog.hasLog(context)) {
+                            "导出崩溃日志（有记录）"
+                        } else "导出崩溃日志"
+                    )
+                }
             }
 
             item { SectionTitle("网络视频") }
@@ -1043,6 +1066,144 @@ fun SettingsScreen(
             }
         }
     }
+
+    if (showDiagnostics) {
+        PlaybackDiagnosticsScreen(onClose = { showDiagnostics = false })
+    }
+    if (showCrashLog) {
+        CrashLogDialog(onDismiss = { showCrashLog = false })
+    }
+}
+
+/**
+ * 设置 → 播放诊断： per-file engine decisions and the most recent
+ * ExoPlayer/libmpv errors, straight from [com.cjy.gallery.data.PlaybackLog].
+ */
+@Composable
+fun PlaybackDiagnosticsScreen(onClose: () -> Unit) {
+    val context = LocalContext.current
+    var entries by remember {
+        mutableStateOf(com.cjy.gallery.data.PlaybackLog.entries(context))
+    }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("播放诊断") },
+                navigationIcon = {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    TextButton(onClick = {
+                        com.cjy.gallery.data.PlaybackLog.clear(context)
+                        entries = emptyList()
+                    }) { Text("清空") }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.Black, titleContentColor = Color.White,
+                    navigationIconContentColor = Color.White
+                )
+            )
+        },
+        containerColor = Color.Black
+    ) { padding ->
+        if (entries.isEmpty()) {
+            Box(
+                Modifier.padding(padding).fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("暂无播放记录，播放任意视频后这里会显示引擎决策与错误", color = Color.Gray)
+            }
+        } else {
+            LazyColumn(Modifier.padding(padding).fillMaxSize()) {
+                items(entries) { e ->
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                when (e.kind) {
+                                    "error" -> "错误"
+                                    "fallback" -> "切换引擎"
+                                    else -> "引擎决策"
+                                },
+                                color = when (e.kind) {
+                                    "error" -> Color(0xFFFF8A80)
+                                    "fallback" -> Color(0xFFFFD180)
+                                    else -> Color(0xFF8AB4F8)
+                                },
+                                fontSize = 12.sp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(e.timeLabel, color = Color.Gray, fontSize = 12.sp)
+                        }
+                        Text(
+                            e.file, color = Color.White, fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                        Text(e.detail, color = Color.LightGray, fontSize = 13.sp)
+                    }
+                    HorizontalDivider(color = Color.DarkGray)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CrashLogDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val log = remember { com.cjy.gallery.data.CrashLog.read(context) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("崩溃日志") },
+        text = {
+            if (log.isEmpty()) {
+                Text("暂无崩溃记录。应用若再次崩溃，堆栈会自动记录到这里。")
+            } else {
+                Column {
+                    Text(
+                        log.takeLast(2000),
+                        fontSize = 11.sp,
+                        modifier = Modifier.heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState())
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (log.isNotEmpty()) {
+                TextButton(onClick = {
+                    com.cjy.gallery.data.CrashLog.share(context)
+                }) { Text("分享导出") }
+            }
+        },
+        dismissButton = {
+            Row {
+                if (log.isNotEmpty()) {
+                    TextButton(onClick = {
+                        val clipboard = context.getSystemService(
+                            android.content.ClipboardManager::class.java
+                        )
+                        clipboard?.setPrimaryClip(
+                            android.content.ClipData.newPlainText("崩溃日志", log)
+                        )
+                        android.widget.Toast.makeText(
+                            context, "已复制", android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }) { Text("复制") }
+                    TextButton(onClick = {
+                        com.cjy.gallery.data.CrashLog.clear(context)
+                        onDismiss()
+                    }) { Text("清空") }
+                }
+                TextButton(onClick = onDismiss) { Text("关闭") }
+            }
+        }
+    )
 }
 
 @Composable
@@ -1082,27 +1243,45 @@ fun DuplicatesScreen(
     onTrashItems: (List<MediaItem>) -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var groups by remember { mutableStateOf<List<DuplicateGroup>>(emptyList()) }
-    var running by remember { mutableStateOf(false) }
-    var stage by remember { mutableStateOf("") }
-    var fraction by remember { mutableFloatStateOf(0f) }
+    // Instant open: last background run's groups render immediately;
+    // AnalysisWorker refreshes them in place (never a blocking
+    // "分析相似图片" wait on every open again).
+    var snapshot by remember {
+        mutableStateOf(com.cjy.gallery.data.AnalysisCache.load(context, items))
+    }
+    var groups by remember {
+        mutableStateOf(snapshot?.dupGroups ?: emptyList())
+    }
     var keepOverrides by remember { mutableStateOf<Map<Int, Long>>(emptyMap()) }
     var mergedGroups by remember { mutableStateOf<Set<Int>>(emptySet()) }
 
-    fun runDetection() {
-        running = true
-        scope.launch {
-            val index = IndexDb(context)
-            groups = DuplicateDetector.detect(context, items, index) { s, f ->
-                stage = s
-                fraction = f
-            }
-            running = false
+    val workInfos by androidx.work.WorkManager.getInstance(context)
+        .getWorkInfosForUniqueWorkFlow(com.cjy.gallery.data.AnalysisWorker.UNIQUE_NAME)
+        .collectAsState(initial = emptyList())
+    val workInfo = workInfos.firstOrNull()
+    val running = workInfo?.state == androidx.work.WorkInfo.State.RUNNING ||
+        workInfo?.state == androidx.work.WorkInfo.State.ENQUEUED
+    val stage = workInfo?.progress?.getString(
+        com.cjy.gallery.data.AnalysisWorker.KEY_STAGE
+    ) ?: ""
+    val fraction = workInfo?.progress?.getFloat(
+        com.cjy.gallery.data.AnalysisWorker.KEY_FRACTION, 0f
+    ) ?: 0f
+
+    LaunchedEffect(Unit) {
+        // No cache yet (first ever open): kick a background pass.
+        if (snapshot == null) {
+            com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
         }
     }
-
-    androidx.compose.runtime.LaunchedEffect(Unit) { runDetection() }
+    LaunchedEffect(workInfo?.state) {
+        if (workInfo?.state == androidx.work.WorkInfo.State.SUCCEEDED) {
+            snapshot = com.cjy.gallery.data.AnalysisCache.load(context, items)
+            groups = snapshot?.dupGroups ?: groups
+            mergedGroups = emptySet()
+            keepOverrides = emptyMap()
+        }
+    }
 
     val totalReclaimable = groups.withIndex()
         .filter { it.index !in mergedGroups }
@@ -1121,7 +1300,15 @@ fun DuplicatesScreen(
                     }
                 },
                 actions = {
-                    TextButton(onClick = { runDetection() }) { Text("重新检测") }
+                    if (running) {
+                        TextButton(onClick = {
+                            com.cjy.gallery.data.AnalysisWorker.cancel(context)
+                        }) { Text("取消检测") }
+                    } else {
+                        TextButton(onClick = {
+                            com.cjy.gallery.data.AnalysisWorker.enqueueFull(context)
+                        }) { Text("重新检测") }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = Color.Black, titleContentColor = Color.White,
@@ -1132,18 +1319,37 @@ fun DuplicatesScreen(
         containerColor = Color.Black
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            if (running) {
-                Column(Modifier.padding(16.dp)) {
-                    Text(stage, color = Color.White)
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { fraction },
-                        modifier = Modifier.fillMaxWidth()
+            // Status line: cached results stay visible while the
+            // background pass runs; progress is a thin bar, and
+            // leaving the page never cancels the worker.
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    snapshot?.lastRunLabel ?: "尚未检测",
+                    color = Color.Gray, fontSize = 12.sp
+                )
+                if (running) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "后台更新中${if (stage.isNotEmpty()) " · $stage" else ""}",
+                        color = Color(0xFF8AB4F8), fontSize = 12.sp
                     )
                 }
-            } else if (groups.isEmpty()) {
+            }
+            if (running) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (groups.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("没有发现重复项", color = Color.Gray)
+                    Text(
+                        if (running) "正在后台检测重复项…" else "没有发现重复项",
+                        color = Color.Gray
+                    )
                 }
             } else {
                 Card(

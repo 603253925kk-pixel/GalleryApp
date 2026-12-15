@@ -75,6 +75,7 @@ import androidx.compose.foundation.lazy.items as rowItems
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items as lazyItems
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -130,6 +131,7 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -330,6 +332,7 @@ fun GalleryApp() {
         mutableStateOf<Set<Long>>(emptySet())
     }
     val selectionMode = selection.isNotEmpty()
+    var showMovePicker by remember { mutableStateOf(false) }
     // M19: grid scroll states live in the shell (saveable), so overlays and
     // tab switches never reset scroll position.
     val photosGridState = rememberLazyGridState()
@@ -362,6 +365,10 @@ fun GalleryApp() {
                 .onSuccess { loaded ->
                     items = loaded
                     loadError = null
+                    // Persist for instant next cold start.
+                    scope.launch(Dispatchers.IO) {
+                        com.cjy.gallery.data.LibrarySnapshot.save(context, loaded)
+                    }
                     // H9: prune selection to ids that still exist.
                     val ids = loaded.mapTo(HashSet()) { it.id }
                     selection = selection intersect ids
@@ -438,19 +445,34 @@ fun GalleryApp() {
             var walkFound = 0
             var safFound = 0
             try {
+                // Throttled merge: batches accumulate and flush to
+                // the grid at most every 300ms, so tiles never
+                // churn/overlap while the walk streams results.
+                val pending = mutableListOf<com.cjy.gallery.data.ScannedFile>()
+                var lastFlushMs = 0L
                 suspend fun absorb(
                     batch: List<com.cjy.gallery.data.ScannedFile>,
-                    fromSaf: Boolean
+                    fromSaf: Boolean,
+                    force: Boolean = false
                 ) {
                     if (fromSaf) safFound += batch.size else walkFound += batch.size
                     scannedCount = walkFound + safFound
-                    // M15: incremental merge of just this batch.
-                    items = MediaRepository.mergeScannedBatch(items, batch)
+                    pending.addAll(batch)
+                    val now = System.currentTimeMillis()
+                    if (force || now - lastFlushMs >= 300) {
+                        lastFlushMs = now
+                        val toMerge = pending.toList()
+                        pending.clear()
+                        if (toMerge.isNotEmpty()) {
+                            items = MediaRepository.mergeScannedBatch(items, toMerge)
+                        }
+                    }
                 }
                 if (GallerySettings.scanDownloads(context)) {
                     // Full-storage walk (all volumes), not just the
                     // download dirs: unindexed files anywhere are found.
                     com.cjy.gallery.data.FileScanner.scanFileDirs(
+                        context,
                         com.cjy.gallery.data.FileScanner.storageRoots(context),
                         index,
                         includeHidden = GallerySettings.includeHidden(context),
@@ -466,6 +488,10 @@ fun GalleryApp() {
                         context, android.net.Uri.parse(tree)
                     ) { batch -> absorb(batch, fromSaf = true) }
                 }
+                absorb(emptyList(), fromSaf = false, force = true)
+                com.cjy.gallery.data.LibrarySnapshot.markWalked(context, items)
+                // Warm duplicate/cleanup results in the background.
+                com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
                 // Scan report: per-source counts + skipped reasons so
                 // the user can verify nothing is missing.
                 com.cjy.gallery.data.ScanReport.save(
@@ -502,7 +528,12 @@ fun GalleryApp() {
                 val r = Runnable {
                     scope.launch {
                         reload()
-                        if (GallerySettings.autoScan(context)) runFolderScan()
+                        // Incremental: MediaStore reload covers new
+                        // media; walk only if the fingerprint moved.
+                        if (GallerySettings.autoScan(context) &&
+                            com.cjy.gallery.data.LibrarySnapshot
+                                .shouldWalk(context, items)
+                        ) runFolderScan()
                     }
                 }
                 pending = r
@@ -648,7 +679,18 @@ fun GalleryApp() {
 
     LaunchedEffect(hasPermission) {
         if (hasPermission) {
-            loading = true
+            // Stale-while-revalidate: render the persisted snapshot
+            // grid immediately, then refresh from MediaStore in
+            // place. Cold start to visible grid is <1s warm.
+            val snapshot = withContext(Dispatchers.IO) {
+                com.cjy.gallery.data.LibrarySnapshot.load(context)
+            }
+            if (snapshot.isNotEmpty()) {
+                items = snapshot
+                loading = false
+            } else {
+                loading = true
+            }
             reload()
             // Purge app file-trash older than retention; warm thumbnail cache
             withContext(Dispatchers.IO) {
@@ -660,8 +702,14 @@ fun GalleryApp() {
             }
             ThumbLoader.prefetch(context, items)
             com.cjy.gallery.data.DriveBackup.scheduleAutoBackup(context)
+            com.cjy.gallery.data.AnalysisWorker.schedulePeriodic(context)
             if (!MediaRepository.canManageMedia(context)) showManageMediaTip = true
-            if (GallerySettings.autoScan(context)) runFolderScan()
+            // Full walk only when the library actually changed
+            // (or first launch / >6h); otherwise the cached index
+            // is already warm and a walk would just churn the grid.
+            if (GallerySettings.autoScan(context) &&
+                com.cjy.gallery.data.LibrarySnapshot.shouldWalk(context, items)
+            ) runFolderScan()
         }
     }
 
@@ -854,6 +902,7 @@ fun GalleryApp() {
                         groupMode = groupMode,
                         selection = selection,
                         dragEnabled = twoPane,
+                        animatePlacement = !scanning,
                         sharedScope = sharedScope,
                         animatedScope = animatedScope,
                         onColumnsChange = { c ->
@@ -1048,7 +1097,21 @@ fun GalleryApp() {
         Scaffold(
             topBar = {
                 Column {
-                    if (selectionMode) {
+                    // Animated mode swap: selection bar slides/fades
+                    // in instead of popping over the normal bar.
+                    androidx.compose.animation.AnimatedContent(
+                        targetState = selectionMode,
+                        transitionSpec = {
+                            (androidx.compose.animation.slideInVertically { -it / 2 } +
+                                androidx.compose.animation.fadeIn())
+                                .togetherWith(
+                                    androidx.compose.animation.slideOutVertically { -it / 2 } +
+                                        androidx.compose.animation.fadeOut()
+                                )
+                        },
+                        label = "topbarMode"
+                    ) { sel ->
+                    if (sel) {
                         TopAppBar(
                             title = { Text("已选 ${selection.size} 项") },
                             navigationIcon = {
@@ -1180,7 +1243,21 @@ fun GalleryApp() {
                             },
                             actions = {
                                 if (scanning) {
-                                    Text("正在扫描… $scannedCount", fontSize = 12.sp)
+                                    // Non-blocking progress chip: the
+                                    // grid stays fully usable meanwhile.
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer
+                                    ) {
+                                        Text(
+                                            "后台扫描中 · 已发现 $scannedCount",
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(
+                                                horizontal = 10.dp, vertical = 4.dp
+                                            )
+                                        )
+                                    }
+                                    Spacer(Modifier.width(6.dp))
                                 }
                                 if (tab == Tab.PHOTOS) {
                                     IconButton(onClick = { showSmartSearch = true }) {
@@ -1278,12 +1355,89 @@ fun GalleryApp() {
                             }
                         }
                     }
+                    }
+                    if (scanning) {
+                        androidx.compose.material3.LinearProgressIndicator(
+                            Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             },
             bottomBar = {
+                // Selection action bar: slides up with safe-area
+                // padding; replaces the nav bar while selecting.
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = selectionMode,
+                    enter = androidx.compose.animation.slideInVertically { it } +
+                        androidx.compose.animation.fadeIn(),
+                    exit = androidx.compose.animation.slideOutVertically { it } +
+                        androidx.compose.animation.fadeOut()
+                ) {
+                    val selectedItems = items.filter { it.id in selection }
+                    Surface(tonalElevation = 3.dp) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "已选 ${selection.size} 项 · 共 " +
+                                    formatBytes(selectedItems.sumOf { it.sizeBytes }),
+                                fontSize = 13.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = {
+                                scope.launch {
+                                    val uris = selectedItems.mapNotNull { item ->
+                                        com.cjy.gallery.data.SharePrivacy.prepare(
+                                            context, item,
+                                            com.cjy.gallery.data.SharePrivacy.Options()
+                                        ).getOrNull()
+                                    }
+                                    if (uris.isEmpty()) {
+                                        Toast.makeText(
+                                            context, "分享准备失败", Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        val intent = android.content.Intent(
+                                            android.content.Intent.ACTION_SEND_MULTIPLE
+                                        ).apply {
+                                            type = "*/*"
+                                            putParcelableArrayListExtra(
+                                                android.content.Intent.EXTRA_STREAM,
+                                                ArrayList(uris)
+                                            )
+                                            addFlags(
+                                                android.content.Intent
+                                                    .FLAG_GRANT_READ_URI_PERMISSION
+                                            )
+                                        }
+                                        context.startActivity(
+                                            android.content.Intent.createChooser(
+                                                intent, "分享到"
+                                            )
+                                        )
+                                    }
+                                }
+                            }) { Text("分享") }
+                            TextButton(onClick = { showMovePicker = true }) {
+                                Text("移动")
+                            }
+                            Button(onClick = {
+                                launchConsent(
+                                    MediaRepository.trashRequest(
+                                        context, selectedItems.map { it.uri }, true
+                                    )
+                                )
+                                selection = emptySet()
+                            }) { Text("移到回收站") }
+                        }
+                    }
+                }
                 // Inner screen: navigation moves to a left rail (below);
                 // the bottom bar is cover-screen only.
-                if (!twoPane) NavigationBar {
+                if (!twoPane && !selectionMode) NavigationBar {
                     NavigationBarItem(
                         selected = tab == Tab.PHOTOS,
                         onClick = {
@@ -1565,6 +1719,52 @@ fun GalleryApp() {
             }
           }
         }
+        if (showMovePicker) {
+            val moveTargets = albums.map { it.name to it.relativePath } +
+                GalleryPrefs.customAlbums(context).map { it.name to it.relativePath }
+            AlertDialog(
+                onDismissRequest = { showMovePicker = false },
+                title = { Text("移动到相册") },
+                text = {
+                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        lazyItems(moveTargets, key = { it.second }) { (name, path) ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable {
+                                        showMovePicker = false
+                                        val uris = items
+                                            .filter { it.id in selection }
+                                            .map { it.uri }
+                                        selection = emptySet()
+                                        scope.launch {
+                                            launchConsent(
+                                                MediaRepository.moveToAlbum(
+                                                    context, uris, path
+                                                )
+                                            )
+                                        }
+                                    }
+                                    .padding(vertical = 12.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Filled.PhotoLibrary,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(name, fontSize = 15.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { showMovePicker = false }) { Text("取消") }
+                }
+            )
+        }
+
         if (showCreateAlbum) {
             var albumName by remember { mutableStateOf("") }
             AlertDialog(
@@ -1963,6 +2163,9 @@ private fun PhotoGrid(
     groupMode: GroupMode,
     selection: Set<Long>,
     dragEnabled: Boolean = false,
+    /** False during bulk scan inserts: placement springs make
+     *  tiles overlap/show stale bitmaps while items stream in. */
+    animatePlacement: Boolean = true,
     sharedScope: SharedTransitionScope,
     animatedScope: androidx.compose.animation.AnimatedVisibilityScope,
     onColumnsChange: (Int) -> Unit,
@@ -2015,7 +2218,10 @@ private fun PhotoGrid(
                     )
                 }
             }
-            items(group, key = { it.id }) { item ->
+            // Stable identity across reloads/scan merges: id+size+
+            // date+path, so a recycled tile can never show another
+            // file's bitmap.
+            items(group, key = { it.cacheKey }) { item ->
                 GridThumb(
                     item = item,
                     selected = item.id in selection,
@@ -2026,10 +2232,12 @@ private fun PhotoGrid(
                     onClick = { onOpen(item) },
                     onLongClick = { onLongPress(item) },
                     modifier = Modifier.animateItem(
-                        placementSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMediumLow
-                        )
+                        placementSpec = if (animatePlacement) {
+                            spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        } else null
                     )
                 )
             }
@@ -2051,8 +2259,8 @@ private fun GridThumb(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var bmp by remember(item.id) { mutableStateOf(ThumbLoader.peek(item)) }
-    LaunchedEffect(item.id) {
+    var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
+    LaunchedEffect(item.cacheKey) {
         if (bmp == null) bmp = ThumbLoader.load(context, item)
     }
     val placeholder = MaterialTheme.colorScheme.surfaceVariant
@@ -2080,7 +2288,23 @@ private fun GridThumb(
                     )
                 }
             } else {
-                Box(Modifier.fillMaxSize().background(placeholder))
+                // Shimmer-free labeled placeholder: exotic videos
+                // show their format while libmpv extracts a frame
+                // (never another file's recycled bitmap).
+                Box(
+                    Modifier.fillMaxSize().background(placeholder),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (item.isVideo) {
+                        Text(
+                            com.cjy.gallery.data.FormatSupport
+                                .extOf(item.name).uppercase(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
         if (item.isVideo) {
@@ -2905,7 +3129,13 @@ private fun ViewerScreen(
                         animatedVisibilityScope = animatedScope
                     )
                 ) {
-                    if (item.isVideo) {
+                    if (item.isVideo && page != pagerState.currentPage) {
+                        // Neighbor pages render a thumbnail only:
+                        // instantiating ExoPlayer/libmpv for every
+                        // adjacent page (esp. exotic containers
+                        // during a scan) was a crash/OOM source.
+                        ViewerThumbPlaceholder(item)
+                    } else if (item.isVideo) {
                         // Engine host: exotic containers go straight to
                         // the libmpv fallback; ExoPlayer errors hand over
                         // to it as well.
@@ -2914,6 +3144,13 @@ private fun ViewerScreen(
                                 com.cjy.gallery.data.FormatSupport
                                     .needsMpvFallback(item.name) &&
                                     com.cjy.gallery.player.MpvEngine.libraryLoaded
+                            )
+                        }
+                        LaunchedEffect(item.id, useMpv) {
+                            com.cjy.gallery.data.PlaybackLog.decision(
+                                context, item.name,
+                                if (useMpv) "libmpv" else "ExoPlayer",
+                                if (useMpv) "兼容引擎格式" else "标准格式"
                             )
                         }
                         val startPos = if (page == safeStart) startAtMs else 0L
@@ -3743,11 +3980,37 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
     }
 }
 
+/** Thumbnail-only stand-in for non-current pager video pages. */
+@Composable
+private fun ViewerThumbPlaceholder(item: MediaItem) {
+    val context = LocalContext.current
+    var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
+    LaunchedEffect(item.cacheKey) {
+        if (bmp == null) bmp = ThumbLoader.load(context, item)
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+        bmp?.let {
+            Image(
+                bitmap = it.asImageBitmap(),
+                contentDescription = item.name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        Icon(
+            Icons.Filled.PlayArrow,
+            contentDescription = null,
+            tint = Color.White.copy(alpha = 0.85f),
+            modifier = Modifier.size(56.dp)
+        )
+    }
+}
+
 @Composable
 private fun TrashThumb(item: MediaItem) {
     val context = LocalContext.current
-    var bmp by remember(item.id) { mutableStateOf(ThumbLoader.peek(item)) }
-    LaunchedEffect(item.id) {
+    var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
+    LaunchedEffect(item.cacheKey) {
         if (bmp == null) bmp = ThumbLoader.load(context, item)
     }
     Box(

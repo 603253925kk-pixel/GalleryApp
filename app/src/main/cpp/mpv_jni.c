@@ -129,7 +129,13 @@ Java_com_cjy_gallery_player_MpvEngine_nativeAttachSurface(
         JNIEnv *env, jobject thiz, jlong ptr, jobject surface) {
     MpvCtx *ctx = (MpvCtx *) (intptr_t) ptr;
     if (!ctx || !ctx->mpv) return;
+    // Detach mpv from the old window BEFORE releasing it: releasing
+    // first left the VO rendering into freed memory (native crash
+    // on surface swap / fold / pager swipe).
     if (ctx->window) {
+        int64_t zero = 0;
+        mpv_set_option(ctx->mpv, "wid", MPV_FORMAT_INT64, &zero);
+        mpv_set_option_string(ctx->mpv, "vo", "null");
         ANativeWindow_release(ctx->window);
         ctx->window = NULL;
     }

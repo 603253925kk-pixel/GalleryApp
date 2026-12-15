@@ -32,6 +32,10 @@ object ThumbLoader {
     }
     private val inFlight = mutableMapOf<String, Deferred<Bitmap?>>()
 
+    // Files that produced no thumbnail this session: don't retry them
+    // on every scroll pass (mpv probes are expensive).
+    private val failedKeys = java.util.Collections.synchronizedSet(HashSet<String>())
+
     private fun key(item: MediaItem): String =
         "${item.id}_${item.sizeBytes}_${item.dateAddedSec}_${item.filePath?.hashCode() ?: 0}"
 
@@ -47,6 +51,7 @@ object ThumbLoader {
     suspend fun load(context: Context, item: MediaItem): Bitmap? {
         val k = key(item)
         memCache.get(k)?.let { return it }
+        if (k in failedKeys) return null
         val deferred = synchronized(inFlight) {
             inFlight.getOrPut(k) {
                 scope.async { loadInternal(context, item, k) }
@@ -90,6 +95,7 @@ object ThumbLoader {
             }
             return scaled
         }
+        failedKeys.add(k)
         return null
     }
 
@@ -143,7 +149,19 @@ object ThumbLoader {
             null
         } finally {
             runCatching { r.release() }
-        }
+        } ?: mpvFrame(context, item)
+    }
+
+    /**
+     * libmpv frame for containers MediaMetadataRetriever cannot
+     * decode （兼容引擎 formats): wmv/vob/avi-divx/flv/rmvb/mkv-dts...
+     */
+    private fun mpvFrame(context: Context, item: MediaItem): Bitmap? {
+        val path = item.filePath ?: return null
+        if (!FormatSupport.needsMpvFallback(item.name) &&
+            FormatSupport.extOf(item.name) !in setOf("flv", "mkv")
+        ) return null
+        return MpvThumb.frameAt(context, path, 1.0)
     }
 
     /** Keep the disk cache bounded (~200MB, oldest evicted first). */

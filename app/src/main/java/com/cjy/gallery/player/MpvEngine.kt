@@ -34,7 +34,16 @@ class MpvEngine {
         data class LogError(val text: String) : Event
     }
 
+    // All native calls are serialized on this lock and re-check the
+    // handle inside it, so a destroy() racing a command/attach from
+    // another thread can never call into a freed mpv context (the
+    // native use-after-free behind the build-35 crash).
+    private val lock = Any()
     private var ptr: Long = 0
+
+    /** Optional synchronous event sink (thumbnail/probe latches). */
+    @Volatile
+    var onEvent: ((Event) -> Unit)? = null
     // M11: SharedFlow, not StateFlow — StateFlow conflates bursts (a
     // LogError could overwrite a pending FileLoaded) and dedupes equal
     // values (FileLoaded is a data object, so a second load never
@@ -44,21 +53,29 @@ class MpvEngine {
 
     val isAvailable: Boolean get() = ptr != 0L
 
-    fun create(): Boolean {
-        if (ptr != 0L) return true
+    fun create(): Boolean = synchronized(lock) {
+        if (ptr != 0L) return@synchronized true
         ptr = runCatching { nativeCreate() }.getOrDefault(0L)
-        return ptr != 0L
+        ptr != 0L
     }
 
     fun destroy() {
-        if (ptr != 0L) {
-            nativeDestroy(ptr)
+        val p = synchronized(lock) {
+            val current = ptr
             ptr = 0
+            current
         }
+        // Outside the lock: nativeDestroy joins the event thread,
+        // which only emits to the flow / onEvent and never takes
+        // this lock, so there is no deadlock; ptr==0 already makes
+        // every other entry point a no-op.
+        if (p != 0L) runCatching { nativeDestroy(p) }
     }
 
     fun attachSurface(surface: Surface?) {
-        if (ptr != 0L) nativeAttachSurface(ptr, surface)
+        synchronized(lock) {
+            if (ptr != 0L) runCatching { nativeAttachSurface(ptr, surface) }
+        }
     }
 
     fun loadFile(pathOrUrl: String) {
@@ -66,24 +83,36 @@ class MpvEngine {
     }
 
     fun command(vararg args: String) {
-        if (ptr != 0L) nativeCommand(ptr, arrayOf(*args))
+        synchronized(lock) {
+            if (ptr != 0L) runCatching { nativeCommand(ptr, arrayOf(*args)) }
+        }
     }
 
     fun setProperty(name: String, value: String) {
-        if (ptr != 0L) nativeSetPropertyString(ptr, name, value)
+        synchronized(lock) {
+            if (ptr != 0L) runCatching { nativeSetPropertyString(ptr, name, value) }
+        }
     }
 
-    fun getString(name: String): String? =
-        if (ptr != 0L) nativeGetPropertyString(ptr, name) else null
+    fun getString(name: String): String? = synchronized(lock) {
+        if (ptr != 0L) runCatching { nativeGetPropertyString(ptr, name) }
+            .getOrNull() else null
+    }
 
-    fun getDouble(name: String): Double =
-        if (ptr != 0L) nativeGetPropertyDouble(ptr, name) else -1.0
+    fun getDouble(name: String): Double = synchronized(lock) {
+        if (ptr != 0L) runCatching { nativeGetPropertyDouble(ptr, name) }
+            .getOrDefault(-1.0) else -1.0
+    }
 
-    fun getInt(name: String): Int =
-        if (ptr != 0L) nativeGetPropertyInt(ptr, name) else -1
+    fun getInt(name: String): Int = synchronized(lock) {
+        if (ptr != 0L) runCatching { nativeGetPropertyInt(ptr, name) }
+            .getOrDefault(-1) else -1
+    }
 
-    fun getBool(name: String): Boolean =
-        ptr != 0L && nativeGetPropertyBool(ptr, name)
+    fun getBool(name: String): Boolean = synchronized(lock) {
+        ptr != 0L && runCatching { nativeGetPropertyBool(ptr, name) }
+            .getOrDefault(false)
+    }
 
     val positionMs: Long get() = (getDouble("time-pos") * 1000).toLong().coerceAtLeast(0)
     val durationMs: Long get() = (getDouble("duration") * 1000).toLong().coerceAtLeast(0)
@@ -139,12 +168,17 @@ class MpvEngine {
             5 -> Event.VideoReconfig
             else -> null
         }
-        if (event != null) _events.tryEmit(event)
+        if (event != null) {
+            _events.tryEmit(event)
+            runCatching { onEvent?.invoke(event) }
+        }
     }
 
     @Suppress("unused")
     fun onNativeLog(text: String) {
-        _events.tryEmit(Event.LogError(text))
+        val event = Event.LogError(text)
+        _events.tryEmit(event)
+        runCatching { onEvent?.invoke(event) }
     }
 
     private external fun nativeCreate(): Long

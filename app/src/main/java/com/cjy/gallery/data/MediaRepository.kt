@@ -110,6 +110,8 @@ object MediaRepository {
         val items = mutableListOf<MediaItem>()
         val seenPaths = HashSet<String>()
         var noneRecovered = 0
+        // Index cache for mpv-format duration backfill (best-effort).
+        val indexCache = runCatching { IndexDb(context) }.getOrNull()
         // No MEDIA_TYPE filter: MediaStore types exotic containers
         // (rmvb/vob/flv/m3u8/...) as NONE, which the old filter hid.
         // Classification happens in code by extension + header sniff.
@@ -197,6 +199,21 @@ object MediaRepository {
                         ?: relPath.trim('/').substringAfterLast('/').ifEmpty { null }
                         ?: dataPath?.substringBeforeLast('/')?.substringAfterLast('/')
                         ?: "未知相册"
+                    // MediaStore reports duration 0 for containers it
+                    // cannot decode （兼容引擎 formats); backfill from
+                    // the libmpv-probed index cache when available.
+                    var durationMs = if (c.isNull(durIdx)) 0 else c.getLong(durIdx)
+                    var itemW = if (wIdx >= 0 && !c.isNull(wIdx)) c.getInt(wIdx) else 0
+                    var itemH = if (hIdx >= 0 && !c.isNull(hIdx)) c.getInt(hIdx) else 0
+                    if (isVideo && durationMs == 0L && dataPath != null &&
+                        ext in FormatSupport.mpvVideoExts
+                    ) {
+                        indexCache?.get(dataPath)?.let { e ->
+                            if (e.durationMs > 0) durationMs = e.durationMs
+                            if (itemW == 0) itemW = e.width
+                            if (itemH == 0) itemH = e.height
+                        }
+                    }
                     items.add(
                         MediaItem(
                             id = id,
@@ -208,13 +225,13 @@ object MediaRepository {
                             bucketId = c.getLong(bucketIdx),
                             bucketName = bucketName,
                             relativePath = relPath,
-                            durationMs = if (c.isNull(durIdx)) 0 else c.getLong(durIdx),
+                            durationMs = durationMs,
                             sizeBytes = c.getLong(sizeIdx),
                             isFavorite = c.getInt(favIdx) == 1,
                             isTrashed = c.getInt(trashIdx) == 1,
                             filePath = dataPath,
-                            width = if (wIdx >= 0 && !c.isNull(wIdx)) c.getInt(wIdx) else 0,
-                            height = if (hIdx >= 0 && !c.isNull(hIdx)) c.getInt(hIdx) else 0,
+                            width = itemW,
+                            height = itemH,
                             badge = when {
                                 ext in FormatSupport.mpvVideoExts -> "兼容引擎"
                                 isVideo && !playable -> "可能无法播放"
@@ -230,6 +247,7 @@ object MediaRepository {
             lastMediaStoreCount = items.size
             lastNoneRecovered = noneRecovered
         }
+        runCatching { indexCache?.close() }
         return items.sortedByDescending { it.displayDateMs }
     }
 

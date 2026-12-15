@@ -198,6 +198,7 @@ object FileScanner {
         private set
 
     suspend fun scanFileDirs(
+        context: Context,
         dirs: List<File>,
         index: IndexDb,
         includeHidden: Boolean = true,
@@ -290,7 +291,7 @@ object FileScanner {
                 val key = runCatching { child.canonicalPath }
                     .getOrDefault(child.absolutePath)
                 if (seenPaths.add(key)) {
-                    val scanned = scanOne(child, index, pendingPuts)
+                    val scanned = scanOne(context, child, index, pendingPuts)
                     if (scanned != null) {
                         batch.add(scanned)
                         onFileFound()
@@ -307,6 +308,7 @@ object FileScanner {
     }
 
     private fun scanOne(
+        context: Context,
         file: File,
         index: IndexDb,
         pendingPuts: MutableList<IndexDb.Entry>
@@ -325,7 +327,12 @@ object FileScanner {
         val size = file.length()
         val mtime = file.lastModified()
         val cached = index.get(file.absolutePath)
-        if (cached != null && cached.size == size && cached.mtime == mtime) {
+        // Cache-poison guard: entries written before the libmpv probe
+        // existed hold duration=0 for 兼容引擎 formats (MMR cannot
+        // decode them). Re-probe those once instead of trusting 0.
+        val poisoned = cached != null && cached.isVideo &&
+            cached.durationMs == 0L && ext in FormatSupport.mpvVideoExts
+        if (cached != null && cached.size == size && cached.mtime == mtime && !poisoned) {
             return ScannedFile(
                 file, Uri.fromFile(file), file.name, size, mtime, cached.isVideo,
                 cached.durationMs, cached.width, cached.height, cached.playable,
@@ -346,8 +353,13 @@ object FileScanner {
                 duration = probed.first
                 w = probed.second
                 h = probed.third
-                if (duration == 0L && playable) {
-                    // keep playable=true; ExoPlayer may still play it
+                if (duration == 0L && ext in FormatSupport.mpvVideoExts) {
+                    // MMR cannot decode this container; ask libmpv.
+                    MpvThumb.probe(context, file.absolutePath)?.let { p ->
+                        duration = p.durationMs
+                        w = p.width
+                        h = p.height
+                    }
                 }
             }
         } else {
@@ -369,7 +381,10 @@ object FileScanner {
         pendingPuts.add(
             IndexDb.Entry(
                 file.absolutePath, size, mtime, isVideo, duration, w, h,
-                null, null, null, playable
+                // Preserve analysis caches across re-probes (put()
+                // replaces the whole row).
+                cached?.sha256, cached?.phash, cached?.vphash, playable,
+                cached?.blur, cached?.ahash
             )
         )
         return ScannedFile(

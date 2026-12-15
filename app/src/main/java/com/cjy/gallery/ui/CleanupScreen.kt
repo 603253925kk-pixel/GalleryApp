@@ -1,5 +1,10 @@
 package com.cjy.gallery.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,30 +13,35 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -44,18 +54,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cjy.gallery.data.AnalysisCache
+import com.cjy.gallery.data.AnalysisWorker
 import com.cjy.gallery.data.Cleanup
 import com.cjy.gallery.data.MediaItem
 
 /**
- * Smart-cleanup screen. Runs [Cleanup.scan], groups candidates by category,
- * and only ever moves user-confirmed items to the trash via [onTrash] —
- * nothing is auto-deleted. Duplicate-video extras arrive pre-selected.
+ * Smart-cleanup screen: a category overview （大文件/重复视频/
+ * 模糊照片/截图/录屏/下载残留 with counts) first; tapping a
+ * category opens its review list where items are checked
+ * explicitly. Nothing is ever auto-deleted — confirmed items go
+ * to the trash via [onTrash] and stay recoverable.
  *
- * The scan runs once per [items] snapshot passed at first composition (and
- * again on 重新扫描); the parent refreshing [items] after a trash does not
- * retrigger the expensive scan — trashed rows are removed locally.
+ * Results come from the background [AnalysisWorker] via
+ * [AnalysisCache], so the screen opens instantly with numbers
+ * ready and refreshes in place. 重新扫描 forces a full pass
+ * (progress shown, cancellable, survives leaving the page).
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CleanupScreen(
     items: List<MediaItem>,
@@ -64,158 +80,202 @@ fun CleanupScreen(
 ) {
     val context = LocalContext.current
 
-    var scanSeq by remember { mutableIntStateOf(0) }
-    var scanning by remember { mutableStateOf(true) }
-    var progressDone by remember { mutableIntStateOf(0) }
-    var progressTotal by remember { mutableIntStateOf(0) }
-    var categories by remember { mutableStateOf<List<Cleanup.Category>>(emptyList()) }
+    var snapshot by remember { mutableStateOf(AnalysisCache.load(context, items)) }
+    var categories by remember {
+        mutableStateOf(snapshot?.cleanup ?: emptyList())
+    }
     var selected by remember { mutableStateOf<Set<Long>>(emptySet()) }
-    var expanded by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var reviewCategoryId by remember { mutableStateOf<String?>(null) }
     var showConfirm by remember { mutableStateOf(false) }
 
-    LaunchedEffect(scanSeq) {
-        scanning = true
-        progressDone = 0
-        progressTotal = 0
-        val result = Cleanup.scan(context, items) { done, total ->
-            progressDone = done
-            progressTotal = total
+    val workInfos by androidx.work.WorkManager.getInstance(context)
+        .getWorkInfosForUniqueWorkFlow(AnalysisWorker.UNIQUE_NAME)
+        .collectAsState(initial = emptyList())
+    val workInfo = workInfos.firstOrNull()
+    val running = workInfo?.state == androidx.work.WorkInfo.State.RUNNING ||
+        workInfo?.state == androidx.work.WorkInfo.State.ENQUEUED
+    val fraction = workInfo?.progress?.getFloat(AnalysisWorker.KEY_FRACTION, 0f) ?: 0f
+
+    LaunchedEffect(Unit) {
+        if (snapshot == null) AnalysisWorker.enqueueIncremental(context)
+    }
+    LaunchedEffect(workInfo?.state) {
+        if (workInfo?.state == androidx.work.WorkInfo.State.SUCCEEDED) {
+            snapshot = AnalysisCache.load(context, items)
+            categories = snapshot?.cleanup ?: categories
+            selected = emptySet()
         }
-        categories = result
-        selected = result.flatMap { it.preselectedIds }.toSet()
-        expanded = result.map { it.id }.toSet()
-        scanning = false
     }
 
+    val reviewCategory = categories.firstOrNull { it.id == reviewCategoryId }
     val selectedItems = remember(categories, selected) {
         categories.flatMap { it.items }.filter { it.id in selected }
     }
     val selectedBytes = selectedItems.sumOf { it.sizeBytes }
 
-    Column(Modifier.fillMaxSize()) {
-        // Header
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(Icons.Filled.Close, contentDescription = "关闭")
-            }
-            Text(
-                "智能清理",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.weight(1f)
+    Scaffold(
+        topBar = {
+            // Scaffold + TopAppBar handle status-bar insets in every
+            // posture (the old hand-rolled header overlapped the
+            // clock/battery).
+            TopAppBar(
+                title = {
+                    Text(reviewCategory?.title ?: "智能清理")
+                },
+                navigationIcon = {
+                    IconButton(onClick = {
+                        if (reviewCategory != null) {
+                            reviewCategoryId = null
+                            selected = emptySet()
+                        } else onClose()
+                    }) {
+                        Icon(
+                            if (reviewCategory != null) Icons.Filled.ArrowBack
+                            else Icons.Filled.Close,
+                            contentDescription = if (reviewCategory != null) "返回" else "关闭"
+                        )
+                    }
+                },
+                actions = {
+                    if (running) {
+                        TextButton(onClick = { AnalysisWorker.cancel(context) }) {
+                            Text("取消")
+                        }
+                    } else {
+                        TextButton(onClick = { AnalysisWorker.enqueueFull(context) }) {
+                            Text("重新扫描")
+                        }
+                    }
+                }
             )
-            TextButton(
-                onClick = { scanSeq++ },
-                enabled = !scanning
-            ) { Text("重新扫描") }
-        }
-
-        when {
-            scanning -> {
-                Column(
-                    Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Spacer(Modifier.height(48.dp))
-                    Text("正在扫描…", style = MaterialTheme.typography.bodyLarge)
-                    Spacer(Modifier.height(12.dp))
-                    LinearProgressIndicator(
-                        progress = {
-                            if (progressTotal > 0) {
-                                progressDone.toFloat() / progressTotal
-                            } else 0f
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        if (progressTotal > 0) "$progressDone / $progressTotal" else "准备中",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            categories.isEmpty() -> {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text(
-                        "没有发现可清理项",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            else -> {
-                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-                    categories.forEach { category ->
-                        item(key = "header_${category.id}") {
-                            CategoryHeader(
-                                category = category,
-                                selectedCount = category.items.count { it.id in selected },
-                                expanded = category.id in expanded,
-                                onToggleExpand = {
-                                    expanded = if (category.id in expanded) {
-                                        expanded - category.id
-                                    } else {
-                                        expanded + category.id
-                                    }
-                                },
-                                onSelectAll = {
-                                    selected = selected + category.items.map { it.id }
-                                },
-                                onClear = {
-                                    selected = selected - category.items.map { it.id }.toSet()
-                                }
-                            )
-                        }
-                        if (category.id in expanded) {
-                            items(category.items, key = { "${category.id}_${it.id}" }) { item ->
-                                CleanupItemRow(
-                                    item = item,
-                                    checked = item.id in selected,
-                                    onToggle = {
-                                        selected = if (item.id in selected) {
-                                            selected - item.id
-                                        } else {
-                                            selected + item.id
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                        item(key = "divider_${category.id}") {
-                            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+        },
+        bottomBar = {
+            // Selection bar slides in only inside a review list
+            // with a non-empty selection; safe-area padded.
+            AnimatedVisibility(
+                visible = reviewCategory != null && selectedItems.isNotEmpty(),
+                enter = slideInVertically { it } + fadeIn(),
+                exit = slideOutVertically { it } + fadeOut()
+            ) {
+                Surface(tonalElevation = 3.dp) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "已选 ${selectedItems.size} 项 · 共 ${formatCleanupBytes(selectedBytes)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = { showConfirm = true }) {
+                            Text("移到回收站")
                         }
                     }
                 }
             }
         }
-
-        // Bottom action bar
-        Surface(tonalElevation = 3.dp) {
+    ) { padding ->
+        Column(Modifier.padding(padding).fillMaxSize()) {
             Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "已选 ${selectedItems.size} 项 · 共 ${formatCleanupBytes(selectedBytes)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f)
+                    snapshot?.lastRunLabel ?: "尚未检测",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Button(
-                    onClick = { showConfirm = true },
-                    enabled = selectedItems.isNotEmpty() && !scanning
-                ) { Text("移到回收站") }
+                if (running) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "后台更新中",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+            if (running) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            when {
+                reviewCategory != null -> {
+                    ReviewList(
+                        category = reviewCategory,
+                        selected = selected,
+                        onToggle = { id ->
+                            selected = if (id in selected) selected - id else selected + id
+                        },
+                        onSelectAll = {
+                            selected = selected + reviewCategory.items.map { it.id }
+                        },
+                        onClear = {
+                            selected = selected -
+                                reviewCategory.items.map { it.id }.toSet()
+                        }
+                    )
+                }
+
+                categories.isEmpty() -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            if (running) "正在后台分析…" else "没有发现可清理项",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                else -> {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(categories, key = { it.id }) { category ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        reviewCategoryId = category.id
+                                        // Duplicate-video extras arrive
+                                        // pre-checked for review.
+                                        selected = category.preselectedIds
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        category.title,
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        "${category.items.size} 项 · " +
+                                            formatCleanupBytes(category.totalBytes),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Icon(
+                                    Icons.Filled.ChevronRight,
+                                    contentDescription = "查看"
+                                )
+                            }
+                            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                        }
+                        item {
+                            Text(
+                                "点分类逐项复核，确认后才移到回收站（可恢复），不会自动删除。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -255,36 +315,36 @@ fun CleanupScreen(
 }
 
 @Composable
-private fun CategoryHeader(
+private fun ReviewList(
     category: Cleanup.Category,
-    selectedCount: Int,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
+    selected: Set<Long>,
+    onToggle: (Long) -> Unit,
     onSelectAll: () -> Unit,
     onClear: () -> Unit
 ) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable { onToggleExpand() }
-            .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(category.title, style = MaterialTheme.typography.titleSmall)
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                "${category.items.size} 项 · ${formatCleanupBytes(category.totalBytes)}" +
-                    if (selectedCount > 0) " · 已选 $selectedCount" else "",
+                "${category.items.size} 项 · ${formatCleanupBytes(category.totalBytes)}",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
             )
+            TextButton(onClick = onSelectAll) { Text("全选") }
+            TextButton(onClick = onClear) { Text("清空") }
         }
-        TextButton(onClick = onSelectAll) { Text("全选") }
-        TextButton(onClick = onClear) { Text("清空") }
-        Icon(
-            if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-            contentDescription = if (expanded) "收起" else "展开"
-        )
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(category.items, key = { it.cacheKey }) { item ->
+                CleanupItemRow(
+                    item = item,
+                    checked = item.id in selected,
+                    onToggle = { onToggle(item.id) }
+                )
+            }
+        }
     }
 }
 

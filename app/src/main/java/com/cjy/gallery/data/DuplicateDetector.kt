@@ -75,22 +75,19 @@ object DuplicateDetector {
             coroutineContext.ensureActive()
             val path = item.filePath
             var ph = path?.let { index.get(it)?.phash }
+            // Long.MIN_VALUE is the persisted "undecodable" sentinel:
+            // never retry those (they used to re-decode every run).
             if (ph == null) {
-                val bmp = try {
-                    if (path != null) BitmapFactory.decodeFile(path)
-                    else context.contentResolver.openInputStream(item.uri)?.use {
-                        BitmapFactory.decodeStream(it)
-                    }
-                } catch (e: Exception) {
-                    null
-                }
+                val bmp = decodeSampled(context, item)
                 if (bmp != null) {
                     ph = Hashing.phash(bmp)
                     bmp.recycle()
                     if (path != null) index.updateHash(path, null, ph, null)
+                } else if (path != null) {
+                    index.updateHash(path, null, Long.MIN_VALUE, null)
                 }
             }
-            if (ph != null) imageHashes.add(item to ph)
+            if (ph != null && ph != Long.MIN_VALUE) imageHashes.add(item to ph)
             onProgress("分析相似图片", 0.5f + 0.25f * (idx + 1) / images.size.coerceAtLeast(1))
         }
         val usedImg = mutableSetOf<Long>()
@@ -117,14 +114,13 @@ object DuplicateDetector {
             coroutineContext.ensureActive()
             val path = item.filePath
             var vp = path?.let { index.get(it)?.vphash }
+            // "" is the persisted failure sentinel (no retry storm).
             if (vp == null) {
                 val prints = videoFingerprint(context, item)
-                if (prints.isNotEmpty()) {
-                    vp = prints.joinToString(",")
-                    if (path != null) index.updateHash(path, null, null, vp)
-                }
+                vp = prints.joinToString(",")
+                if (path != null) index.updateHash(path, null, null, vp)
             }
-            if (vp != null) {
+            if (!vp.isNullOrEmpty()) {
                 videoPrints.add(
                     item to vp.split(",").mapNotNull { it.toLongOrNull() }
                 )
@@ -158,7 +154,7 @@ object DuplicateDetector {
 
     private fun videoFingerprint(context: Context, item: MediaItem): List<Long> {
         val r = MediaMetadataRetriever()
-        return try {
+        val viaMmr = try {
             if (item.filePath != null) r.setDataSource(item.filePath)
             else r.setDataSource(context, item.uri)
             val durUs = item.durationMs * 1000
@@ -180,6 +176,49 @@ object DuplicateDetector {
                 r.release()
             } catch (e: Exception) {
             }
+        }
+        if (viaMmr.isNotEmpty()) return viaMmr
+        // 兼容引擎 containers: fingerprint through libmpv frames.
+        val path = item.filePath ?: return emptyList()
+        if (!FormatSupport.needsMpvFallback(item.name)) return emptyList()
+        val durSec = item.durationMs / 1000.0
+        return listOf(0.1, 0.5, 0.9).mapNotNull { frac ->
+            val bmp = MpvThumb.frameAt(context, path, durSec * frac) ?: return@mapNotNull null
+            val h = Hashing.phash(bmp)
+            bmp.recycle()
+            h
+        }
+    }
+
+    /**
+     * Decode at ≤256px for pHash. The old full-size decodeFile of
+     * every photo was the main cost (and an OOM risk) of each run.
+     */
+    private fun decodeSampled(context: Context, item: MediaItem): android.graphics.Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            if (item.filePath != null) {
+                BitmapFactory.decodeFile(item.filePath, bounds)
+            } else {
+                context.contentResolver.openInputStream(item.uri)?.use {
+                    BitmapFactory.decodeStream(it, null, bounds)
+                }
+            }
+            if (bounds.outWidth <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 256 || bounds.outHeight / sample > 256) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            if (item.filePath != null) {
+                BitmapFactory.decodeFile(item.filePath, opts)
+            } else {
+                context.contentResolver.openInputStream(item.uri)?.use {
+                    BitmapFactory.decodeStream(it, null, opts)
+                }
+            }
+        } catch (e: Exception) {
+            null
         }
     }
 }

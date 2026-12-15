@@ -12,7 +12,7 @@ import java.security.MessageDigest
  * Keyed by absolute path; stores size/mtime for stat-compare plus
  * lazily computed hashes (SHA-256 for exact dupes, pHash for similar).
  */
-class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", null, 1) {
+class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -28,7 +28,9 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                 sha256 TEXT,
                 phash INTEGER,
                 vphash TEXT,
-                playable INTEGER NOT NULL DEFAULT 1
+                playable INTEGER NOT NULL DEFAULT 1,
+                blur REAL,
+                ahash TEXT
             )
             """.trimIndent()
         )
@@ -36,7 +38,13 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         db.execSQL("CREATE INDEX idx_files_size ON files(size)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
+        if (old < 2) {
+            // v2: cached smart-cleanup analysis (blur score, video avg-hash).
+            runCatching { db.execSQL("ALTER TABLE files ADD COLUMN blur REAL") }
+            runCatching { db.execSQL("ALTER TABLE files ADD COLUMN ahash TEXT") }
+        }
+    }
 
     data class Entry(
         val path: String,
@@ -49,7 +57,11 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         val sha256: String?,
         val phash: Long?,
         val vphash: String?,
-        val playable: Boolean
+        val playable: Boolean,
+        /** Cached Laplacian-variance blur score; -1.0 = undecodable. */
+        val blur: Double? = null,
+        /** Cached video average-hash fingerprint "h1,h2,h3"; "" = failed. */
+        val ahash: String? = null
     )
 
     fun get(path: String): Entry? {
@@ -68,7 +80,9 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                 sha256 = if (c.isNull(7)) null else c.getString(7),
                 phash = if (c.isNull(8)) null else c.getLong(8),
                 vphash = if (c.isNull(9)) null else c.getString(9),
-                playable = c.getInt(10) == 1
+                playable = c.getInt(10) == 1,
+                blur = if (c.columnCount > 11 && !c.isNull(11)) c.getDouble(11) else null,
+                ahash = if (c.columnCount > 12 && !c.isNull(12)) c.getString(12) else null
             )
         }
     }
@@ -86,6 +100,8 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
             e.phash?.let { put("phash", it) }
             e.vphash?.let { put("vphash", it) }
             put("playable", if (e.playable) 1 else 0)
+            e.blur?.let { put("blur", it) }
+            e.ahash?.let { put("ahash", it) }
         }
         writableDatabase.insertWithOnConflict(
             "files", null, cv, SQLiteDatabase.CONFLICT_REPLACE
@@ -100,6 +116,22 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         if (cv.size() > 0) {
             writableDatabase.update("files", cv, "path=?", arrayOf(path))
         }
+    }
+
+    fun updateAnalysis(path: String, blur: Double?, ahash: String?) {
+        val cv = ContentValues()
+        blur?.let { cv.put("blur", it) }
+        ahash?.let { cv.put("ahash", it) }
+        if (cv.size() > 0) {
+            writableDatabase.update("files", cv, "path=?", arrayOf(path))
+        }
+    }
+
+    /** Force a full re-analysis: drop every cached hash/score. */
+    fun clearAnalysis() {
+        writableDatabase.execSQL(
+            "UPDATE files SET sha256=NULL, phash=NULL, vphash=NULL, blur=NULL, ahash=NULL"
+        )
     }
 
     fun all(): List<Entry> {
@@ -118,7 +150,9 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                         sha256 = if (c.isNull(7)) null else c.getString(7),
                         phash = if (c.isNull(8)) null else c.getLong(8),
                         vphash = if (c.isNull(9)) null else c.getString(9),
-                        playable = c.getInt(10) == 1
+                        playable = c.getInt(10) == 1,
+                        blur = if (c.columnCount > 11 && !c.isNull(11)) c.getDouble(11) else null,
+                        ahash = if (c.columnCount > 12 && !c.isNull(12)) c.getString(12) else null
                     )
                 )
             }

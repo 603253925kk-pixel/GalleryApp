@@ -42,6 +42,7 @@ object Cleanup {
     suspend fun scan(
         context: Context,
         items: List<MediaItem>,
+        index: IndexDb? = null,
         onProgress: ((done: Int, total: Int) -> Unit)? = null
     ): List<Category> = withContext(Dispatchers.IO) {
         val active = items.filter { !it.isTrashed }
@@ -69,8 +70,8 @@ object Cleanup {
         }
         onProgress?.invoke(0, total)
 
-        val dupCategory = findDuplicateVideos(context, dupCandidates) { tick() }
-        val blurry = findBlurryPhotos(context, blurCandidates) { tick() }
+        val dupCategory = findDuplicateVideos(context, dupCandidates, index) { tick() }
+        val blurry = findBlurryPhotos(context, blurCandidates, index) { tick() }
         onProgress?.invoke(total, total)
 
         listOfNotNull(
@@ -88,6 +89,7 @@ object Cleanup {
     private suspend fun findDuplicateVideos(
         context: Context,
         videos: List<MediaItem>,
+        index: IndexDb?,
         tick: () -> Unit
     ): Category? {
         if (videos.size < 2) {
@@ -95,11 +97,22 @@ object Cleanup {
             return null
         }
         // Fingerprint: 8x8 average-hash of frames at 25% / 50% / 75%.
+        // Cached per file in IndexDb (ahash); "" marks a failed file
+        // so it is never re-fingerprinted on later runs.
         val prints = ArrayList<Pair<MediaItem, List<Long?>>>(videos.size)
         for (item in videos) {
             coroutineContext.ensureActive()
-            val fp = videoFingerprint(context, item)
-            if (fp.count { it != null } >= 2) prints.add(item to fp)
+            val path = item.filePath
+            var cached = path?.let { index?.get(it)?.ahash }
+            if (cached == null) {
+                val fp = videoFingerprint(context, item)
+                cached = fp.joinToString(",") { it?.toString() ?: "" }
+                if (path != null) index?.updateAnalysis(path, null, cached)
+                if (fp.count { it != null } >= 2) prints.add(item to fp)
+            } else if (cached.isNotEmpty()) {
+                val fp = cached.split(",").map { it.toLongOrNull() }
+                if (fp.count { it != null } >= 2) prints.add(item to fp)
+            }
             tick()
         }
         if (prints.size < 2) return null
@@ -161,7 +174,7 @@ object Cleanup {
 
     private fun videoFingerprint(context: Context, item: MediaItem): List<Long?> {
         val r = MediaMetadataRetriever()
-        return try {
+        val viaMmr = try {
             if (item.filePath != null) r.setDataSource(item.filePath)
             else r.setDataSource(context, item.uri)
             val durUs = item.durationMs * 1000
@@ -180,6 +193,19 @@ object Cleanup {
             listOf(null, null, null)
         } finally {
             runCatching { r.release() }
+        }
+        if (viaMmr.count { it != null } >= 2) return viaMmr
+        // 兼容引擎 containers: fingerprint through libmpv frames.
+        val path = item.filePath ?: return viaMmr
+        if (!FormatSupport.needsMpvFallback(item.name)) return viaMmr
+        val durSec = item.durationMs / 1000.0
+        return listOf(0.25, 0.5, 0.75).map { frac ->
+            val bmp = MpvThumb.frameAt(context, path, durSec * frac)
+            bmp?.let {
+                val h = averageHash(it)
+                it.recycle()
+                h
+            }
         }
     }
 
@@ -209,13 +235,22 @@ object Cleanup {
     private suspend fun findBlurryPhotos(
         context: Context,
         photos: List<MediaItem>,
+        index: IndexDb?,
         tick: () -> Unit
     ): List<MediaItem> {
         val scored = ArrayList<Pair<MediaItem, Double>>()
         for (item in photos) {
             coroutineContext.ensureActive()
-            val variance = laplacianVariance(context, item)
-            if (variance != null && variance < BLUR_THRESHOLD) {
+            // Blur scores are cached per file (blur column); -1.0
+            // marks undecodable so it is never retried. Only new or
+            // changed files pay the decode cost on later runs.
+            val path = item.filePath
+            var variance = path?.let { index?.get(it)?.blur }
+            if (variance == null) {
+                variance = laplacianVariance(context, item) ?: -1.0
+                if (path != null) index?.updateAnalysis(path, variance, null)
+            }
+            if (variance >= 0 && variance < BLUR_THRESHOLD) {
                 scored.add(item to variance)
             }
             tick()

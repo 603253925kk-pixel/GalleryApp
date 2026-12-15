@@ -138,8 +138,19 @@ fun MpvPlayer(
             else -> null // content:// handled via fd below
         }
     }
-    LaunchedEffect(engineReady, uri, loadAttempt) {
+    // Surface-gated load: issuing loadfile before the Surface is
+    // attached made vo=gpu fail to initialize (no wid) and mpv
+    // never recovered — the "only 1 of 5 samples plays" race.
+    // loadedKey prevents duplicate loads when the surface is
+    // re-attached (fold/rotation) for the same file+attempt.
+    var loadedKey by remember { mutableStateOf<String?>(null) }
+    var hwdecFallbackTried by remember(uri) { mutableStateOf(false) }
+    var lastLogError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(engineReady, uri, loadAttempt, surfaceRef) {
         if (!engineReady) return@LaunchedEffect
+        if (surfaceRef == null) return@LaunchedEffect
+        val key = "$uri|$loadAttempt"
+        if (loadedKey == key) return@LaunchedEffect
         if (headers.isNotEmpty()) {
             engine.setProperty(
                 "http-header-fields",
@@ -165,6 +176,12 @@ fun MpvPlayer(
         val oldPfd = currentPfd
         currentPfd = newPfd
         errorText = null
+        lastLogError = null
+        loadedKey = key
+        com.cjy.gallery.data.PlaybackLog.decision(
+            context, displayName.ifEmpty { uri.toString() }, "libmpv",
+            if (hwdecFallbackTried) "软件解码重试" else "兼容引擎播放"
+        )
         engine.loadFile(target)
         runCatching { oldPfd?.close() }
         if (!autoPlay) engine.pause()
@@ -216,13 +233,34 @@ fun MpvPlayer(
             }
             is MpvEngine.Event.EndFile -> {
                 if (e.reason == 4) {
-                    errorText = "备用引擎播放失败"
-                    onPlaybackError?.invoke("mpv-endfile-error")
+                    // mediacodec hwdec hard-fails on some exotic
+                    // streams (black screen, no fallback in mpv):
+                    // retry once with software decoding.
+                    if (!hwdecFallbackTried) {
+                        hwdecFallbackTried = true
+                        engine.setProperty("hwdec", "no")
+                        errorText = "硬件解码失败，正在切换软件解码…"
+                        com.cjy.gallery.data.PlaybackLog.record(
+                            context, displayName, "fallback",
+                            "libmpv · hwdec=mediacodec 失败，切换软件解码"
+                        )
+                        loadAttempt++
+                    } else {
+                        val detail = lastLogError?.take(160)
+                        errorText = "备用引擎播放失败" +
+                            (detail?.let { "\n$it" } ?: "")
+                        com.cjy.gallery.data.PlaybackLog.error(
+                            context, displayName, "libmpv",
+                            "end-file error" + (detail?.let { " · $it" } ?: "")
+                        )
+                        onPlaybackError?.invoke("mpv-endfile-error")
+                    }
                 } else if (e.reason == 0) {
                     paused = true
                 }
             }
             is MpvEngine.Event.LogError -> {
+                lastLogError = e.text
                 // Keep last error for the overlay if playback never starts.
                 if (durationMs <= 0) errorText = e.text.take(160)
             }

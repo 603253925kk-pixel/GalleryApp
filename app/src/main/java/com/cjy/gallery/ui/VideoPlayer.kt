@@ -640,11 +640,19 @@ fun VideoPlayer(
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                com.cjy.gallery.data.PlaybackLog.error(
+                    context, displayName, "ExoPlayer",
+                    "${error.errorCodeName} · ${error.message ?: ""}"
+                )
                 // ExoPlayer cannot handle this file: hand over to the
                 // libmpv fallback engine when the caller supports it.
                 if (onUseFallbackEngine != null &&
                     com.cjy.gallery.player.MpvEngine.libraryLoaded
                 ) {
+                    com.cjy.gallery.data.PlaybackLog.record(
+                        context, displayName, "fallback",
+                        "ExoPlayer 失败（${error.errorCodeName}），切换 libmpv"
+                    )
                     onUseFallbackEngine.invoke()
                     return
                 }
@@ -2362,6 +2370,7 @@ fun VideoPlayer(
                             color = Color.White, fontSize = 16.sp,
                             fontWeight = FontWeight.Bold
                         )
+                        @Composable
                         fun infoRow(label: String, value: String) {
                             Row(Modifier.fillMaxWidth()) {
                                 Text(label, color = Color.Gray, fontSize = 13.sp)

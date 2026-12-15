@@ -1,0 +1,115 @@
+package com.cjy.gallery.data
+
+import android.content.Context
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * Last-known media library persisted to disk so cold start renders
+ * the grid immediately (stale-while-revalidate): the snapshot is
+ * shown at once, then the real MediaStore reload + background scan
+ * refresh it in place. Also stores the walk-gating fingerprint so
+ * the full-storage walk only runs when something actually changed.
+ */
+object LibrarySnapshot {
+
+    private fun file(context: Context): File =
+        File(context.filesDir, "library-snapshot.json")
+
+    fun save(context: Context, items: List<MediaItem>) {
+        runCatching {
+            val arr = JSONArray()
+            items.forEach { item ->
+                arr.put(
+                    JSONObject()
+                        .put("id", item.id)
+                        .put("uri", item.uri.toString())
+                        .put("name", item.name)
+                        .put("video", item.isVideo)
+                        .put("taken", item.dateTakenMs)
+                        .put("added", item.dateAddedSec)
+                        .put("bucket", item.bucketId)
+                        .put("bucketName", item.bucketName)
+                        .put("rel", item.relativePath)
+                        .put("dur", item.durationMs)
+                        .put("size", item.sizeBytes)
+                        .put("fav", item.isFavorite)
+                        .put("path", item.filePath ?: JSONObject.NULL)
+                        .put("w", item.width)
+                        .put("h", item.height)
+                        .put("badge", item.badge ?: JSONObject.NULL)
+                        .put("playable", item.playable)
+                )
+            }
+            file(context).writeText(arr.toString())
+        }
+    }
+
+    fun load(context: Context): List<MediaItem> = runCatching {
+        val f = file(context)
+        if (!f.exists()) return emptyList()
+        val arr = JSONArray(f.readText())
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    MediaItem(
+                        id = o.optLong("id"),
+                        uri = Uri.parse(o.optString("uri")),
+                        name = o.optString("name"),
+                        isVideo = o.optBoolean("video"),
+                        dateTakenMs = o.optLong("taken"),
+                        dateAddedSec = o.optLong("added"),
+                        bucketId = o.optLong("bucket"),
+                        bucketName = o.optString("bucketName"),
+                        relativePath = o.optString("rel"),
+                        durationMs = o.optLong("dur"),
+                        sizeBytes = o.optLong("size"),
+                        isFavorite = o.optBoolean("fav"),
+                        isTrashed = false,
+                        filePath = if (o.isNull("path")) null else o.optString("path"),
+                        width = o.optInt("w"),
+                        height = o.optInt("h"),
+                        badge = if (o.isNull("badge")) null else o.optString("badge"),
+                        playable = o.optBoolean("playable", true)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    // ---- full-walk gating -------------------------------------------------
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences("scan_state", Context.MODE_PRIVATE)
+
+    /**
+     * Fingerprint of the MediaStore library (count + newest
+     * dateAdded + total size). The expensive full-storage walk is
+     * skipped when it matches the last walked fingerprint and the
+     * walk is less than 6h old.
+     */
+    fun fingerprint(items: List<MediaItem>): String {
+        val maxAdded = items.maxOfOrNull { it.dateAddedSec } ?: 0L
+        val totalSize = items.sumOf { it.sizeBytes }
+        return "${items.size}|$maxAdded|$totalSize"
+    }
+
+    fun shouldWalk(context: Context, items: List<MediaItem>): Boolean {
+        val p = prefs(context)
+        val lastWalk = p.getLong("last_walk_ms", 0L)
+        if (lastWalk == 0L) return true // first launch
+        val ageMs = System.currentTimeMillis() - lastWalk
+        if (ageMs > 6 * 60 * 60 * 1000L) return true
+        return p.getString("walk_fingerprint", null) != fingerprint(items)
+    }
+
+    fun markWalked(context: Context, items: List<MediaItem>) {
+        prefs(context).edit()
+            .putLong("last_walk_ms", System.currentTimeMillis())
+            .putString("walk_fingerprint", fingerprint(items))
+            .apply()
+    }
+}
