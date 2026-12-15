@@ -262,7 +262,7 @@ private fun checkMediaAccess(context: android.content.Context): MediaAccess {
     ExperimentalSharedTransitionApi::class
 )
 @Composable
-fun GalleryApp() {
+fun GalleryApp(intentTick: Int = 0) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -722,22 +722,15 @@ fun GalleryApp() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // External intents: VIEW/REVIEW/EDIT show the item (folder swipe
-    // resolved once the library loads), PICK/GET_CONTENT enter pick
-    // mode, SEND opens the shared items, shortcuts jump to pages.
-    LaunchedEffect(Unit) {
+    // External intents: PICK/GET_CONTENT enter pick mode, SEND opens
+    // the shared items, shortcuts jump to pages. VIEW/EDIT moved to
+    // ViewMediaActivity (its own task) so Samsung's screenshot
+    // starter can never hijack this task. Re-runs on every
+    // onNewIntent (intentTick) since MainActivity is singleTask.
+    LaunchedEffect(intentTick) {
         val activity = context as? Activity ?: return@LaunchedEffect
         val intent = activity.intent ?: return@LaunchedEffect
         when (intent.action) {
-            Intent.ACTION_VIEW, "android.intent.action.REVIEW" -> {
-                val data = intent.data ?: return@LaunchedEffect
-                externalItem = externalViewItem(context, data, intent.type)
-            }
-            Intent.ACTION_EDIT -> {
-                val data = intent.data ?: return@LaunchedEffect
-                externalItem = externalViewItem(context, data, intent.type)
-                startInEditor = true
-            }
             Intent.ACTION_PICK, Intent.ACTION_GET_CONTENT -> {
                 pickMode = true
                 pickMultiple = intent.getBooleanExtra(
@@ -2225,7 +2218,7 @@ private fun AccessBanner(text: String, actionLabel: String, onAction: () -> Unit
 }
 
 /** L13: build a viewable item from an ACTION_VIEW uri. */
-private fun externalViewItem(
+internal fun externalViewItem(
     context: android.content.Context,
     uri: android.net.Uri,
     intentType: String?
@@ -3076,7 +3069,7 @@ private fun ViewerRail(
     ExperimentalSharedTransitionApi::class,
 )
 @Composable
-private fun ViewerScreen(
+internal fun ViewerScreen(
     items: List<MediaItem>,
     startIndex: Int,
     sharedScope: SharedTransitionScope,

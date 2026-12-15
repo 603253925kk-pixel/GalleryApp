@@ -35,14 +35,16 @@ class AnalysisWorker(
     override suspend fun doWork(): Result {
         val context = applicationContext
         if (isThermallyThrottled(context)) return Result.retry()
-        // Run as a dataSync foreground service (build-52):
-        // Samsung MARs force-stops empty-state processes and
-        // the cached-app freezer pauses background workers
-        // mid-pass, so plain background work never finishes a
-        // long first pass on this device. An FGS keeps the
-        // process runnable until the pass completes.
-        runCatching { setForeground(foregroundInfo(context)) }
         val full = inputData.getBoolean(KEY_FULL, false)
+        // Run long passes as a dataSync foreground service
+        // (build-52): Samsung MARs force-stops empty-state
+        // processes and the cached-app freezer pauses background
+        // workers mid-pass, so plain background work never
+        // finishes a long first pass on this device. Short
+        // incremental passes (e.g. one new screenshot) stay plain
+        // background work — no FGS promotion, no notification
+        // churn on every MediaStore insert.
+        if (full) runCatching { setForeground(foregroundInfo(context)) }
         val index = IndexDb(context)
         return try {
             if (full) index.clearAnalysis()
