@@ -35,6 +35,13 @@ class AnalysisWorker(
     override suspend fun doWork(): Result {
         val context = applicationContext
         if (isThermallyThrottled(context)) return Result.retry()
+        // Run as a dataSync foreground service (build-52):
+        // Samsung MARs force-stops empty-state processes and
+        // the cached-app freezer pauses background workers
+        // mid-pass, so plain background work never finishes a
+        // long first pass on this device. An FGS keeps the
+        // process runnable until the pass completes.
+        runCatching { setForeground(foregroundInfo(context)) }
         val full = inputData.getBoolean(KEY_FULL, false)
         val index = IndexDb(context)
         return try {
@@ -82,6 +89,34 @@ class AnalysisWorker(
         return runCatching {
             pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
         }.getOrDefault(false)
+    }
+
+    private fun foregroundInfo(context: Context): androidx.work.ForegroundInfo {
+        val channelId = "analysis"
+        val nm = context.getSystemService(android.app.NotificationManager::class.java)
+        if (nm?.getNotificationChannel(channelId) == null) {
+            nm?.createNotificationChannel(
+                android.app.NotificationChannel(
+                    channelId, "相册整理",
+                    android.app.NotificationManager.IMPORTANCE_LOW
+                )
+            )
+        }
+        val notification = androidx.core.app.NotificationCompat.Builder(context, channelId)
+            .setContentTitle("拉画相册正在整理")
+            .setContentText("后台分析重复项与智能清理，完成后打开即看结果")
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+        return if (android.os.Build.VERSION.SDK_INT >= 29) {
+            androidx.work.ForegroundInfo(
+                4711, notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            androidx.work.ForegroundInfo(4711, notification)
+        }
     }
 
     /** MediaStore items + file-walk items from the index cache. */
