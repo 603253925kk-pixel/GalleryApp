@@ -464,17 +464,22 @@ fun SettingsScreen(
 
             item { SectionTitle("默认相册") }
             item {
-                SettingCard {
-                    Text("替换三星相册", fontWeight = FontWeight.Bold)
-                    Text(
-                        "把拉画相册设为默认打开图片视频的应用，还可以停用三星相册。" +
-                            "里面有「一键还原」，随时能恢复原样。",
-                        fontSize = 12.sp, color = Color.Gray
-                    )
-                    Button(
-                        onClick = onOpenDefaultPage,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("设为默认相册") }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("替换三星相册", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text(
+                            "把拉画相册设为默认打开图片视频的应用，还可以停用三星相册。" +
+                                "里面有「一键还原」，随时能恢复原样。",
+                            fontSize = 12.sp, color = Color.Gray
+                        )
+                        Button(
+                            onClick = onOpenDefaultPage,
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("设为默认相册") }
+                    }
                 }
             }
 

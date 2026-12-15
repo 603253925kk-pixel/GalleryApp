@@ -4,8 +4,8 @@
         android:shortcutId="restore_defaults"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher"
-        android:shortcutShortLabel="一键还原"
-        android:shortcutLongLabel="一键还原默认相册">
+        android:shortcutShortLabel="@string/shortcut_restore_short"
+        android:shortcutLongLabel="@string/shortcut_restore_long">
         <intent
             android:action="com.cjy.gallery.ACTION_RESTORE_DEFAULTS"
             android:targetPackage="com.cjy.gallery"
@@ -16,8 +16,8 @@
         android:shortcutId="smart_search"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher"
-        android:shortcutShortLabel="智能搜索"
-        android:shortcutLongLabel="智能搜索照片和台词">
+        android:shortcutShortLabel="@string/shortcut_search_short"
+        android:shortcutLongLabel="@string/shortcut_search_long">
         <intent
             android:action="com.cjy.gallery.ACTION_SMART_SEARCH"
             android:targetPackage="com.cjy.gallery"

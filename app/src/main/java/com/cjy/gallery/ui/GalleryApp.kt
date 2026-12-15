@@ -166,7 +166,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.ImageLoader
-import coil.decode.ImageDecoderDecoder
 import coil.compose.AsyncImage
 import coil.compose.LocalImageLoader
 import coil.request.ImageRequest
@@ -560,7 +559,7 @@ fun GalleryApp() {
         val activity = context as? Activity ?: return@LaunchedEffect
         val intent = activity.intent ?: return@LaunchedEffect
         when (intent.action) {
-            Intent.ACTION_VIEW, Intent.ACTION_REVIEW -> {
+            Intent.ACTION_VIEW, "android.intent.action.REVIEW" -> {
                 val data = intent.data ?: return@LaunchedEffect
                 externalItem = externalViewItem(context, data, intent.type)
             }
@@ -686,7 +685,6 @@ fun GalleryApp() {
                 // ImageDecoder path: JPEG XL + HEIF sequences on
                 // Android 14+ (BitmapFactory cannot decode JXL).
                 if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    add(coil.decode.ImageDecoderDecoder.Factory())
                 }
             }
             .memoryCache {

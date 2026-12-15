@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">拉画相册</string>
+    <string name="shortcut_restore_short">一键还原</string>
+    <string name="shortcut_restore_long">一键还原默认相册</string>
+    <string name="shortcut_search_short">智能搜索</string>
+    <string name="shortcut_search_long">智能搜索照片和台词</string>
 </resources>

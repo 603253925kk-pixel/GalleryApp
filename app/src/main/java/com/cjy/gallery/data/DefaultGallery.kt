@@ -109,7 +109,17 @@ object DefaultGallery {
 
     fun runShell(command: String): ShellResult {
         return runCatching {
-            val process = Shizuku.newProcess(arrayOf("sh", "-c", command), null, null)
+            // Shizuku.newProcess is private in API 13.x; call it via
+            // reflection (the documented workaround used by Shizuku apps).
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+            val process = method.invoke(
+                null, arrayOf("sh", "-c", command), null, null
+            ) as Process
             val out = process.inputStream.bufferedReader().readText()
             val err = process.errorStream.bufferedReader().readText()
             val code = process.waitFor()

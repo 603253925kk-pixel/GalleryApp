@@ -513,7 +513,7 @@ fun VideoPlayerHost(
     val context = LocalContext.current
     var useFallback by remember(item.cacheKey) {
         mutableStateOf(
-            com.cjy.gallery.data.FileScanner.needsMpvFallback(item.name) &&
+            com.cjy.gallery.data.FormatSupport.needsMpvFallback(item.name) &&
                 MpvEngine.libraryLoaded
         )
     }
