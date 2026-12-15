@@ -155,10 +155,13 @@ fun Modifier.mediaDragSource(
     selection: Set<Long>
 ): Modifier {
     if (!enabled) return this
-    return dragAndDropSource {
-        val ids = if (itemId in selection) selection else selection + itemId
-        DragAndDropTransferData(mediaDragClip(ids))
-    }
+    return dragAndDropSource(
+        drawDragDecoration = {},
+        transferData = {
+            val ids = if (itemId in selection) selection else selection + itemId
+            DragAndDropTransferData(mediaDragClip(ids))
+        }
+    )
 }
 
 /**

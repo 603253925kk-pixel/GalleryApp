@@ -257,6 +257,7 @@ private fun checkMediaAccess(context: android.content.Context): MediaAccess {
 @OptIn(
     ExperimentalMaterial3Api::class,
     androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class,
+    androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi::class,
     ExperimentalSharedTransitionApi::class
 )
 @Composable
@@ -3523,6 +3524,8 @@ private fun ViewerScreen(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+        // Capture before nested layout scopes shadow the receiver.
+        val boxMaxHeight = maxHeight
         when {
             viewerTwoPane -> Row(Modifier.fillMaxSize()) {
                 ViewerRail(
@@ -3542,7 +3545,7 @@ private fun ViewerScreen(
             }
             flexPhoto -> Column(Modifier.fillMaxSize()) {
                 ViewerStage(
-                    Modifier.fillMaxWidth().height(fold.topPaneHeight(maxHeight)),
+                    Modifier.fillMaxWidth().height(fold.topPaneHeight(boxMaxHeight)),
                     showBottomChrome = false
                 )
                 Box(Modifier.weight(1f)) { FlexPhotoDeck() }

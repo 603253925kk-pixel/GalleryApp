@@ -233,7 +233,7 @@ object FileScanner {
             }
         }
         for (dir in dirs) {
-            walk(dir, index, batch, seenPaths, visitedDirs, pendingPuts, includeHidden, skipped,
+            walk(context, dir, index, batch, seenPaths, visitedDirs, pendingPuts, includeHidden, skipped,
                 onDir = { d ->
                     dirsScanned++
                     onProgress?.invoke(dirsScanned, filesFound, d.absolutePath)
@@ -256,6 +256,7 @@ object FileScanner {
     }
 
     private suspend fun walk(
+        context: Context,
         dir: File,
         index: IndexDb,
         batch: MutableList<ScannedFile>,
@@ -284,7 +285,7 @@ object FileScanner {
             if (child.isDirectory) {
                 if (!includeHidden && child.name.startsWith(".")) continue
                 walk(
-                    child, index, batch, seenPaths, visitedDirs, pendingPuts,
+                    context, child, index, batch, seenPaths, visitedDirs, pendingPuts,
                     includeHidden, skipped, onDir, onFileFound, flushCheck
                 )
             } else {
