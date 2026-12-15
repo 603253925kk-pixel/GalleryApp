@@ -73,6 +73,28 @@ object MediaRepository {
             MediaStore.Files.getContentUri("external")
         }
 
+    /**
+     * All external volumes (primary + SD/USB). Querying each named
+     * volume covers secondary storage that VOLUME_EXTERNAL misses.
+     */
+    private fun volumeUris(context: Context): List<Uri> {
+        if (Build.VERSION.SDK_INT < 29) return listOf(collectionUri())
+        val names = runCatching {
+            MediaStore.getExternalVolumeNames(context)
+        }.getOrDefault(emptySet())
+        if (names.isEmpty()) return listOf(collectionUri())
+        return names.map { MediaStore.Files.getContentUri(it) }
+    }
+
+    /** Counters from the most recent MediaStore load (scan report). */
+    @Volatile
+    var lastMediaStoreCount: Int = 0
+        private set
+
+    @Volatile
+    var lastNoneRecovered: Int = 0
+        private set
+
     suspend fun loadMedia(context: Context, trashedOnly: Boolean = false): List<MediaItem> =
         loadMediaResult(context, trashedOnly).getOrDefault(emptyList())
 
@@ -85,29 +107,30 @@ object MediaRepository {
     }
 
     private fun loadMediaInternal(context: Context, trashedOnly: Boolean): List<MediaItem> {
-        return run {
-            val items = mutableListOf<MediaItem>()
-            val selection =
-                "(${MediaStore.Files.FileColumns.MEDIA_TYPE}=${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}" +
-                    " OR ${MediaStore.Files.FileColumns.MEDIA_TYPE}=${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO})"
-            val args = Bundle().apply {
-                putString(ContentResolverQueryArgs.QUERY_ARG_SQL_SELECTION, selection)
-                putStringArray(
-                    ContentResolverQueryArgs.QUERY_ARG_SORT_COLUMNS,
-                    arrayOf(MediaStore.Files.FileColumns.DATE_TAKEN, MediaStore.Files.FileColumns.DATE_ADDED)
-                )
+        val items = mutableListOf<MediaItem>()
+        val seenPaths = HashSet<String>()
+        var noneRecovered = 0
+        // No MEDIA_TYPE filter: MediaStore types exotic containers
+        // (rmvb/vob/flv/m3u8/...) as NONE, which the old filter hid.
+        // Classification happens in code by extension + header sniff.
+        val args = Bundle().apply {
+            putStringArray(
+                ContentResolverQueryArgs.QUERY_ARG_SORT_COLUMNS,
+                arrayOf(MediaStore.Files.FileColumns.DATE_TAKEN, MediaStore.Files.FileColumns.DATE_ADDED)
+            )
+            putInt(
+                ContentResolverQueryArgs.QUERY_ARG_SORT_DIRECTION,
+                ContentResolverQueryArgs.QUERY_SORT_DIRECTION_DESCENDING
+            )
+            if (Build.VERSION.SDK_INT >= 30) {
                 putInt(
-                    ContentResolverQueryArgs.QUERY_ARG_SORT_DIRECTION,
-                    ContentResolverQueryArgs.QUERY_SORT_DIRECTION_DESCENDING
+                    MediaStore.QUERY_ARG_MATCH_TRASHED,
+                    if (trashedOnly) MediaStore.MATCH_ONLY else MediaStore.MATCH_EXCLUDE
                 )
-                if (Build.VERSION.SDK_INT >= 30) {
-                    putInt(
-                        MediaStore.QUERY_ARG_MATCH_TRASHED,
-                        if (trashedOnly) MediaStore.MATCH_ONLY else MediaStore.MATCH_EXCLUDE
-                    )
-                }
             }
-            context.contentResolver.query(collectionUri(), PROJECTION, args, null)?.use { c ->
+        }
+        for ((volumeIndex, volumeUri) in volumeUris(context).withIndex()) {
+            context.contentResolver.query(volumeUri, PROJECTION, args, null)?.use { c ->
                 val idIdx = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
                 val nameIdx = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
                 val typeIdx = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
@@ -125,39 +148,75 @@ object MediaRepository {
                 val wIdx = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
                 val hIdx = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
                 while (c.moveToNext()) {
-                    val id = c.getLong(idIdx)
-                    val isVideo =
-                        c.getInt(typeIdx) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
-                    val base = if (isVideo) {
-                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    } else {
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    val name = c.getString(nameIdx) ?: continue
+                    val dataPath = if (dataIdx >= 0 && !c.isNull(dataIdx)) {
+                        c.getString(dataIdx)
+                    } else null
+                    if (dataPath != null && !seenPaths.add(dataPath)) continue
+                    val mediaType = c.getInt(typeIdx)
+                    var isVideo: Boolean
+                    var recovered = false
+                    when (mediaType) {
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> isVideo = true
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> isVideo = false
+                        else -> {
+                            // MEDIA_TYPE_NONE etc.: classify by extension,
+                            // then by header sniff when a path is readable.
+                            var ext = FormatSupport.extOf(name)
+                            isVideo = ext in FormatSupport.videoExts
+                            var isImage = ext in FormatSupport.imageExts
+                            if (!isVideo && !isImage) {
+                                if (ext in FormatSupport.knownNonMediaExts) continue
+                                val sniffed = dataPath?.let {
+                                    FormatSupport.sniffExt(java.io.File(it))
+                                } ?: continue
+                                ext = sniffed
+                                isVideo = ext in FormatSupport.videoExts
+                                isImage = ext in FormatSupport.imageExts
+                                if (!isVideo && !isImage) continue
+                            }
+                            recovered = true
+                        }
                     }
-                    val name = c.getString(nameIdx) ?: ""
+                    if (recovered) noneRecovered++
+                    val rawId = c.getLong(idIdx)
+                    // _IDs are only unique within one volume; secondary
+                    // volumes get stable negative ids so grid keys and
+                    // selection sets can never collide with the primary.
+                    val id = if (volumeIndex == 0) rawId
+                    else stableNegativeId("$volumeUri/$rawId")
+                    val base = when {
+                        recovered -> volumeUri
+                        isVideo -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        else -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    }
                     val ext = FormatSupport.extOf(name)
                     val playable = if (isVideo) FormatSupport.isPlayableVideo(name) else true
+                    val relPath = c.getString(relIdx) ?: ""
+                    val bucketName = c.getString(bucketNameIdx)
+                        ?: relPath.trim('/').substringAfterLast('/').ifEmpty { null }
+                        ?: dataPath?.substringBeforeLast('/')?.substringAfterLast('/')
+                        ?: "未知相册"
                     items.add(
                         MediaItem(
                             id = id,
-                            uri = ContentUris.withAppendedId(base, id),
+                            uri = ContentUris.withAppendedId(base, rawId),
                             name = name,
                             isVideo = isVideo,
                             dateTakenMs = if (c.isNull(takenIdx)) 0 else c.getLong(takenIdx),
                             dateAddedSec = c.getLong(addedIdx),
                             bucketId = c.getLong(bucketIdx),
-                            bucketName = c.getString(bucketNameIdx) ?: "未知相册",
-                            relativePath = c.getString(relIdx) ?: "",
+                            bucketName = bucketName,
+                            relativePath = relPath,
                             durationMs = if (c.isNull(durIdx)) 0 else c.getLong(durIdx),
                             sizeBytes = c.getLong(sizeIdx),
                             isFavorite = c.getInt(favIdx) == 1,
                             isTrashed = c.getInt(trashIdx) == 1,
-                            filePath = if (dataIdx >= 0 && !c.isNull(dataIdx)) {
-                                c.getString(dataIdx)
-                            } else null,
+                            filePath = dataPath,
                             width = if (wIdx >= 0 && !c.isNull(wIdx)) c.getInt(wIdx) else 0,
                             height = if (hIdx >= 0 && !c.isNull(hIdx)) c.getInt(hIdx) else 0,
                             badge = when {
-                                ext in FormatSupport.listOnlyVideoExts -> "格式可能不支持"
+                                ext in FormatSupport.mpvVideoExts -> "兼容引擎"
                                 isVideo && !playable -> "可能无法播放"
                                 else -> null
                             },
@@ -166,8 +225,12 @@ object MediaRepository {
                     )
                 }
             }
-            items.sortedByDescending { it.displayDateMs }
         }
+        if (!trashedOnly) {
+            lastMediaStoreCount = items.size
+            lastNoneRecovered = noneRecovered
+        }
+        return items.sortedByDescending { it.displayDateMs }
     }
 
     fun albumsOf(items: List<MediaItem>): List<Album> =

@@ -31,6 +31,8 @@
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|density|uiMode|fontScale"
             android:enableOnBackInvokedCallback="true"
             android:exported="true"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -64,6 +66,16 @@
             <intent-filter>
                 <action android:name="com.cjy.gallery.DL_PAUSE" />
                 <action android:name="com.cjy.gallery.DL_CANCEL" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".subtitle.SubtitleGenActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.cjy.gallery.SUBGEN_PAUSE" />
+                <action android:name="com.cjy.gallery.SUBGEN_RESUME" />
+                <action android:name="com.cjy.gallery.SUBGEN_CANCEL" />
             </intent-filter>
         </receiver>
 

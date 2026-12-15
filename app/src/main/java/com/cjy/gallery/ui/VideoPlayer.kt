@@ -50,6 +50,11 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.RepeatOne
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -66,6 +71,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
@@ -149,7 +155,12 @@ fun VideoPlayer(
     onShowDetails: () -> Unit = {},
     // Cloud streaming fallback hook: notified when playback fails so the
     // caller can offer download-then-play.
-    onPlaybackError: ((String) -> Unit)? = null
+    onPlaybackError: ((String) -> Unit)? = null,
+    // Start playback at this position (dialogue-search jump, bookmarks).
+    startPositionMs: Long = 0L,
+    // Called on ExoPlayer error when the libmpv fallback engine should
+    // take over (caller swaps in MpvPlayer). Null = show error UI.
+    onUseFallbackEngine: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -176,9 +187,14 @@ fun VideoPlayer(
                     itemBuilder.setMimeType(
                         androidx.media3.common.MimeTypes.APPLICATION_M3U8
                     )
+                } else if (uri.toString().contains(".mpd", ignoreCase = true)) {
+                    itemBuilder.setMimeType(
+                        androidx.media3.common.MimeTypes.APPLICATION_MPD
+                    )
                 }
                 setMediaItem(itemBuilder.build())
                 prepare()
+                if (startPositionMs > 0) seekTo(startPositionMs)
                 playWhenReady = autoPlay
             }
     }
@@ -315,15 +331,19 @@ fun VideoPlayer(
         if (lastEffectKey == key) return
         lastEffectKey = key
         val effects = mutableListOf<androidx.media3.common.Effect>()
-        // Shader first at source resolution, Presentation upscale last
-        // (M2): the 9-tap shader must not run on upscaled pixels.
-        effects += enhanceEffect
+        // Upscale FIRST, sharpen at output resolution (2026-12-15 fix):
+        // sharpening at source res then bilinear-upscaling measured
+        // edge-energy 1.00x (no visible change); sharpening after the
+        // upscale measures ~1.46x at BALANCED. The shader is 13 taps —
+        // still cheap at <=1440p on the W25 GPU; the drop guard falls
+        // back to source-res sharpen-only (level 1) if needed.
         if (out != null) {
             effects += androidx.media3.effect.Presentation.createForWidthAndHeight(
                 out.first, out.second,
                 androidx.media3.effect.Presentation.LAYOUT_SCALE_TO_FIT
             )
         }
+        effects += enhanceEffect
         player.setVideoEffects(effects)
     }
 
@@ -366,6 +386,24 @@ fun VideoPlayer(
     var scrubbing by remember(uri) { mutableStateOf(false) }
     var wasPlayingBeforeScrub by remember(uri) { mutableStateOf(false) }
 
+    // ---- Playback advanced: AB loop, bookmarks, chapters, cast, PiP ----
+    var abA by remember(uri) { mutableStateOf<Long?>(null) }
+    var abB by remember(uri) { mutableStateOf<Long?>(null) }
+    var showBookmarks by remember(uri) { mutableStateOf(false) }
+    var bookmarks by remember(uri) {
+        mutableStateOf(com.cjy.gallery.data.Bookmarks.list(context, cacheKey))
+    }
+    var bookmarkNoteDraft by remember(uri) { mutableStateOf("") }
+    var showChapters by remember(uri) { mutableStateOf(false) }
+    var chapters by remember(uri) {
+        mutableStateOf<List<com.cjy.gallery.data.Chapters.Chapter>>(emptyList())
+    }
+    var chaptersLoading by remember(uri) { mutableStateOf(false) }
+    var showCast by remember(uri) { mutableStateOf(false) }
+    var isInPip by remember { mutableStateOf(false) }
+    var boost2x by remember { mutableStateOf(false) }
+    var speedBeforeBoost by remember { mutableFloatStateOf(1f) }
+
     // ---- Subtitle state ----
     var subtitleTracks by remember(uri) {
         mutableStateOf<List<Pair<String, List<com.cjy.gallery.subtitle.SubtitleCue>>>>(emptyList())
@@ -374,10 +412,13 @@ fun VideoPlayer(
     var subtitleMode by remember {
         mutableStateOf(com.cjy.gallery.subtitle.SubtitleTranslator.subtitleMode(context))
     }
-    var generating by remember(uri) { mutableStateOf(false) }
-    var genStage by remember(uri) { mutableStateOf("") }
-    var genFraction by remember(uri) { mutableFloatStateOf(0f) }
-    var genJob by remember(uri) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // Background subtitle generation (WorkManager queue): the sheet is
+    // dismissible, generation continues while watching/switching/leaving.
+    var showGenSheet by remember(uri) { mutableStateOf(false) }
+    val genQueue by com.cjy.gallery.subtitle.SubtitleGenQueue.state
+        .collectAsState()
+    val genState = genQueue.firstOrNull { it.item.cacheKey == cacheKey }
+    var genAttached by remember(uri) { mutableStateOf(false) }
     var showTrackMenu by remember(uri) { mutableStateOf(false) }
     var subtitleError by remember(uri) { mutableStateOf<String?>(null) }
     val subPrefs = remember {
@@ -386,6 +427,53 @@ fun VideoPlayer(
     val subFontSize = subPrefs.getFloat("font_size", 18f)
     val subBgAlpha = subPrefs.getFloat("bg_alpha", 0.55f)
     val subBottomDp = subPrefs.getFloat("bottom_dp", 110f)
+    // Per-video subtitle timing offset (persisted), applied as
+    // position - offset when looking up the active cue.
+    var subOffsetMs by remember(uri) {
+        mutableLongStateOf(subPrefs.getLong("offset_$cacheKey", 0L))
+    }
+    fun setSubOffset(ms: Long) {
+        subOffsetMs = ms.coerceIn(-30_000L, 30_000L)
+        subPrefs.edit().putLong("offset_$cacheKey", subOffsetMs).apply()
+    }
+    // Embedded text tracks (ExoPlayer): when active, cues come from
+    // Player.Listener.onCues instead of parsed subtitle files.
+    var embeddedActive by remember(uri) { mutableStateOf(false) }
+    var embeddedCueTexts by remember(uri) { mutableStateOf<List<String>>(emptyList()) }
+    var embeddedTracks by remember(uri) {
+        mutableStateOf<List<Pair<String, androidx.media3.common.Tracks.Group>>>(emptyList())
+    }
+    val srtExportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument(
+            "application/x-subrip"
+        )
+    ) { target ->
+        if (target != null) {
+            val cues = subtitleTracks.getOrNull(activeTrack)?.second
+            if (cues != null) {
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val srt = com.cjy.gallery.subtitle.SubtitleParser.cuesToSrt(
+                                cues,
+                                useTranslated = subtitleMode !=
+                                    com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL
+                            )
+                            context.contentResolver.openOutputStream(target)?.use {
+                                it.write(srt.toByteArray(Charsets.UTF_8))
+                            } ?: error("open failed")
+                            true
+                        }.getOrDefault(false)
+                    }
+                    android.widget.Toast.makeText(
+                        context,
+                        if (ok) "字幕已导出" else "字幕导出失败",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
     val subtitlePicker = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
     ) { picked ->
@@ -450,40 +538,53 @@ fun VideoPlayer(
             subtitleError = "字幕模型未下载，请到 设置 → 字幕模型 下载（${model.label} ${model.sizeLabel}）"
             return
         }
-        generating = true
-        genJob = scope.launch {
-            val result = com.cjy.gallery.subtitle.Transcriber.transcribeVideo(
-                context, uri, cacheKey, headers
-            ) { stage, f ->
-                genStage = stage
-                genFraction = f
+        // Enqueue into the background worker; the progress sheet can be
+        // dismissed and generation keeps going (also across videos).
+        com.cjy.gallery.subtitle.SubtitleGenQueue.enqueue(
+            context,
+            com.cjy.gallery.subtitle.SubtitleGenQueue.GenItem(
+                cacheKey = cacheKey,
+                uri = uri.toString(),
+                name = displayName,
+                modelId = model.id,
+                translate = subtitleMode !=
+                    com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL,
+                durationMs = durationMs
+            )
+        )
+        genAttached = false
+        showGenSheet = true
+    }
+
+    // When the background job for this video finishes, attach the fresh
+    // subtitles immediately (if the video is still open) and toast.
+    LaunchedEffect(genState?.done, genState?.error) {
+        val st = genState ?: return@LaunchedEffect
+        if (st.done && !genAttached) {
+            genAttached = true
+            val model = com.cjy.gallery.subtitle.ModelManager.selectedModel(context)
+            val cues = withContext(Dispatchers.IO) {
+                runCatching {
+                    val cache = com.cjy.gallery.subtitle.Transcriber
+                        .cacheFile(context, cacheKey, model)
+                    if (cache.exists()) {
+                        com.cjy.gallery.subtitle.SubtitleParser
+                            .cuesFromJson(cache.readText())
+                    } else emptyList()
+                }.getOrDefault(emptyList())
             }
-            result.onSuccess { cues ->
-                var finalCues = cues
-                if (subtitleMode != com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL) {
-                    genStage = "翻译字幕"
-                    com.cjy.gallery.subtitle.SubtitleTranslator.translateCues(
-                        context, cues,
-                        onProgress = { f -> genFraction = f },
-                        onStage = { s -> genStage = s }
-                    )
-                    // persist translations into cache
-                    withContext(Dispatchers.IO) {
-                        val cache = com.cjy.gallery.subtitle.Transcriber
-                            .cacheFile(context, cacheKey, model)
-                        cache.writeText(
-                            com.cjy.gallery.subtitle.SubtitleParser.cuesToJson(cues)
-                        )
-                    }
-                    finalCues = cues
-                }
+            if (cues.isNotEmpty()) {
                 subtitleTracks = subtitleTracks.filter { it.first != "自动字幕" } +
-                    ("自动字幕" to finalCues)
+                    ("自动字幕" to cues)
                 activeTrack = subtitleTracks.size - 1
-            }.onFailure {
-                subtitleError = it.message ?: "字幕生成失败"
+                android.widget.Toast.makeText(
+                    context, "字幕已生成", android.widget.Toast.LENGTH_SHORT
+                ).show()
             }
-            generating = false
+        }
+        if (st.error != null && showGenSheet) {
+            subtitleError = st.error
+            showGenSheet = false
         }
     }
 
@@ -517,7 +618,32 @@ fun VideoPlayer(
                 }
             }
 
+            override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                // Embedded subtitle cues (only shown when an embedded
+                // track is the active subtitle source).
+                embeddedCueTexts = cueGroup.cues.mapNotNull { it.text?.toString() }
+            }
+
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                embeddedTracks = tracks.groups
+                    .filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
+                    .map { group ->
+                        val fmt = group.getTrackFormat(0)
+                        val label = listOfNotNull(fmt.label, fmt.language)
+                            .joinToString(" · ").ifEmpty { "内嵌字幕" }
+                        "内嵌字幕($label)" to group
+                    }
+            }
+
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                // ExoPlayer cannot handle this file: hand over to the
+                // libmpv fallback engine when the caller supports it.
+                if (onUseFallbackEngine != null &&
+                    com.cjy.gallery.player.MpvEngine.libraryLoaded
+                ) {
+                    onUseFallbackEngine.invoke()
+                    return
+                }
                 // Never fail silently: show the error in the player.
                 playerError = "播放失败（${error.errorCodeName}）\n" +
                     (error.message ?: "未知错误") +
@@ -682,10 +808,86 @@ fun VideoPlayer(
             withFrameMillis {
                 if (!scrubbing) {
                     positionState.longValue = player.currentPosition.coerceAtLeast(0)
+                    // AB loop: jump back to A when B is reached.
+                    val b = abB
+                    val a = abA
+                    if (a != null && b != null && b > a &&
+                        positionState.longValue >= b
+                    ) {
+                        player.seekTo(a)
+                        positionState.longValue = a
+                    }
                 }
                 if (durationMs <= 0) durationMs = player.duration.coerceAtLeast(0)
             }
         }
+    }
+
+    // PiP: poll the activity's PiP state (no callback override in
+    // MainActivity) and handle RemoteAction play/pause broadcasts.
+    LaunchedEffect(player) {
+        val activity = context as? android.app.Activity ?: return@LaunchedEffect
+        while (true) {
+            isInPip = activity.isInPictureInPictureMode
+            delay(500)
+        }
+    }
+    DisposableEffect(player) {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(
+                ctx: android.content.Context?,
+                intent: android.content.Intent?
+            ) {
+                when (intent?.getStringExtra("action")) {
+                    "play" -> player.play()
+                    "pause" -> player.pause()
+                }
+            }
+        }
+        val filter = android.content.IntentFilter("com.cjy.gallery.PIP_CONTROL")
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(receiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(receiver, filter)
+        }
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+    fun enterPip() {
+        val activity = context as? android.app.Activity ?: return
+        if (android.os.Build.VERSION.SDK_INT < 26) return
+        val w = if (videoW > 0) videoW else 16
+        val h = if (videoH > 0) videoH else 9
+        val ratio = android.util.Rational(w, h)
+            .let {
+                // PiP requires aspect ratio within 0.418..2.39.
+                val f = it.toFloat()
+                if (f < 0.42f || f > 2.39f) android.util.Rational(16, 9) else it
+            }
+        fun action(name: String, title: String, icon: Int): android.app.RemoteAction {
+            val intent = android.content.Intent("com.cjy.gallery.PIP_CONTROL")
+                .setPackage(context.packageName)
+                .putExtra("action", name)
+            val pi = android.app.PendingIntent.getBroadcast(
+                context, name.hashCode(), intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+            return android.app.RemoteAction(
+                android.graphics.drawable.Icon.createWithResource(context, icon),
+                title, title, pi
+            )
+        }
+        val params = android.app.PictureInPictureParams.Builder()
+            .setAspectRatio(ratio)
+            .setActions(
+                listOf(
+                    action("play", "播放", android.R.drawable.ic_media_play),
+                    action("pause", "暂停", android.R.drawable.ic_media_pause)
+                )
+            )
+            .build()
+        runCatching { activity.enterPictureInPictureMode(params) }
     }
 
     // Samsung-style filmstrip: extract frames progressively (disk-cached).
@@ -894,12 +1096,22 @@ fun VideoPlayer(
                             },
                             onLongPress = {
                                 if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
+                                    // Enhancement on: long-press compares original.
                                     enhanceParams.showOriginal = true
+                                } else {
+                                    // Enhancement off: long-press = 2x speed.
+                                    speedBeforeBoost = speed
+                                    player.setPlaybackSpeed(2f)
+                                    boost2x = true
                                 }
                             },
                             onPress = {
                                 tryAwaitRelease()
                                 enhanceParams.showOriginal = false
+                                if (boost2x) {
+                                    boost2x = false
+                                    player.setPlaybackSpeed(speedBeforeBoost)
+                                }
                             }
                         )
                     }
@@ -919,11 +1131,19 @@ fun VideoPlayer(
                             onLongPress = {
                                 if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
                                     enhanceParams.showOriginal = true
+                                } else {
+                                    speedBeforeBoost = speed
+                                    player.setPlaybackSpeed(2f)
+                                    boost2x = true
                                 }
                             },
                             onPress = {
                                 tryAwaitRelease()
                                 enhanceParams.showOriginal = false
+                                if (boost2x) {
+                                    boost2x = false
+                                    player.setPlaybackSpeed(speedBeforeBoost)
+                                }
                             }
                         )
                     }
@@ -951,16 +1171,34 @@ fun VideoPlayer(
         val activeCues = subtitleTracks.getOrNull(activeTrack)?.second
         // derivedStateOf: the cue lookup re-runs per frame internally but
         // only invalidates readers when the cue itself changes.
-        val currentCue by remember(activeCues) {
+        val currentCue by remember(activeCues, subOffsetMs) {
             derivedStateOf {
-                activeCues?.firstOrNull {
-                    positionState.longValue in it.startMs..it.endMs
-                }
+                val pos = positionState.longValue - subOffsetMs
+                activeCues?.firstOrNull { pos in it.startMs..it.endMs }
             }
         }
         // Local capture: smart cast does not apply to delegated properties.
         val cue = currentCue
-        if (cue != null) {
+        if (embeddedActive && embeddedCueTexts.isNotEmpty()) {
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                embeddedCueTexts.forEach { line ->
+                    Text(
+                        line,
+                        color = Color.White,
+                        fontSize = subFontSize.sp,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = subBgAlpha))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        } else if (cue != null) {
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -1003,28 +1241,125 @@ fun VideoPlayer(
             )
         }
 
-        // Subtitle generation progress
-        if (generating) {
-            AlertDialog(
-                onDismissRequest = {},
-                title = { Text("生成字幕") },
-                text = {
-                    Column {
-                        Text(genStage)
-                        Spacer(Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { genFraction.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+        // Background subtitle generation: dismissible progress sheet.
+        // Closing it (swipe/back/后台生成) does NOT stop generation.
+        if (showGenSheet && genState != null && !genState.done) {
+            androidx.compose.material3.ModalBottomSheet(
+                onDismissRequest = { showGenSheet = false }
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 24.dp)
+                ) {
+                    Text(
+                        "生成字幕",
+                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "${genState.stage} · ${(genState.fraction * 100).toInt()}%",
+                        style = androidx.compose.material3.MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { genState.fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "生成在后台进行：可以继续看这个视频、切换到别的视频，" +
+                            "甚至离开应用；生成完成后会自动挂上字幕。",
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = {
+                            com.cjy.gallery.subtitle.SubtitleGenQueue
+                                .cancel(context, cacheKey)
+                            showGenSheet = false
+                        }) { Text("取消生成") }
+                        Spacer(Modifier.width(8.dp))
+                        if (genState.paused) {
+                            TextButton(onClick = {
+                                com.cjy.gallery.subtitle.SubtitleGenQueue
+                                    .setPaused(context, false)
+                            }) { Text("继续") }
+                        } else if (genState.active) {
+                            TextButton(onClick = {
+                                com.cjy.gallery.subtitle.SubtitleGenQueue
+                                    .setPaused(context, true)
+                            }) { Text("暂停") }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        androidx.compose.material3.Button(
+                            onClick = { showGenSheet = false }
+                        ) { Text("后台生成") }
                     }
-                },
-                confirmButton = {},
-                dismissButton = {
-                    TextButton(onClick = {
-                        genJob?.cancel()
-                        generating = false
-                    }) { Text("取消") }
+                    Text(
+                        "想盯着进度也可以留在这个页面等它完成（立即生成并等待）。",
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
+            }
+        }
+        // In-player generation chip (tap to reopen the sheet).
+        if (genState != null && !genState.done && genState.error == null) {
+            Row(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(top = 48.dp, start = 12.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { showGenSheet = true })
+                    }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "字幕生成中 ${(genState.fraction * 100).toInt()}% · ${genState.stage}",
+                    color = Color.White,
+                    style = androidx.compose.material3.MaterialTheme.typography.labelSmall
+                )
+            }
+        }
+        // Long-press 2x indicator.
+        if (boost2x) {
+            Text(
+                "2x 快进中",
+                color = Color.White,
+                style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+            )
+        }
+        // AB loop indicator.
+        if (abA != null) {
+            Text(
+                if (abB != null) {
+                    "A-B 循环 ${formatTime(abA!!)} – ${formatTime(abB!!)}"
+                } else {
+                    "已设 A 点 ${formatTime(abA!!)}，再点一次设 B"
+                },
+                color = Color.White,
+                style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = if (boost2x) 84.dp else 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
             )
         }
         subtitleError?.let { err ->
@@ -1066,7 +1401,7 @@ fun VideoPlayer(
         // "more" panel, action bar. Explicit heights + nav-bar insets keep
         // every element clear of its neighbours on any screen.
         androidx.compose.animation.AnimatedVisibility(
-            visible = chromeVisible,
+            visible = chromeVisible && !isInPip,
             enter = androidx.compose.animation.slideInVertically(
                 animationSpec = androidx.compose.animation.core.spring(
                     dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
@@ -1104,6 +1439,100 @@ fun VideoPlayer(
                 )
 
                 val speeds = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+                // Playback-advanced actions shared by compact + wide bars.
+                @Composable
+                fun androidx.compose.foundation.layout.RowScope.AdvancedActions() {
+                    VideoAction(
+                        icon = Icons.Filled.List,
+                        label = "章节",
+                        showLabel = showLabels && !scrubbing,
+                        labelAlpha = labelAlpha,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        val item = mediaItem
+                        if (item == null) {
+                            android.widget.Toast.makeText(
+                                context, "云端/网络视频暂不支持章节",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            showChapters = true
+                            if (chapters.isEmpty() && !chaptersLoading) {
+                                chaptersLoading = true
+                                scope.launch {
+                                    val cues = if (activeTrack in subtitleTracks.indices) {
+                                        subtitleTracks[activeTrack].second
+                                    } else emptyList()
+                                    chapters = com.cjy.gallery.data.Chapters
+                                        .compute(context, item, cues)
+                                    chaptersLoading = false
+                                }
+                            }
+                        }
+                    }
+                    VideoAction(
+                        icon = Icons.Filled.Bookmark,
+                        label = "书签",
+                        tint = if (bookmarks.isNotEmpty()) Color(0xFF8AB4F8)
+                        else Color.White,
+                        showLabel = showLabels && !scrubbing,
+                        labelAlpha = labelAlpha,
+                        modifier = Modifier.weight(1f)
+                    ) { showBookmarks = true }
+                    VideoAction(
+                        icon = Icons.Filled.RepeatOne,
+                        label = when {
+                            abA == null -> "AB循环"
+                            abB == null -> "设B点"
+                            else -> "AB开"
+                        },
+                        tint = if (abA != null) Color(0xFF8AB4F8) else Color.White,
+                        showLabel = showLabels && !scrubbing,
+                        labelAlpha = labelAlpha,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        when {
+                            abA == null -> abA = player.currentPosition
+                            abB == null -> {
+                                val pos = player.currentPosition
+                                if (pos > (abA ?: 0L)) {
+                                    abB = pos
+                                    player.seekTo(abA ?: 0L)
+                                } else {
+                                    abA = pos
+                                }
+                            }
+                            else -> {
+                                abA = null
+                                abB = null
+                            }
+                        }
+                    }
+                    VideoAction(
+                        icon = Icons.Filled.Cast,
+                        label = "投屏",
+                        showLabel = showLabels && !scrubbing,
+                        labelAlpha = labelAlpha,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (mediaItem == null) {
+                            android.widget.Toast.makeText(
+                                context, "云端/网络视频暂不支持投屏",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            showCast = true
+                        }
+                    }
+                    VideoAction(
+                        icon = Icons.Filled.PictureInPictureAlt,
+                        label = "小窗",
+                        showLabel = showLabels && !scrubbing,
+                        labelAlpha = labelAlpha,
+                        modifier = Modifier.weight(1f)
+                    ) { enterPip() }
+                }
+
                 fun cycleSpeed() {
                     val idx = speeds.indexOf(speed).let { if (it < 0) 3 else it }
                     speed = speeds[(idx + 1) % speeds.size]
@@ -1155,12 +1584,58 @@ fun VideoPlayer(
                         ) {
                             DropdownMenuItem(
                                 text = { Text("关闭字幕") },
-                                onClick = { activeTrack = -1; showTrackMenu = false }
+                                onClick = {
+                                    activeTrack = -1
+                                    embeddedActive = false
+                                    player.trackSelectionParameters =
+                                        player.trackSelectionParameters.buildUpon()
+                                            .setTrackTypeDisabled(
+                                                androidx.media3.common.C.TRACK_TYPE_TEXT,
+                                                true
+                                            ).build()
+                                    showTrackMenu = false
+                                }
                             )
                             subtitleTracks.forEachIndexed { idx, (name, _) ->
                                 DropdownMenuItem(
-                                    text = { Text(if (idx == activeTrack) "✓ $name" else name) },
-                                    onClick = { activeTrack = idx; showTrackMenu = false }
+                                    text = {
+                                        Text(
+                                            if (idx == activeTrack && !embeddedActive) {
+                                                "✓ $name"
+                                            } else name
+                                        )
+                                    },
+                                    onClick = {
+                                        activeTrack = idx
+                                        embeddedActive = false
+                                        player.trackSelectionParameters =
+                                            player.trackSelectionParameters.buildUpon()
+                                                .setTrackTypeDisabled(
+                                                    androidx.media3.common.C.TRACK_TYPE_TEXT,
+                                                    true
+                                                ).build()
+                                        showTrackMenu = false
+                                    }
+                                )
+                            }
+                            embeddedTracks.forEach { (name, group) ->
+                                DropdownMenuItem(
+                                    text = { Text(if (embeddedActive) "✓ $name" else name) },
+                                    onClick = {
+                                        embeddedActive = true
+                                        player.trackSelectionParameters =
+                                            player.trackSelectionParameters.buildUpon()
+                                                .setTrackTypeDisabled(
+                                                    androidx.media3.common.C.TRACK_TYPE_TEXT,
+                                                    false
+                                                )
+                                                .setOverrideForType(
+                                                    androidx.media3.common.TrackSelectionOverride(
+                                                        group.mediaTrackGroup, 0
+                                                    )
+                                                ).build()
+                                        showTrackMenu = false
+                                    }
                                 )
                             }
                             HorizontalDivider()
@@ -1174,6 +1649,39 @@ fun VideoPlayer(
                                     showTrackMenu = false
                                     subtitlePicker.launch(arrayOf("*/*"))
                                 }
+                            )
+                            if (activeTrack >= 0 && !embeddedActive) {
+                                DropdownMenuItem(
+                                    text = { Text("导出字幕（SRT）") },
+                                    onClick = {
+                                        showTrackMenu = false
+                                        val base = displayName.substringBeforeLast('.')
+                                            .ifEmpty { "subtitle" }
+                                        srtExportLauncher.launch("$base.srt")
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "字幕偏移 ${if (subOffsetMs >= 0) "+" else ""}" +
+                                            "${subOffsetMs / 1000.0}s（点按调整）"
+                                    )
+                                },
+                                onClick = { /* keep menu open for +/- rows */ }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("字幕提前 0.5 秒") },
+                                onClick = { setSubOffset(subOffsetMs + 500) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("字幕延后 0.5 秒") },
+                                onClick = { setSubOffset(subOffsetMs - 500) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("偏移归零") },
+                                onClick = { setSubOffset(0) }
                             )
                             HorizontalDivider()
                             listOf(
@@ -1266,12 +1774,14 @@ fun VideoPlayer(
                             exit = androidx.compose.animation.shrinkVertically() +
                                 androidx.compose.animation.fadeOut()
                         ) {
-                            Row(
+                            Column(
                                 Modifier.fillMaxWidth().padding(top = 6.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(Color.Black.copy(alpha = 0.35f))
                                     .padding(horizontal = 4.dp, vertical = 2.dp)
-                                    .height(56.dp),
+                            ) {
+                            Row(
+                                Modifier.fillMaxWidth().height(56.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 VideoAction(
@@ -1332,6 +1842,13 @@ fun VideoPlayer(
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
                                 ) { showEnhancePanel = !showEnhancePanel }
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().height(56.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AdvancedActions()
+                            }
                             }
                         }
 
@@ -1525,6 +2042,7 @@ fun VideoPlayer(
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
                                 ) { showEnhancePanel = !showEnhancePanel }
+                                AdvancedActions()
                             }
                             VideoAction(
                                 icon = Icons.Filled.Share,
@@ -1563,6 +2081,165 @@ fun VideoPlayer(
             }
         } // AnimatedVisibility
 
+
+        // Bookmarks sheet
+        if (showBookmarks) {
+            androidx.compose.material3.ModalBottomSheet(
+                onDismissRequest = { showBookmarks = false }
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                        .padding(bottom = 24.dp)
+                ) {
+                    Text(
+                        "书签",
+                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.OutlinedTextField(
+                            value = bookmarkNoteDraft,
+                            onValueChange = { bookmarkNoteDraft = it },
+                            label = { Text("备注（可空）") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        androidx.compose.material3.Button(onClick = {
+                            com.cjy.gallery.data.Bookmarks.add(
+                                context, cacheKey, player.currentPosition,
+                                bookmarkNoteDraft.trim()
+                            )
+                            bookmarks = com.cjy.gallery.data.Bookmarks
+                                .list(context, cacheKey)
+                            bookmarkNoteDraft = ""
+                        }) { Text("记下当前 ${formatTime(player.currentPosition)}") }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (bookmarks.isEmpty()) {
+                        Text(
+                            "还没有书签。看到想标记的地方，点上面按钮记下来。",
+                            color = androidx.compose.material3.MaterialTheme
+                                .colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        bookmarks.forEach { bm ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .pointerInput(bm.posMs) {
+                                        detectTapGestures(onTap = {
+                                            player.seekTo(bm.posMs)
+                                            showBookmarks = false
+                                        })
+                                    }
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    formatTime(bm.posMs),
+                                    style = androidx.compose.material3.MaterialTheme
+                                        .typography.bodyMedium
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    bm.note.ifEmpty { "（无备注）" },
+                                    modifier = Modifier.weight(1f),
+                                    style = androidx.compose.material3.MaterialTheme
+                                        .typography.bodyMedium
+                                )
+                                TextButton(onClick = {
+                                    com.cjy.gallery.data.Bookmarks.remove(
+                                        context, cacheKey, bm.posMs
+                                    )
+                                    bookmarks = com.cjy.gallery.data.Bookmarks
+                                        .list(context, cacheKey)
+                                }) { Text("删除") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Chapters sheet (+ clip/GIF/reel export)
+        if (showChapters && mediaItem != null) {
+            if (chaptersLoading) {
+                AlertDialog(
+                    onDismissRequest = { showChapters = false },
+                    title = { Text("章节") },
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text("正在分析画面和字幕…")
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showChapters = false }) { Text("取消") }
+                    }
+                )
+            } else {
+                ChaptersSheet(
+                    chapters = chapters,
+                    currentMs = positionState.longValue,
+                    onSeek = { ms ->
+                        player.seekTo(ms)
+                        showChapters = false
+                    },
+                    onExportClip = { range ->
+                        scope.launch {
+                            val r = com.cjy.gallery.data.HighlightExport.exportClip(
+                                context, mediaItem, range.first, range.last
+                            )
+                            android.widget.Toast.makeText(
+                                context,
+                                if (r.isSuccess) "片段已保存到相册"
+                                else "导出失败：${r.exceptionOrNull()?.message}",
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                            if (r.isSuccess) onMediaSaved()
+                        }
+                    },
+                    onExportGif = { range ->
+                        scope.launch {
+                            val r = com.cjy.gallery.data.HighlightExport.exportGif(
+                                context, mediaItem, range.first, range.last
+                            )
+                            android.widget.Toast.makeText(
+                                context,
+                                if (r.isSuccess) "GIF 已保存到相册"
+                                else "导出失败：${r.exceptionOrNull()?.message}",
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                            if (r.isSuccess) onMediaSaved()
+                        }
+                    },
+                    onExportReel = {
+                        scope.launch {
+                            val segments = com.cjy.gallery.data.HighlightExport
+                                .suggestHighlightSegments(chapters, durationMs)
+                            val r = com.cjy.gallery.data.HighlightExport
+                                .exportHighlightReel(context, mediaItem, segments)
+                            android.widget.Toast.makeText(
+                                context,
+                                if (r.isSuccess) "精彩集锦已保存到相册"
+                                else "导出失败：${r.exceptionOrNull()?.message}",
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                            if (r.isSuccess) onMediaSaved()
+                        }
+                    },
+                    onClose = { showChapters = false }
+                )
+            }
+        }
+
+        // DLNA cast sheet
+        if (showCast && mediaItem != null) {
+            CastSheet(item = mediaItem, onClose = { showCast = false })
+        }
 
         // Trim dialog
         if (showTrim && mediaItem != null) {

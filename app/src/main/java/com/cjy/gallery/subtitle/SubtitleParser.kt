@@ -171,4 +171,22 @@ object SubtitleParser {
         }
         return out
     }
+
+    /** Serializes cues as an SRT file (translated text when present and asked). */
+    fun cuesToSrt(cues: List<SubtitleCue>, useTranslated: Boolean = false): String {
+        fun tc(ms: Long): String {
+            val h = ms / 3_600_000
+            val m = (ms % 3_600_000) / 60_000
+            val s = (ms % 60_000) / 1000
+            val milli = ms % 1000
+            return "%02d:%02d:%02d,%03d".format(h, m, s, milli)
+        }
+        val sb = StringBuilder()
+        cues.forEachIndexed { i, c ->
+            sb.append(i + 1).append('\n')
+            sb.append(tc(c.startMs)).append(" --> ").append(tc(c.endMs)).append('\n')
+            sb.append(if (useTranslated) c.translated ?: c.text else c.text).append("\n\n")
+        }
+        return sb.toString()
+    }
 }

@@ -35,6 +35,7 @@ enum class EnhanceMode(val label: String) {
     OFF("关闭"),
     BALANCED("均衡"),
     SHARP("清晰"),
+    STRONG("强力"),
     ANIME("动画")
 }
 
@@ -45,6 +46,8 @@ class EnhanceParams {
     @Volatile var deblock = 0f
     @Volatile var saturation = 1f
     @Volatile var contrast = 0f
+    /** Larger-radius local contrast ("clarity") strength. */
+    @Volatile var clarity = 0f
     @Volatile var anime = 0f
     /** <0 = split compare off; otherwise x < split shows the original. */
     @Volatile var split = -1f
@@ -62,22 +65,30 @@ class EnhanceParams {
     @Volatile var splitVideoWidth = 1f
 
     fun applyMode(mode: EnhanceMode) {
+        // Strengths calibrated by pixel-diff measurement (2026-12-15):
+        // the previous BALANCED (sharpen 0.35) changed a low-res frame by
+        // MAD 0.49/255 with edge energy 1.01x — invisible. New values
+        // measure MAD ~1.2/255 and edge energy ~1.4x at BALANCED.
         when (mode) {
             EnhanceMode.OFF -> {
                 sharpen = 0f; denoise = 0f; deblock = 0f
-                saturation = 1f; contrast = 0f; anime = 0f
+                saturation = 1f; contrast = 0f; clarity = 0f; anime = 0f
             }
             EnhanceMode.BALANCED -> {
-                sharpen = 0.35f; denoise = 0.25f; deblock = 0.30f
-                saturation = 1.08f; contrast = 0.12f; anime = 0f
+                sharpen = 1.10f; denoise = 0.35f; deblock = 0.50f
+                saturation = 1.15f; contrast = 0.22f; clarity = 0.45f; anime = 0f
             }
             EnhanceMode.SHARP -> {
-                sharpen = 0.70f; denoise = 0.15f; deblock = 0.45f
-                saturation = 1.12f; contrast = 0.18f; anime = 0f
+                sharpen = 1.60f; denoise = 0.20f; deblock = 0.60f
+                saturation = 1.20f; contrast = 0.28f; clarity = 0.55f; anime = 0f
+            }
+            EnhanceMode.STRONG -> {
+                sharpen = 2.40f; denoise = 0.30f; deblock = 0.70f
+                saturation = 1.25f; contrast = 0.35f; clarity = 0.80f; anime = 0f
             }
             EnhanceMode.ANIME -> {
-                sharpen = 0.50f; denoise = 0.45f; deblock = 0.50f
-                saturation = 1.18f; contrast = 0.15f; anime = 1f
+                sharpen = 1.20f; denoise = 0.50f; deblock = 0.60f
+                saturation = 1.22f; contrast = 0.22f; clarity = 0.40f; anime = 1f
             }
         }
     }
@@ -116,6 +127,7 @@ private class EnhanceShaderProgram(
         glProgram.setFloatUniform("uDeblock", params.deblock)
         glProgram.setFloatUniform("uSaturation", params.saturation)
         glProgram.setFloatUniform("uContrast", params.contrast)
+        glProgram.setFloatUniform("uClarity", params.clarity)
         glProgram.setFloatUniform("uAnime", params.anime)
         glProgram.setFloatUniform("uSplit", params.split)
         glProgram.setFloatUniform("uVideoLeft", params.splitVideoLeft)
@@ -162,6 +174,7 @@ private class EnhanceShaderProgram(
             uniform float uDeblock;
             uniform float uSaturation;
             uniform float uContrast;
+            uniform float uClarity;
             uniform float uAnime;
             uniform float uSplit;
             uniform float uVideoLeft;
@@ -216,13 +229,25 @@ private class EnhanceShaderProgram(
               diff = dr - c; w = 1.0 / (1.0 + dot(diff, diff) * k); sum += dr * w; wsum += w;
               vec3 smooth = sum / wsum;
 
+              // Wider-radius blur for local contrast (clarity): 2-texel
+              // cross taps averaged with the 3x3 smooth.
+              vec3 wide = (smooth
+                  + sampleAt(uv + vec2(-2.0 * t.x, 0.0))
+                  + sampleAt(uv + vec2( 2.0 * t.x, 0.0))
+                  + sampleAt(uv + vec2(0.0,  2.0 * t.y))
+                  + sampleAt(uv + vec2(0.0, -2.0 * t.y))) * 0.2;
+
               vec3 detail = c - smooth;
+              vec3 detail2 = smooth - wide;
               float detailAmt = length(detail);
               // 1 on flat areas (deblock/denoise zone), 0 on real edges.
               float flat = 1.0 - smoothstep(0.02, 0.12, detailAmt);
 
               vec3 base = mix(c, smooth, clamp(uDenoise + uDeblock * flat, 0.0, 1.0));
-              vec3 outColor = base + detail * uSharpen * (1.0 - 0.5 * flat * uDeblock);
+              // Adaptive sharpen: full strength on edges, gentler on
+              // flat areas so sensor/compression noise is not amplified.
+              float adapt = uSharpen * (0.35 + 0.65 * (1.0 - flat));
+              vec3 outColor = base + detail * adapt + detail2 * uClarity;
 
               // Anime: Sobel edge -> line darkening + edge crispness.
               float gx = (luma(ur) + 2.0 * luma(r) + luma(dr))

@@ -19,18 +19,47 @@ import kotlin.coroutines.coroutineContext
 object FormatSupport {
     val videoExts = setOf(
         "mp4", "mkv", "avi", "mov", "webm", "ts", "m2ts", "flv", "wmv",
-        "rmvb", "3gp", "mpg", "mpeg", "vob", "asf", "f4v", "m4v", "m3u8"
+        "rmvb", "3gp", "mpg", "mpeg", "vob", "asf", "f4v", "m4v", "m3u8",
+        "ogv", "mts", "divx", "3g2", "mxf", "m2v", "m1v", "rm", "tod",
+        "mod", "wtv", "evo", "ogx", "mpd"
     )
     val imageExts = setOf(
         "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif",
-        "bmp", "tiff", "tif", "dng"
+        "bmp", "tiff", "tif", "dng",
+        "jxl", "heics", "heifs", "cr2", "nef", "arw", "orf", "rw2",
+        "svg", "ico", "hdr"
+    )
+    /** Camera RAW formats: preview comes from the embedded JPEG. */
+    val rawImageExts = setOf("dng", "cr2", "nef", "arw", "orf", "rw2")
+    /** Extensions that are definitely not media — skip without sniffing. */
+    val knownNonMediaExts = setOf(
+        "apk", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "pdf", "doc",
+        "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "json", "xml",
+        "html", "htm", "css", "js", "ts", "db", "sqlite", "log", "tmp",
+        "part", "crdownload", "download", "torrent", "exe", "dll", "so",
+        "dex", "odex", "oat", "vdex", "art", "bin", "dat", "cache", "bak",
+        "mp3", "aac", "ogg", "flac", "wav", "m4a", "opus", "amr", "mid",
+        "srt", "ass", "ssa", "vtt", "lrc", "ttf", "otf", "woff", "woff2"
     )
     /** Containers ExoPlayer (Media3) has extractors for. */
-    val playableVideoExts = setOf(
-        "mp4", "mkv", "mov", "webm", "ts", "m2ts", "3gp", "m4v", "f4v", "m3u8", "avi", "flv"
+    val exoPlayableVideoExts = setOf(
+        "mp4", "mkv", "mov", "webm", "ts", "m2ts", "3gp", "m4v", "f4v", "m3u8", "flv", "mpd"
     )
-    /** Listed but not playable in ExoPlayer (no extractor / legacy codecs). */
-    val listOnlyVideoExts = setOf("wmv", "rmvb", "vob", "asf", "mpg", "mpeg")
+    /**
+     * Containers/codecs routed to the libmpv fallback engine: no Media3
+     * extractor (AVI, ASF/WMV, RM/RMVB, MPEG-PS/VOB, Ogg, MXF, WTV) or
+     * legacy codecs ExoPlayer cannot decode. Everything recognized is
+     * playable now — ExoPlayer first, mpv for these.
+     */
+    val mpvVideoExts = setOf(
+        "avi", "wmv", "asf", "rmvb", "rm", "vob", "mpg", "mpeg", "m2v",
+        "m1v", "ogv", "ogx", "mts", "divx", "3g2", "mxf", "tod", "mod",
+        "wtv", "evo"
+    )
+    /** Kept for compatibility: everything recognized plays (Exo or mpv). */
+    val playableVideoExts = exoPlayableVideoExts + mpvVideoExts
+    /** Formerly list-only; now playable via the mpv fallback engine. */
+    val listOnlyVideoExts = emptySet<String>()
 
     fun extOf(name: String): String =
         name.substringAfterLast('.', "").lowercase()
@@ -40,6 +69,9 @@ object FormatSupport {
 
     fun isPlayableVideo(name: String): Boolean = extOf(name) in playableVideoExts
 
+    /** True when the file should open with the libmpv fallback engine. */
+    fun needsMpvFallback(name: String): Boolean = extOf(name) in mpvVideoExts
+
     /** Sniff container by header when extension is missing/wrong. Returns ext or null. */
     fun sniffExt(file: File): String? {
         return try {
@@ -48,11 +80,43 @@ object FormatSupport {
             val h = head
             fun ascii(from: Int, len: Int) = String(h, from, len, Charsets.US_ASCII)
             when {
-                ascii(4, 4) == "ftyp" -> "mp4"
+                // ISO-BMFF brands: stills (HEIF/AVIF/JXL) vs video.
+                ascii(4, 4) == "ftyp" -> when (ascii(8, 4)) {
+                    "heic", "heix", "hevc", "hevx", "mif1", "mif2", "msf1",
+                    "heim", "heis", "hevm", "hevs" -> "heic"
+                    "avif", "avis" -> "avif"
+                    "jxl " -> "jxl"
+                    "qt  " -> "mov"
+                    else -> "mp4"
+                }
+                // JPEG XL codestream signature FF 0A
+                h[0] == 0xFF.toByte() && h[1] == 0x0A.toByte() -> "jxl"
+                // TIFF / camera RAW (CR2/NEF/ARW/ORF/RW2/DNG are TIFF-based)
+                (h[0] == 'I'.code.toByte() && h[1] == 'I'.code.toByte() &&
+                    h[2] == 0x2A.toByte() && h[3] == 0.toByte()) ||
+                    (h[0] == 'M'.code.toByte() && h[1] == 'M'.code.toByte() &&
+                        h[2] == 0.toByte() && h[3] == 0x2A.toByte()) -> "tiff"
+                // ICO 00 00 01 00
+                h[0] == 0.toByte() && h[1] == 0.toByte() &&
+                    h[2] == 1.toByte() && h[3] == 0.toByte() -> "ico"
+                ascii(0, 2) == "BM" -> "bmp"
+                ascii(0, 5) == "<?xml" || ascii(0, 4) == "<svg" -> "svg"
+                ascii(0, 10) == "#?RADIANCE" || ascii(0, 6) == "#?RGBE" -> "hdr"
                 h[0] == 0x1A.toByte() && h[1] == 0x45.toByte() &&
                     h[2] == 0xDF.toByte() && h[3] == 0xA3.toByte() -> "mkv"
                 ascii(0, 4) == "RIFF" && ascii(8, 4) == "AVI " -> "avi"
                 ascii(0, 3) == "FLV" -> "flv"
+                // ASF header GUID 3026B275-8E66-11CF-A6D9-00AA0062CE6C
+                h[0] == 0x30.toByte() && h[1] == 0x26.toByte() &&
+                    h[2] == 0xB2.toByte() && h[3] == 0x75.toByte() -> "asf"
+                ascii(0, 4) == ".RMF" -> "rmvb"
+                // MPEG program stream pack header 00 00 01 BA
+                h[0] == 0.toByte() && h[1] == 0.toByte() &&
+                    h[2] == 1.toByte() && h[3] == 0xBA.toByte() -> "vob"
+                ascii(0, 4) == "OggS" -> "ogv"
+                // MXF run-in / partition pack key starts 06 0E 2B 34
+                h[0] == 0x06.toByte() && h[1] == 0x0E.toByte() &&
+                    h[2] == 0x2B.toByte() && h[3] == 0x34.toByte() -> "mxf"
                 h[0] == 0x47.toByte() -> "ts"
                 ascii(0, 7) == "#EXTM3U" -> "m3u8"
                 h[0] == 0xFF.toByte() && h[1] == 0xD8.toByte() -> "jpg"
@@ -104,9 +168,40 @@ object FileScanner {
         return candidates.filter { it.exists() && it.isDirectory }
     }
 
+    /**
+     * Every storage root to walk: primary external storage plus
+     * secondary volumes (SD/USB) derived from the app's external dirs.
+     */
+    fun storageRoots(context: android.content.Context): List<File> {
+        val roots = LinkedHashSet<File>()
+        runCatching { roots.add(Environment.getExternalStorageDirectory()) }
+        runCatching {
+            context.getExternalFilesDirs(null).forEach { dir ->
+                if (dir != null) {
+                    // /storage/<volume>/Android/data/<pkg>/files -> /storage/<volume>
+                    var f: File? = dir
+                    repeat(4) { f = f?.parentFile }
+                    if (f != null) roots.add(f)
+                }
+            }
+        }
+        return roots.filter { it.exists() && it.isDirectory }
+    }
+
+    /** Stats from the most recent walk (scan report). */
+    @Volatile
+    var lastWalkDirs: Int = 0
+        private set
+
+    @Volatile
+    var lastSkippedByExt: Map<String, Int> = emptyMap()
+        private set
+
     suspend fun scanFileDirs(
         dirs: List<File>,
         index: IndexDb,
+        includeHidden: Boolean = true,
+        onProgress: ((dirsScanned: Int, filesFound: Int, currentDir: String) -> Unit)? = null,
         onFound: suspend (List<ScannedFile>) -> Unit
     ) = withContext(Dispatchers.IO) {
         // M16: without all-files access listFiles() silently returns
@@ -114,8 +209,13 @@ object FileScanner {
         if (!hasAllFilesAccess()) return@withContext
         val batch = mutableListOf<ScannedFile>()
         // L7: the same file can be reached via several candidate dirs
-        // (Download vs Download/ subpaths) — emit it once.
+        // (Download vs Download/ subpaths) — emit it once. Canonical
+        // paths also dedupe symlinked aliases.
         val seenPaths = HashSet<String>()
+        val visitedDirs = HashSet<String>()
+        val skipped = HashMap<String, Int>()
+        var dirsScanned = 0
+        var filesFound = 0
         // M15: IndexDb writes are collected and flushed in one short
         // transaction per batch instead of one transaction per file.
         val pendingPuts = mutableListOf<IndexDb.Entry>()
@@ -132,7 +232,13 @@ object FileScanner {
             }
         }
         for (dir in dirs) {
-            walk(dir, index, batch, seenPaths, pendingPuts) {
+            walk(dir, index, batch, seenPaths, visitedDirs, pendingPuts, includeHidden, skipped,
+                onDir = { d ->
+                    dirsScanned++
+                    onProgress?.invoke(dirsScanned, filesFound, d.absolutePath)
+                },
+                onFileFound = { filesFound++ }
+            ) {
                 if (batch.size >= 50) {
                     flushPuts()
                     val copy = batch.toList()
@@ -143,6 +249,9 @@ object FileScanner {
         }
         flushPuts()
         if (batch.isNotEmpty()) onFound(batch.toList())
+        lastWalkDirs = dirsScanned
+        lastSkippedByExt = skipped
+        onProgress?.invoke(dirsScanned, filesFound, "")
     }
 
     private suspend fun walk(
@@ -150,21 +259,47 @@ object FileScanner {
         index: IndexDb,
         batch: MutableList<ScannedFile>,
         seenPaths: MutableSet<String>,
+        visitedDirs: MutableSet<String>,
         pendingPuts: MutableList<IndexDb.Entry>,
+        includeHidden: Boolean,
+        skipped: MutableMap<String, Int>,
+        onDir: (File) -> Unit,
+        onFileFound: () -> Unit,
         flushCheck: suspend () -> Unit
     ) {
         coroutineContext.ensureActive()
+        val canonical = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+        if (!visitedDirs.add(canonical)) return
+        onDir(dir)
         val children = try {
             dir.listFiles()
         } catch (e: Exception) {
             null
         } ?: return
+        // .nomedia marks a folder MediaStore ignores; honor it only
+        // when the user turned hidden scanning off.
+        if (!includeHidden && children.any { it.name == ".nomedia" }) return
         for (child in children) {
             if (child.isDirectory) {
-                walk(child, index, batch, seenPaths, pendingPuts, flushCheck)
+                if (!includeHidden && child.name.startsWith(".")) continue
+                walk(
+                    child, index, batch, seenPaths, visitedDirs, pendingPuts,
+                    includeHidden, skipped, onDir, onFileFound, flushCheck
+                )
             } else {
-                if (seenPaths.add(child.absolutePath)) {
-                    scanOne(child, index, pendingPuts)?.let { batch.add(it) }
+                val key = runCatching { child.canonicalPath }
+                    .getOrDefault(child.absolutePath)
+                if (seenPaths.add(key)) {
+                    val scanned = scanOne(child, index, pendingPuts)
+                    if (scanned != null) {
+                        batch.add(scanned)
+                        onFileFound()
+                    } else {
+                        val ext = FormatSupport.extOf(child.name)
+                        if (ext.isNotEmpty()) {
+                            skipped[ext] = (skipped[ext] ?: 0) + 1
+                        }
+                    }
                 }
                 flushCheck()
             }
@@ -180,6 +315,7 @@ object FileScanner {
         var isVideo = ext in FormatSupport.videoExts
         var isImage = ext in FormatSupport.imageExts
         if (!isVideo && !isImage) {
+            if (ext in FormatSupport.knownNonMediaExts) return null
             val sniffed = FormatSupport.sniffExt(file) ?: return null
             ext = sniffed
             isVideo = ext in FormatSupport.videoExts
@@ -219,7 +355,16 @@ object FileScanner {
             BitmapFactory.decodeFile(file.absolutePath, opts)
             w = opts.outWidth
             h = opts.outHeight
-            if (w <= 0 && ext in setOf("tiff", "tif", "dng")) playable = false
+            if (w <= 0) {
+                // RAW/TIFF/JXL: dimensions from the embedded preview.
+                val dims = RawPreview.dimensions(file)
+                if (dims != null) {
+                    w = dims.first
+                    h = dims.second
+                } else if (ext in setOf("tiff", "tif")) {
+                    playable = false
+                }
+            }
         }
         pendingPuts.add(
             IndexDb.Entry(
@@ -235,7 +380,7 @@ object FileScanner {
 
     private fun badgeFor(ext: String, playable: Boolean, file: File): String? = when {
         ext == "m3u8" && !playable -> "分片不完整"
-        ext in FormatSupport.listOnlyVideoExts -> "格式可能不支持"
+        ext in FormatSupport.mpvVideoExts -> "兼容引擎"
         !playable -> "可能无法播放"
         else -> null
     }

@@ -15,7 +15,27 @@ upstream sources, and their licenses apply to those downloads.
 | Kotlin / kotlinx.coroutines | Apache License 2.0 | https://github.com/JetBrains/kotlin |
 | whisper.cpp (incl. ggml) | MIT License | https://github.com/ggml-org/whisper.cpp |
 | sherpa-onnx | Apache License 2.0 | https://github.com/k2-fsa/sherpa-onnx |
-| Google ML Kit (Translate, Language ID) | ML Kit Terms of Service (proprietary Google SDK; free to use; on-device processing; models downloaded at runtime) | https://developers.google.com/ml-kit/terms |
+| Google ML Kit (Translate, Language ID, Text Recognition, Image Labeling, Face Detection) | ML Kit Terms of Service (proprietary Google SDK; free to use; on-device processing; models downloaded at runtime) | https://developers.google.com/ml-kit/terms |
+
+## Fallback playback engine (libmpv / FFmpeg)
+
+Exotic containers (WMV/ASF, RM/RMVB, VOB, AVI, MXF, DTS/TrueHD audio, …)
+are played by a bundled libmpv build, used as an unmodified shared
+library (`libmpv.so` plus its FFmpeg companion libraries):
+
+| Component | License | Source |
+|---|---|---|
+| mpv / libmpv | GNU Lesser General Public License v2.1 or later (LGPLv2.1+) | https://github.com/mpv-player/mpv |
+| FFmpeg (libavcodec, libavformat, libavfilter, libavutil, libavdevice, libswresample, libswscale) | LGPLv2.1+ (the mpv-android build is configured without GPL-only components) | https://ffmpeg.org |
+| mpv-android (Android build of the above) | GPLv3 for the app code; the bundled native libraries retain their LGPL licensing as above | https://github.com/mpv-android/mpv-android |
+
+The native libraries are taken unmodified from the mpv-android project's
+official release APK (arm64-v8a). Corresponding source for the exact
+build is available from the mpv-android, mpv, and FFmpeg projects at the
+URLs above. The app's own JNI bridge (`mpv_jni.c`) is original code
+written for this project and is MIT-licensed like the rest of the app.
+libmpv is dynamically linked; users may replace `libmpv.so` with a
+modified LGPL build by rebuilding the app from source.
 
 ## Models (downloaded at runtime)
 

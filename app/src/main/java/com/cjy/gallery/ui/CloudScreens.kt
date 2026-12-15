@@ -11,6 +11,11 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -105,7 +110,10 @@ fun CloudTab() {
     }
 
     Column(
-        Modifier.fillMaxSize().padding(16.dp),
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("云盘", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
@@ -114,16 +122,19 @@ fun CloudTab() {
             color = Color.Gray, fontSize = 13.sp
         )
 
-        BaiduConnectCard(
-            connected = baiduConnected,
-            onConnectedChange = { baiduConnected = it },
-            onBrowse = { browsing = CloudProvider.BAIDU }
-        )
+        // Drive first: its connect button must be visible immediately,
+        // not buried under Baidu's setup form.
         DriveConnectCard(
             connected = driveConnected,
             onConnectedChange = { driveConnected = it },
             onBrowse = { browsing = CloudProvider.DRIVE }
         )
+        BaiduConnectCard(
+            connected = baiduConnected,
+            onConnectedChange = { baiduConnected = it },
+            onBrowse = { browsing = CloudProvider.BAIDU }
+        )
+        PhotosConnectCard(onImported = { /* grid reloads on next scan */ })
     }
 }
 
@@ -139,6 +150,9 @@ private fun BaiduConnectCard(
     var clientSecret by remember { mutableStateOf(CloudStore.baiduClientSecret(context)) }
     var authCode by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    // Collapsed by default: the setup form only expands on tap so it
+    // never pushes other providers' connect buttons off-screen.
+    var expanded by remember { mutableStateOf(false) }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -164,6 +178,12 @@ private fun BaiduConnectCard(
                         onConnectedChange(false)
                     }) { Text("断开") }
                 }
+            } else if (!expanded) {
+                Text(
+                    "连接需要先在百度开放平台免费注册一个应用，拿到 Client ID 和 Secret 后填进来。",
+                    color = Color.Gray, fontSize = 12.sp
+                )
+                Button(onClick = { expanded = true }) { Text("连接百度网盘") }
             } else {
                 Text(
                     "第一次用需要先去百度开放平台注册一个应用（免费）：打开 openapi.baidu.com → " +
@@ -231,8 +251,35 @@ private fun BaiduConnectCard(
                     },
                     enabled = !busy && authCode.isNotBlank() && clientId.isNotBlank()
                 ) { Text(if (busy) "连接中…" else "连接") }
+                TextButton(onClick = { expanded = false }) { Text("收起") }
             }
         }
+    }
+}
+
+@Composable
+private fun PhotosConnectCard(onImported: () -> Unit) {
+    var showPhotos by remember { mutableStateOf(false) }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        shape = RoundedCornerShape(20.dp)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.PhotoLibrary, contentDescription = null, tint = Color(0xFF81D4FA))
+                Spacer(Modifier.size(8.dp))
+                Text("Google 相册", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            }
+            Text(
+                "从 Google 相册里挑选照片视频导入到本机，也可以把本机照片备份到 Google 相册。" +
+                    "Google 不允许第三方 App 直接同步整个相册库，所以是「挑选导入」的方式。",
+                color = Color.Gray, fontSize = 12.sp
+            )
+            Button(onClick = { showPhotos = true }) { Text("打开 Google 相册") }
+        }
+    }
+    if (showPhotos) {
+        PhotosScreen(onClose = { showPhotos = false }, onImported = onImported)
     }
 }
 
@@ -255,12 +302,17 @@ private fun DriveConnectCard(
     // H17: token present but unrefreshable — show a reconnect prompt
     // instead of a dead "已连接".
     var authExpired by remember { mutableStateOf(CloudStore.driveAuthExpired(context)) }
+    var authError by remember { mutableStateOf<String?>(null) }
     val backupState by DriveBackup.state.collectAsState()
 
     val authLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         busy = false
+        if (result.resultCode != android.app.Activity.RESULT_OK) {
+            authError = "你取消了授权（没有完成 Google 登录/同意）"
+            return@rememberLauncherForActivityResult
+        }
         try {
             val authResult = Identity.getAuthorizationClient(context)
                 .getAuthorizationResultFromIntent(result.data)
@@ -274,14 +326,15 @@ private fun DriveConnectCard(
             } else if (!token.isNullOrEmpty()) {
                 // M22: granular consent granted only part of the scopes.
                 authExpired = true
-                Toast.makeText(
-                    context, "授权不完整，请重新连接并允许全部权限", Toast.LENGTH_LONG
-                ).show()
+                authError = "授权不完整：只允许了部分权限。请重新连接，" +
+                    "在 Google 页面把两个权限（查看文件、备份文件）都勾上。"
             } else {
-                Toast.makeText(context, "没有拿到授权", Toast.LENGTH_SHORT).show()
+                authError = "没有拿到授权令牌。\n" +
+                    "已授权范围：${authResult.grantedScopes}\n" +
+                    "请重试；如果一直这样，把这段错误复制给开发者。"
             }
         } catch (e: Exception) {
-            Toast.makeText(context, "授权失败：${e.message}", Toast.LENGTH_LONG).show()
+            authError = DriveAuth.describeError(e)
         }
     }
 
@@ -298,6 +351,8 @@ private fun DriveConnectCard(
                         )
                     } else {
                         busy = false
+                        authError = "Google 需要你确认授权，但没有给出确认页面。" +
+                            "\n请重试；如果一直这样，把这段错误复制给开发者。"
                     }
                 } else {
                     busy = false
@@ -309,17 +364,18 @@ private fun DriveConnectCard(
                         DriveBackup.scheduleAutoBackup(context)
                     } else if (!token.isNullOrEmpty()) {
                         authExpired = true
-                        Toast.makeText(
-                            context, "授权不完整，请重新连接并允许全部权限", Toast.LENGTH_LONG
-                        ).show()
+                        authError = "授权不完整：只允许了部分权限。请重新连接，" +
+                            "在 Google 页面把两个权限（查看文件、备份文件）都勾上。"
+                    } else {
+                        authError = "没有拿到授权令牌。\n" +
+                            "已授权范围：${authResult.grantedScopes}\n" +
+                            "请重试；如果一直这样，把这段错误复制给开发者。"
                     }
                 }
             }
             .addOnFailureListener { e ->
                 busy = false
-                Toast.makeText(
-                    context, "授权失败：${e.message}", Toast.LENGTH_LONG
-                ).show()
+                authError = DriveAuth.describeError(e)
             }
     }
 
@@ -519,6 +575,35 @@ private fun DriveConnectCard(
                 }
             }
         }
+    }
+
+    authError?.let { err ->
+        AlertDialog(
+            onDismissRequest = { authError = null },
+            title = { Text("连接失败") },
+            text = {
+                Text(
+                    err,
+                    modifier = Modifier
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = context.getSystemService(
+                        android.content.Context.CLIPBOARD_SERVICE
+                    ) as android.content.ClipboardManager
+                    cm.setPrimaryClip(
+                        android.content.ClipData.newPlainText("drive-auth-error", err)
+                    )
+                    Toast.makeText(context, "错误信息已复制", Toast.LENGTH_SHORT).show()
+                }) { Text("复制错误信息") }
+            },
+            dismissButton = {
+                TextButton(onClick = { authError = null }) { Text("关闭") }
+            }
+        )
     }
 }
 
@@ -1028,6 +1113,7 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
     var headers by remember(item.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var localFile by remember(item.id) { mutableStateOf<File?>(null) }
     var streamFailed by remember(item.id) { mutableStateOf(false) }
+    var useMpv by remember(item.id) { mutableStateOf(false) }
     var downloading by remember(item.id) { mutableStateOf(false) }
     var downloadProgress by remember(item.id) { mutableStateOf(0f) }
 
@@ -1060,12 +1146,24 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         when {
+            localFile != null && useMpv -> MpvPlayer(
+                uri = Uri.fromFile(localFile),
+                modifier = Modifier.fillMaxSize(),
+                autoPlay = active,
+                displayName = item.name,
+                onPlaybackError = {
+                    localFile?.delete()
+                    localFile = null
+                    streamFailed = true
+                }
+            )
             localFile != null -> VideoPlayer(
                 uri = Uri.fromFile(localFile),
                 modifier = Modifier.fillMaxSize(),
                 autoPlay = active,
                 cacheKey = "cloud-local-${item.id}",
                 displayName = item.name,
+                onUseFallbackEngine = { useMpv = true },
                 onPlaybackError = {
                     // H16: a bad cache file deletes itself and falls
                     // back to streaming instead of black-screening
@@ -1075,6 +1173,14 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                     streamFailed = true
                 }
             )
+            playUrl != null && !streamFailed && useMpv -> MpvPlayer(
+                uri = Uri.parse(playUrl),
+                modifier = Modifier.fillMaxSize(),
+                autoPlay = active,
+                headers = headers,
+                displayName = item.name,
+                onPlaybackError = { streamFailed = true }
+            )
             playUrl != null && !streamFailed -> VideoPlayer(
                 uri = Uri.parse(playUrl),
                 modifier = Modifier.fillMaxSize(),
@@ -1082,6 +1188,9 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                 headers = headers,
                 cacheKey = "cloud-${item.id}-${item.sizeBytes}",
                 displayName = item.name,
+                // ExoPlayer can't handle it: try the mpv engine before
+                // giving up to the download fallback.
+                onUseFallbackEngine = { useMpv = true },
                 onPlaybackError = { streamFailed = true }
             )
             streamFailed -> Column(

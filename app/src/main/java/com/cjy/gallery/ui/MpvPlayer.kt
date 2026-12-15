@@ -1,0 +1,570 @@
+package com.cjy.gallery.ui
+
+import android.net.Uri
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.cjy.gallery.player.MpvEngine
+import kotlinx.coroutines.delay
+
+/**
+ * Fallback-engine player (libmpv) for formats ExoPlayer cannot handle.
+ * Supports play/pause, seek bar + time, speed, audio/subtitle track
+ * switching, external subtitle auto-add, and fullscreen. AI enhancement
+ * is ExoPlayer-only and is noted as unavailable here.
+ */
+@Composable
+fun MpvPlayer(
+    uri: Uri,
+    modifier: Modifier = Modifier,
+    autoPlay: Boolean = true,
+    headers: Map<String, String> = emptyMap(),
+    filePath: String? = null,
+    displayName: String = "",
+    chromeVisible: Boolean = true,
+    onToggleChrome: () -> Unit = {},
+    onFullscreen: () -> Unit = {},
+    onPlaybackError: ((String) -> Unit)? = null,
+    isFavorite: Boolean = false,
+    onFavorite: () -> Unit = {},
+    onShare: () -> Unit = {},
+    onDelete: () -> Unit = {},
+    startPositionMs: Long = 0L
+) {
+    val context = LocalContext.current
+    val engine = remember { MpvEngine() }
+    var engineReady by remember { mutableStateOf(false) }
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
+    var paused by remember { mutableStateOf(!autoPlay) }
+    var speed by remember { mutableFloatStateOf(1f) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var tracks by remember { mutableStateOf<List<MpvEngine.Track>>(emptyList()) }
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubPos by remember { mutableFloatStateOf(0f) }
+    var showAudioMenu by remember { mutableStateOf(false) }
+    var showSubMenu by remember { mutableStateOf(false) }
+    var videoInfo by remember { mutableStateOf("") }
+    var startSeekDone by remember(uri) { mutableStateOf(false) }
+    // L22: retry actually re-runs the load effect (incl. content://).
+    var loadAttempt by remember(uri) { mutableIntStateOf(0) }
+    // L22: the fd backing the CURRENT mpv file; closed only after a
+    // replacement load has been issued (or on dispose).
+    var currentPfd by remember { mutableStateOf<android.os.ParcelFileDescriptor?>(null) }
+
+    // Surface may be created before the engine exists (AndroidView apply
+    // runs before effects); keep the latest surface and (re)attach once
+    // the engine is ready.
+    var surfaceRef by remember { mutableStateOf<android.view.Surface?>(null) }
+
+    DisposableEffect(engine) {
+        engineReady = MpvEngine.libraryLoaded && engine.create()
+        if (!engineReady) {
+            errorText = "备用引擎不可用（libmpv 未加载）"
+            onPlaybackError?.invoke("mpv-unavailable")
+        }
+        onDispose { engine.destroy() }
+    }
+
+    LaunchedEffect(engineReady, surfaceRef) {
+        if (engineReady) engine.attachSurface(surfaceRef)
+    }
+
+    // Resolve a loadable target: real path, fd:// for content URIs, or URL.
+    val loadTarget = remember(uri, filePath) {
+        when {
+            filePath != null -> filePath
+            uri.scheme == "file" -> uri.path ?: uri.toString()
+            uri.scheme == "http" || uri.scheme == "https" ||
+                uri.scheme == "rtsp" -> uri.toString()
+            else -> null // content:// handled via fd below
+        }
+    }
+    LaunchedEffect(engineReady, uri, loadAttempt) {
+        if (!engineReady) return@LaunchedEffect
+        if (headers.isNotEmpty()) {
+            engine.setProperty(
+                "http-header-fields",
+                headers.entries.joinToString(",") { "${it.key}: ${it.value}" }
+            )
+        }
+        // L22: open the NEW fd first and only close the old one after
+        // the replacement loadFile has been issued, so mpv never reads
+        // from a closed descriptor.
+        var newPfd: android.os.ParcelFileDescriptor? = null
+        val target = loadTarget ?: run {
+            val fd = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")
+            }.getOrNull()
+            newPfd = fd
+            if (fd != null) "fd://${fd.fd}" else null
+        }
+        if (target == null) {
+            runCatching { newPfd?.close() }
+            errorText = "无法打开该文件"
+            return@LaunchedEffect
+        }
+        val oldPfd = currentPfd
+        currentPfd = newPfd
+        errorText = null
+        engine.loadFile(target)
+        runCatching { oldPfd?.close() }
+        if (!autoPlay) engine.pause()
+        // Auto-add same-name sidecar subtitles next to real files.
+        if (filePath != null) {
+            val videoFile = java.io.File(filePath)
+            val base = videoFile.nameWithoutExtension
+            val dir = videoFile.parentFile
+            listOf("srt", "ass", "ssa", "vtt").forEach { ext ->
+                val sub = java.io.File(dir, "$base.$ext")
+                if (sub.exists()) engine.addExternalSubtitle(sub.absolutePath)
+            }
+        }
+    }
+
+    DisposableEffect(engine) {
+        onDispose {
+            runCatching { currentPfd?.close() }
+            currentPfd = null
+        }
+    }
+
+    // M11: single collector over the SharedFlow — every event is
+    // delivered exactly once, in order.
+    LaunchedEffect(engine) {
+        engine.events.collect { e ->
+            when (e) {
+            is MpvEngine.Event.FileLoaded -> {
+                errorText = null
+                durationMs = engine.durationMs
+                if (!startSeekDone && startPositionMs > 0) {
+                    startSeekDone = true
+                    engine.seekToMs(startPositionMs)
+                }
+                tracks = engine.tracks()
+                val w = engine.videoWidth
+                val h = engine.videoHeight
+                videoInfo = buildString {
+                    if (w > 0) append("${w}×${h}")
+                    if (engine.videoCodec.isNotEmpty()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(engine.videoCodec)
+                    }
+                    if (engine.audioCodec.isNotEmpty()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(engine.audioCodec)
+                    }
+                }
+            }
+            is MpvEngine.Event.EndFile -> {
+                if (e.reason == 4) {
+                    errorText = "备用引擎播放失败"
+                    onPlaybackError?.invoke("mpv-endfile-error")
+                } else if (e.reason == 0) {
+                    paused = true
+                }
+            }
+            is MpvEngine.Event.LogError -> {
+                // Keep last error for the overlay if playback never starts.
+                if (durationMs <= 0) errorText = e.text.take(160)
+            }
+            is MpvEngine.Event.VideoReconfig -> {
+                // L22: refresh duration/tracks when the stream reconfigures.
+                if (engine.durationMs > 0) durationMs = engine.durationMs
+                tracks = engine.tracks()
+            }
+            else -> {}
+            }
+        }
+    }
+
+    LaunchedEffect(engineReady) {
+        while (engineReady) {
+            delay(250)
+            if (!scrubbing) {
+                positionMs = engine.positionMs.let {
+                    if (durationMs > 0) it.coerceAtMost(durationMs) else it
+                }
+            }
+            // L22: keep duration fresh (streams report it late / change).
+            val d = engine.durationMs
+            if (d > 0) durationMs = d
+            paused = engine.isPaused
+        }
+    }
+
+    Box(modifier.background(Color.Black)) {
+        AndroidView(
+            factory = { ctx ->
+                SurfaceView(ctx).apply {
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {
+                            surfaceRef = holder.surface
+                            engine.attachSurface(holder.surface)
+                        }
+
+                        override fun surfaceChanged(
+                            holder: SurfaceHolder, format: Int, width: Int, height: Int
+                        ) {
+                        }
+
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            surfaceRef = null
+                            engine.attachSurface(null)
+                        }
+                    })
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Tap toggles chrome
+        Box(
+            Modifier.fillMaxSize().clickable { onToggleChrome() }
+        )
+
+        // Engine badge + AI note
+        Column(
+            Modifier.align(Alignment.TopStart).padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                Modifier.clip(RoundedCornerShape(50))
+                    .background(Color(0xFF6A1B9A).copy(alpha = 0.85f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text("备用引擎 · mpv", color = Color.White, fontSize = 11.sp)
+            }
+            if (videoInfo.isNotEmpty()) {
+                Text(videoInfo, color = Color(0xFFB0BEC5), fontSize = 11.sp)
+            }
+            Text(
+                "此引擎不支持 AI 增强",
+                color = Color(0xFF90A4AE), fontSize = 11.sp
+            )
+        }
+
+        if (errorText != null) {
+            Column(
+                Modifier.align(Alignment.Center).padding(24.dp)
+                    .background(Color.Black.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(errorText!!, color = Color.White, fontSize = 14.sp)
+                Spacer(Modifier.size(12.dp))
+                TextButton(onClick = {
+                    // L22: bump the attempt counter so the load effect
+                    // re-runs for every target kind, content:// included.
+                    errorText = null
+                    loadAttempt++
+                }) { Text("重试", color = Color(0xFF8AB4F8)) }
+            }
+        }
+
+        if (chromeVisible) {
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().widthIn(max = 720.dp)
+                        .align(Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        formatTime(if (scrubbing) (scrubPos * durationMs).toLong()
+                        else positionMs),
+                        color = Color.White, fontSize = 13.sp
+                    )
+                    Slider(
+                        // L22: clamp to 0..1 — position can briefly exceed
+                        // a stale duration and crash Slider's range check.
+                        value = (if (scrubbing) scrubPos
+                        else if (durationMs > 0) positionMs.toFloat() / durationMs
+                        else 0f).coerceIn(0f, 1f),
+                        onValueChange = {
+                            scrubbing = true
+                            scrubPos = it.coerceIn(0f, 1f)
+                        },
+                        onValueChangeFinished = {
+                            engine.seekToMs(
+                                (scrubPos.coerceIn(0f, 1f) * durationMs).toLong()
+                                    .coerceIn(0, durationMs.coerceAtLeast(0))
+                            )
+                            scrubbing = false
+                        },
+                        modifier = Modifier.weight(1f),
+                        enabled = durationMs > 0
+                    )
+                    Text(formatTime(durationMs), color = Color.White, fontSize = 13.sp)
+                }
+                Row(
+                    Modifier.fillMaxWidth().widthIn(max = 720.dp)
+                        .align(Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    IconButton(onClick = {
+                        engine.seekToMs((positionMs - 10_000).coerceAtLeast(0))
+                    }) {
+                        Icon(Icons.Filled.Replay10, "后退10秒", tint = Color.White)
+                    }
+                    Box(
+                        Modifier.size(52.dp).clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.2f))
+                            .clickable {
+                                if (paused) engine.play() else engine.pause()
+                                paused = !paused
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                            contentDescription = if (paused) "播放" else "暂停",
+                            tint = Color.White, modifier = Modifier.size(30.dp)
+                        )
+                    }
+                    IconButton(onClick = {
+                        engine.seekToMs(
+                            (positionMs + 10_000).coerceAtMost(durationMs)
+                        )
+                    }) {
+                        Icon(Icons.Filled.Forward10, "前进10秒", tint = Color.White)
+                    }
+                    TextButton(onClick = {
+                        val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+                        val idx = speeds.indexOf(speed).let { if (it < 0) 2 else it }
+                        speed = speeds[(idx + 1) % speeds.size]
+                        engine.setSpeed(speed)
+                    }) {
+                        Text("${speed}x", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    Box {
+                        TextButton(onClick = { showAudioMenu = true }) {
+                            Text("音轨", color = Color.White)
+                        }
+                        DropdownMenu(
+                            expanded = showAudioMenu,
+                            onDismissRequest = { showAudioMenu = false }
+                        ) {
+                            val audioTracks = tracks.filter { it.type == "audio" }
+                            if (audioTracks.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("无可选音轨") },
+                                    onClick = { showAudioMenu = false }
+                                )
+                            }
+                            audioTracks.forEach { t ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            (if (t.selected) "✓ " else "") +
+                                                trackLabel(t)
+                                        )
+                                    },
+                                    onClick = {
+                                        engine.selectAudioTrack(t.id)
+                                        tracks = engine.tracks()
+                                        showAudioMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Box {
+                        IconButton(onClick = { showSubMenu = true }) {
+                            Icon(Icons.Filled.Subtitles, "字幕", tint = Color.White)
+                        }
+                        DropdownMenu(
+                            expanded = showSubMenu,
+                            onDismissRequest = { showSubMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("关闭字幕") },
+                                onClick = {
+                                    engine.disableSubtitles()
+                                    tracks = engine.tracks()
+                                    showSubMenu = false
+                                }
+                            )
+                            HorizontalDivider()
+                            tracks.filter { it.type == "sub" }.forEach { t ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            (if (t.selected) "✓ " else "") +
+                                                trackLabel(t)
+                                        )
+                                    },
+                                    onClick = {
+                                        engine.selectSubtitleTrack(t.id)
+                                        tracks = engine.tracks()
+                                        showSubMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    IconButton(onClick = onFullscreen) {
+                        Icon(Icons.Filled.Fullscreen, "全屏", tint = Color.White)
+                    }
+                    IconButton(onClick = onFavorite) {
+                        Icon(
+                            if (isFavorite) Icons.Filled.Favorite
+                            else Icons.Filled.FavoriteBorder,
+                            "收藏",
+                            tint = if (isFavorite) Color(0xFFFF4081) else Color.White
+                        )
+                    }
+                    IconButton(onClick = onShare) {
+                        Icon(Icons.Filled.Share, "分享", tint = Color.White)
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Filled.Delete, "删除", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun trackLabel(t: MpvEngine.Track): String = buildString {
+    append(t.title.ifEmpty { "轨道 ${t.id}" })
+    if (t.lang.isNotEmpty()) append(" · ${t.lang}")
+    if (t.codec.isNotEmpty()) append(" · ${t.codec}")
+}
+
+/**
+ * Routes a video to ExoPlayer (primary: HW decode, filmstrip, AI
+ * enhancement) or to the libmpv fallback engine. Fallback formats open
+ * in mpv directly; ExoPlayer failures switch to mpv automatically once.
+ */
+@Composable
+fun VideoPlayerHost(
+    item: com.cjy.gallery.data.MediaItem,
+    modifier: Modifier = Modifier,
+    autoPlay: Boolean = true,
+    onFullscreen: () -> Unit = {},
+    chromeVisible: Boolean = true,
+    onToggleChrome: () -> Unit = {},
+    onMediaSaved: () -> Unit = {},
+    onFavorite: () -> Unit = {},
+    onShare: () -> Unit = {},
+    onDelete: () -> Unit = {},
+    onOpenMediaStrip: () -> Unit = {},
+    onShowDetails: () -> Unit = {},
+    startPositionMs: Long = 0L
+) {
+    val context = LocalContext.current
+    var useFallback by remember(item.cacheKey) {
+        mutableStateOf(
+            com.cjy.gallery.data.FormatSupport.needsFallbackEngine(item.name) &&
+                MpvEngine.libraryLoaded
+        )
+    }
+    var switchedOnce by remember(item.cacheKey) { mutableStateOf(false) }
+
+    if (useFallback) {
+        MpvPlayer(
+            uri = item.uri,
+            modifier = modifier,
+            autoPlay = autoPlay,
+            filePath = item.filePath,
+            displayName = item.name,
+            chromeVisible = chromeVisible,
+            onToggleChrome = onToggleChrome,
+            onFullscreen = onFullscreen,
+            isFavorite = item.isFavorite,
+            onFavorite = onFavorite,
+            onShare = onShare,
+            onDelete = onDelete,
+            startPositionMs = startPositionMs
+        )
+    } else {
+        VideoPlayer(
+            uri = item.uri,
+            modifier = modifier,
+            autoPlay = autoPlay,
+            onFullscreen = onFullscreen,
+            cacheKey = item.cacheKey,
+            filePath = item.filePath,
+            displayName = item.name,
+            chromeVisible = chromeVisible,
+            onToggleChrome = onToggleChrome,
+            mediaItem = item,
+            onMediaSaved = onMediaSaved,
+            isFavorite = item.isFavorite,
+            onFavorite = onFavorite,
+            onShare = onShare,
+            onDelete = onDelete,
+            onOpenMediaStrip = onOpenMediaStrip,
+            onShowDetails = onShowDetails,
+            startPositionMs = startPositionMs,
+            onPlaybackError = {
+                if (!switchedOnce && MpvEngine.libraryLoaded) {
+                    switchedOnce = true
+                    useFallback = true
+                    Toast.makeText(
+                        context, "主引擎播放失败，已自动切换备用引擎",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
+    }
+}

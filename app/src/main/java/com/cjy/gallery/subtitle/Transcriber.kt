@@ -223,6 +223,15 @@ object Transcriber {
         uri: android.net.Uri,
         cacheKey: String,
         headers: Map<String, String> = emptyMap(),
+        // Background-generation checkpoints: reuse a previously extracted
+        // WAV, resume recognition from a chunk offset with partial cues,
+        // and let the caller pause (thermal/user) between chunks.
+        preExtractedWav: File? = null,
+        keepWav: Boolean = false,
+        resumeFromMs: Long = 0L,
+        initialCues: List<SubtitleCue> = emptyList(),
+        pauseGate: (suspend () -> Unit)? = null,
+        onChunkDone: ((offsetMs: Long, cuesSoFar: List<SubtitleCue>) -> Unit)? = null,
         onProgress: (stage: String, fraction: Float) -> Unit
     ): Result<List<SubtitleCue>> {
         val model = ModelManager.selectedModel(context)
@@ -245,16 +254,37 @@ object Transcriber {
             var wav: File? = null
             var senseRecognizer: OfflineRecognizer? = null
             try {
-                onProgress("提取音频", 0f)
-                wav = AudioExtractor.extractToWav(context, uri, headers) { f ->
-                    onProgress("提取音频", f * 0.3f)
-                } ?: return@withContext Result.failure(Exception("音频提取失败（可能没有音轨）"))
+                pauseGate?.invoke()
+                if (preExtractedWav != null && preExtractedWav.exists() &&
+                    preExtractedWav.length() > 44
+                ) {
+                    // Checkpoint hit: audio already extracted by an
+                    // earlier (possibly killed) run.
+                    wav = preExtractedWav
+                    onProgress("提取音频", 0.3f)
+                } else {
+                    onProgress("提取音频", 0f)
+                    wav = AudioExtractor.extractToWav(context, uri, headers) { f ->
+                        onProgress("提取音频", f * 0.3f)
+                    } ?: return@withContext Result.failure(
+                        Exception("音频提取失败（可能没有音轨）")
+                    )
+                    if (keepWav && preExtractedWav != null) {
+                        // Persist extraction as the resume checkpoint.
+                        runCatching {
+                            preExtractedWav.parentFile?.mkdirs()
+                            wav!!.copyTo(preExtractedWav, overwrite = true)
+                            wav!!.delete()
+                            wav = preExtractedWav
+                        }
+                    }
+                }
                 val wavFile = wav!!
 
                 val durationMs = AudioExtractor.wavDurationMs(wavFile)
                 val chunkMs = 10 * 60 * 1000L
-                val cues = mutableListOf<SubtitleCue>()
-                var offset = 0L
+                val cues = initialCues.toMutableList()
+                var offset = resumeFromMs.coerceIn(0L, durationMs)
                 val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
 
                 senseRecognizer = if (model.isSherpa) {
@@ -276,6 +306,7 @@ object Transcriber {
 
                 while (offset < durationMs) {
                     coroutineContext.ensureActive()
+                    pauseGate?.invoke()
                     val slice = AudioExtractor.readWavSlice(wavFile, offset, chunkMs)
                     if (slice.isEmpty()) break
                     onProgress(
@@ -315,6 +346,7 @@ object Transcriber {
                         }
                     }
                     offset += chunkMs
+                    onChunkDone?.invoke(offset, cues.toList())
                 }
                 // M9: atomic cache write (tmp + fsync + rename) so a
                 // process death mid-write cannot create a corrupt cache.
@@ -327,9 +359,11 @@ object Transcriber {
                 Result.failure(e)
             } finally {
                 // M9: native resources and the temp wav are released on
-                // every path, not just success.
+                // every path, not just success. Background runs keep the
+                // wav checkpoint (keepWav) so a killed process resumes
+                // from recognition instead of re-extracting.
                 runCatching { senseRecognizer?.release() }
-                runCatching { wav?.delete() }
+                if (!keepWav) runCatching { wav?.delete() }
             }
         }
     }

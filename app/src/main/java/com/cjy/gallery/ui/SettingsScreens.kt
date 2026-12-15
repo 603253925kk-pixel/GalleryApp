@@ -43,6 +43,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.collectAsState
@@ -86,6 +87,13 @@ object GallerySettings {
 
     fun setScanDownloads(context: android.content.Context, v: Boolean) =
         prefs(context).edit().putBoolean("scan_downloads", v).apply()
+
+    /** Include dot-folders and .nomedia folders in the file walk. */
+    fun includeHidden(context: android.content.Context): Boolean =
+        prefs(context).getBoolean("include_hidden", true)
+
+    fun setIncludeHidden(context: android.content.Context, v: Boolean) =
+        prefs(context).edit().putBoolean("include_hidden", v).apply()
 
     fun safTrees(context: android.content.Context): Set<String> =
         prefs(context).getStringSet("saf_trees", emptySet()) ?: emptySet()
@@ -399,6 +407,60 @@ fun SettingsScreen(
                 }
             }
 
+            item { SectionTitle("智能搜索") }
+            item {
+                val indexState by com.cjy.gallery.data.SmartIndexer.state
+                    .collectAsState()
+                var includeHiddenIdx by remember {
+                    mutableStateOf(
+                        com.cjy.gallery.data.SmartIndexer.includeHiddenPref(context)
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "智能搜索会把照片里的文字、画面标签和视频台词建好索引，" +
+                            "之后搜一句话就能找到对应照片，或者直接跳到视频里说这句话的那一秒。" +
+                            "索引全在手机本地做，每天充电闲置时自动更新。",
+                        color = Color.Gray, fontSize = 12.sp
+                    )
+                    Text(
+                        when {
+                            indexState.running ->
+                                "正在索引：${indexState.done}/${indexState.total}"
+                            indexState.total > 0 ->
+                                "已索引 ${indexState.done} 个文件"
+                            else -> "还没建索引，点下面按钮开始"
+                        },
+                        color = Color.White, fontSize = 13.sp
+                    )
+                    if (indexState.running) {
+                        LinearProgressIndicator(
+                            progress = {
+                                if (indexState.total > 0) {
+                                    indexState.done.toFloat() / indexState.total
+                                } else 0f
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            com.cjy.gallery.data.SmartIndexer.runNow(context)
+                        },
+                        enabled = !indexState.running,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(if (indexState.running) "索引中…" else "立即索引") }
+                    SettingSwitch(
+                        "索引包含隐藏相册",
+                        "默认不索引隐藏相册里的内容，开启后才纳入智能搜索",
+                        includeHiddenIdx
+                    ) {
+                        includeHiddenIdx = it
+                        com.cjy.gallery.data.SmartIndexer.setIncludeHidden(context, it)
+                    }
+                }
+            }
+
             item { SectionTitle("关于") }
             item {
                 val version = remember {
@@ -416,6 +478,22 @@ fun SettingsScreen(
                             "本应用不能修改或删除你云盘里的其他文件。登录在谷歌的页面完成，" +
                             "本应用不接触你的密码；登录过期会自动续期，续不上会提示重新连接。" +
                             "所有 AI 处理（字幕、增强、识别）都在手机本地完成，不上传云端。",
+                        color = Color.Gray, fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text("格式支持", color = Color.White)
+                    Text(
+                        "视频（主引擎直接播）：MP4、MKV、MOV、WebM、TS/M2TS、3GP、M4V、F4V、" +
+                            "FLV、HLS(m3u8)、DASH(mpd)、RTSP 直播流。\n" +
+                            "视频（兼容引擎自动接管）：WMV/ASF、RM/RMVB、VOB/MPG/MPEG、" +
+                            "AVI（含 DivX/Xvid）、OGV、MTS、MXF、WTV、TOD/MOD、EVO 等老格式，" +
+                            "以及 MKV 里的 DTS/TrueHD 音轨。兼容引擎下 AI 增强不可用，其余功能照常。\n" +
+                            "编码：H.264/H.265/VP9/AV1（看手机解码器）、MPEG-2、MPEG-4、" +
+                            "VC-1、RealVideo、ProRes 等由兼容引擎兜底。\n" +
+                            "照片：JPG、PNG、WebP、GIF、HEIC/HEIF（含序列）、AVIF、JXL、" +
+                            "BMP、TIFF、SVG、ICO、HDR，以及相机 RAW（DNG/CR2/NEF/ARW/ORF/RW2，" +
+                            "用内嵌预览图显示）。\n" +
+                            "字幕：外挂 SRT/ASS/SSA/VTT 自动加载（同名文件），MKV 内嵌字幕轨可切换。",
                         color = Color.Gray, fontSize = 12.sp
                     )
                     TextButton(onClick = {
@@ -442,12 +520,90 @@ fun SettingsScreen(
             }
             item {
                 SettingSwitch(
-                    "扫描下载文件夹",
-                    "Download、迅雷、百度网盘等目录（三星相册找不到的视频也扫）",
+                    "扫描全部存储",
+                    "走遍整个手机存储找媒体文件（不只是下载目录），" +
+                        "MediaStore 没收录的新下载、冷门格式也能找到",
                     scanDownloads
                 ) {
                     scanDownloads = it
                     GallerySettings.setScanDownloads(context, it)
+                }
+            }
+            item {
+                var includeHidden by remember {
+                    mutableStateOf(GallerySettings.includeHidden(context))
+                }
+                SettingSwitch(
+                    "包含隐藏与 .nomedia 文件夹",
+                    "开启后连 .nomedia 文件夹和点开头的文件夹里的照片视频也扫出来",
+                    includeHidden
+                ) {
+                    includeHidden = it
+                    GallerySettings.setIncludeHidden(context, it)
+                }
+            }
+            item {
+                val scanProgress by com.cjy.gallery.data.ScanReport.progress
+                    .collectAsState()
+                val scanReport by com.cjy.gallery.data.ScanReport.report
+                    .collectAsState()
+                LaunchedEffect(Unit) { com.cjy.gallery.data.ScanReport.load(context) }
+                if (scanProgress.running) {
+                    Column {
+                        Text(
+                            "扫描中：已扫 ${scanProgress.dirsScanned} 个文件夹，" +
+                                "找到 ${scanProgress.filesFound} 个媒体文件",
+                            color = Color.White, fontSize = 13.sp
+                        )
+                        if (scanProgress.currentDir.isNotEmpty()) {
+                            Text(
+                                scanProgress.currentDir,
+                                color = Color.Gray, fontSize = 11.sp, maxLines = 1
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("扫描报告", color = Color.White, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(4.dp))
+                        if (scanReport.lastScanMs == 0L) {
+                            Text(
+                                "还没有扫描记录，点下面的「重新扫描全部」扫一遍。",
+                                color = Color.Gray, fontSize = 12.sp
+                            )
+                        } else {
+                            val timeText = java.text.SimpleDateFormat(
+                                "yyyy-MM-dd HH:mm", java.util.Locale.CHINA
+                            ).format(java.util.Date(scanReport.lastScanMs))
+                            Text(
+                                "上次扫描：$timeText\n" +
+                                    "MediaStore 找到 ${scanReport.mediaStoreCount} 个" +
+                                    "（其中冷门格式找回 ${scanReport.noneRecovered} 个）\n" +
+                                    "文件扫描找到 ${scanReport.walkCount} 个" +
+                                    "（走了 ${scanReport.dirsScanned} 个文件夹）\n" +
+                                    "手动添加的文件夹 ${scanReport.safCount} 个\n" +
+                                    "去重后总共 ${scanReport.total} 个照片和视频",
+                                color = Color.Gray, fontSize = 12.sp
+                            )
+                            if (scanReport.skippedByExt.isNotEmpty()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text("跳过的文件（不是照片/视频）：", color = Color.White, fontSize = 12.sp)
+                                Text(
+                                    scanReport.skippedByExt.entries
+                                        .sortedByDescending { it.value }
+                                        .take(15)
+                                        .joinToString("、") { ".${it.key} ×${it.value}" },
+                                    color = Color.Gray, fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
                 }
             }
             item {
@@ -497,7 +653,7 @@ fun SettingsScreen(
             }
             item {
                 Button(onClick = onRescan, modifier = Modifier.fillMaxWidth()) {
-                    Text("重新扫描")
+                    Text("重新扫描全部")
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = onOpenDuplicates, modifier = Modifier.fillMaxWidth()) {
@@ -517,7 +673,7 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         val url = networkUrl.trim()
-                        if (url.startsWith("http")) {
+                        if (url.startsWith("http") || url.startsWith("rtsp://", true)) {
                             GallerySettings.addNetworkVideo(context, url)
                             onOpenNetworkVideo(url)
                         }
@@ -725,6 +881,68 @@ fun SettingsScreen(
                                         translateDownloaded = ok
                                     }
                                 }) { Text("下载") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item { SectionTitle("字幕生成队列") }
+            item {
+                val genQueue by com.cjy.gallery.subtitle.SubtitleGenQueue.state
+                    .collectAsState()
+                val activeItems = genQueue.filter { !it.done }
+                if (activeItems.isEmpty()) {
+                    Text(
+                        "没有正在生成的字幕。在播放器里点「生成字幕」后，" +
+                            "生成会在后台进行，可以继续看视频。",
+                        color = Color.Gray, fontSize = 12.sp
+                    )
+                } else {
+                    val anyPaused = activeItems.any { it.paused }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "共 ${activeItems.size} 个任务（逐个生成）",
+                            color = Color.White, modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            com.cjy.gallery.subtitle.SubtitleGenQueue
+                                .setPaused(context, !anyPaused)
+                        }) { Text(if (anyPaused) "全部继续" else "全部暂停") }
+                    }
+                    activeItems.forEach { st ->
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = Color(0xFF1C1C1E)
+                            ),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        ) {
+                            Column(Modifier.padding(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(st.item.name, color = Color.White)
+                                        Text(
+                                            when {
+                                                st.error != null -> "失败：${st.error}"
+                                                st.active ->
+                                                    "${st.stage} · ${(st.fraction * 100).toInt()}%"
+                                                else -> "排队中"
+                                            },
+                                            color = Color.Gray, fontSize = 12.sp
+                                        )
+                                    }
+                                    TextButton(onClick = {
+                                        com.cjy.gallery.subtitle.SubtitleGenQueue
+                                            .cancel(context, st.item.cacheKey)
+                                    }) { Text("取消") }
+                                }
+                                if (st.active) {
+                                    Spacer(Modifier.height(6.dp))
+                                    LinearProgressIndicator(
+                                        progress = { st.fraction.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
                             }
                         }
                     }

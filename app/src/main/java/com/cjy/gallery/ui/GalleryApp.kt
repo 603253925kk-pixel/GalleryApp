@@ -296,6 +296,9 @@ fun GalleryApp() {
         mutableStateOf<List<Long>>(emptyList())
     }
     var viewerStartId by rememberSaveable { mutableStateOf(Long.MIN_VALUE) }
+    var viewerStartMs by rememberSaveable { mutableLongStateOf(0L) }
+    var showSmartSearch by rememberSaveable { mutableStateOf(false) }
+    var showCleanup by rememberSaveable { mutableStateOf(false) }
     var albumFilter by rememberSaveable { mutableStateOf<Long?>(null) }
     var albumPathFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var collectionFilter by rememberSaveable(
@@ -417,31 +420,97 @@ fun GalleryApp() {
         scope.launch {
             scanning = true
             scannedCount = 0
+            com.cjy.gallery.data.ScanReport.setProgress(true, 0, 0)
             val index = com.cjy.gallery.data.IndexDb(context)
+            var walkFound = 0
+            var safFound = 0
             try {
-                var found = 0
-                suspend fun absorb(batch: List<com.cjy.gallery.data.ScannedFile>) {
-                    found += batch.size
-                    scannedCount = found
+                suspend fun absorb(
+                    batch: List<com.cjy.gallery.data.ScannedFile>,
+                    fromSaf: Boolean
+                ) {
+                    if (fromSaf) safFound += batch.size else walkFound += batch.size
+                    scannedCount = walkFound + safFound
                     // M15: incremental merge of just this batch.
                     items = MediaRepository.mergeScannedBatch(items, batch)
                 }
                 if (GallerySettings.scanDownloads(context)) {
+                    // Full-storage walk (all volumes), not just the
+                    // download dirs: unindexed files anywhere are found.
                     com.cjy.gallery.data.FileScanner.scanFileDirs(
-                        com.cjy.gallery.data.FileScanner.downloadDirs(), index
-                    ) { batch -> absorb(batch) }
+                        com.cjy.gallery.data.FileScanner.storageRoots(context),
+                        index,
+                        includeHidden = GallerySettings.includeHidden(context),
+                        onProgress = { dirs, found, dir ->
+                            com.cjy.gallery.data.ScanReport.setProgress(
+                                true, dirs, found, dir
+                            )
+                        }
+                    ) { batch -> absorb(batch, fromSaf = false) }
                 }
                 GallerySettings.safTrees(context).forEach { tree ->
                     com.cjy.gallery.data.FileScanner.scanSafTree(
                         context, android.net.Uri.parse(tree)
-                    ) { batch -> absorb(batch) }
+                    ) { batch -> absorb(batch, fromSaf = true) }
                 }
+                // Scan report: per-source counts + skipped reasons so
+                // the user can verify nothing is missing.
+                com.cjy.gallery.data.ScanReport.save(
+                    context,
+                    com.cjy.gallery.data.ScanReport.Report(
+                        mediaStoreCount = MediaRepository.lastMediaStoreCount,
+                        noneRecovered = MediaRepository.lastNoneRecovered,
+                        walkCount = walkFound,
+                        safCount = safFound,
+                        total = items.size,
+                        dirsScanned = com.cjy.gallery.data.FileScanner.lastWalkDirs,
+                        skippedByExt = com.cjy.gallery.data.FileScanner.lastSkippedByExt,
+                        lastScanMs = System.currentTimeMillis()
+                    )
+                )
             } catch (e: Exception) {
                 // scan is best-effort; MediaStore library remains usable
             } finally {
                 runCatching { index.close() }
                 scanning = false
+                com.cjy.gallery.data.ScanReport.setProgress(false, 0, scannedCount)
             }
+        }
+    }
+
+    // Incremental refresh: MediaStore changes (new downloads, other
+    // apps saving media) reload the library without a manual rescan.
+    DisposableEffect(context) {
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        var pending: Runnable? = null
+        val observer = object : android.database.ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean) {
+                pending?.let { handler.removeCallbacks(it) }
+                val r = Runnable {
+                    scope.launch {
+                        reload()
+                        if (GallerySettings.autoScan(context)) runFolderScan()
+                    }
+                }
+                pending = r
+                handler.postDelayed(r, 1_500)
+            }
+        }
+        val uris = listOf(
+            android.provider.MediaStore.Files.getContentUri(
+                android.provider.MediaStore.VOLUME_EXTERNAL
+            ),
+            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        )
+        uris.forEach { uri ->
+            runCatching {
+                context.contentResolver.registerContentObserver(uri, true, observer)
+            }
+        }
+        onDispose {
+            pending?.let { handler.removeCallbacks(it) }
+            runCatching { context.contentResolver.unregisterContentObserver(observer) }
         }
     }
 
@@ -525,6 +594,16 @@ fun GalleryApp() {
         ImageLoader.Builder(context)
             .components {
                 add(coil.decode.VideoFrameDecoder.Factory())
+                // SVG vector images.
+                add(coil.decode.SvgDecoder.Factory())
+                // RAW/TIFF via embedded JPEG preview (registered before
+                // the platform decoders so RAW uris hit it first).
+                add(com.cjy.gallery.data.RawPreviewFetcher.Factory())
+                // ImageDecoder path: JPEG XL + HEIF sequences on
+                // Android 14+ (BitmapFactory cannot decode JXL).
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    add(coil.decode.ImageDecoderDecoder.Factory())
+                }
             }
             .memoryCache {
                 coil.memory.MemoryCache.Builder(context)
@@ -598,9 +677,11 @@ fun GalleryApp() {
                         startIndex = vStart,
                         sharedScope = this@SharedTransitionLayout,
                         animatedScope = this@AnimatedContent,
+                        startAtMs = viewerStartMs,
                         onClose = {
                             viewerIds = emptyList()
                             viewerStartId = Long.MIN_VALUE
+                            viewerStartMs = 0L
                             networkItem = null
                             externalItem = null
                         },
@@ -736,9 +817,60 @@ fun GalleryApp() {
                                     selection = shown.map { it.id }.toSet()
                                 }) { Text("全选") }
                                 IconButton(onClick = {
-                                    context.startActivity(
-                                        MediaOps.shareIntent(context, selectedItems)
-                                    )
+                                    // Multi-share goes through the privacy
+                                    // pipeline (EXIF stripped by default).
+                                    scope.launch {
+                                        val uris = selectedItems.mapNotNull { item ->
+                                            com.cjy.gallery.data.SharePrivacy.prepare(
+                                                context, item,
+                                                com.cjy.gallery.data.SharePrivacy.Options()
+                                            ).getOrNull()
+                                        }
+                                        if (uris.isEmpty()) {
+                                            Toast.makeText(
+                                                context, "分享准备失败",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else if (uris.size == 1) {
+                                            val mime = context.contentResolver
+                                                .getType(uris[0]) ?: "*/*"
+                                            context.startActivity(
+                                                com.cjy.gallery.data.SharePrivacy
+                                                    .shareIntent(context, uris[0], mime)
+                                            )
+                                        } else {
+                                            val intent = android.content.Intent(
+                                                android.content.Intent.ACTION_SEND_MULTIPLE
+                                            ).apply {
+                                                type = "*/*"
+                                                putParcelableArrayListExtra(
+                                                    android.content.Intent.EXTRA_STREAM,
+                                                    ArrayList(uris)
+                                                )
+                                                addFlags(
+                                                    android.content.Intent
+                                                        .FLAG_GRANT_READ_URI_PERMISSION
+                                                )
+                                                clipData = android.content.ClipData
+                                                    .newUri(
+                                                        context.contentResolver,
+                                                        "分享", uris[0]
+                                                    ).apply {
+                                                        uris.drop(1).forEach {
+                                                            addItem(
+                                                                android.content.ClipData
+                                                                    .Item(it)
+                                                            )
+                                                        }
+                                                    }
+                                            }
+                                            context.startActivity(
+                                                android.content.Intent.createChooser(
+                                                    intent, "分享到"
+                                                )
+                                            )
+                                        }
+                                    }
                                 }) {
                                     Icon(Icons.Filled.Share, contentDescription = "分享")
                                 }
@@ -805,8 +937,11 @@ fun GalleryApp() {
                                     Text("正在扫描… $scannedCount", fontSize = 12.sp)
                                 }
                                 if (tab == Tab.PHOTOS) {
-                                    IconButton(onClick = { searchOpen = !searchOpen }) {
-                                        Icon(Icons.Filled.Search, contentDescription = "搜索")
+                                    IconButton(onClick = { showSmartSearch = true }) {
+                                        Icon(Icons.Filled.Search, contentDescription = "智能搜索")
+                                    }
+                                    IconButton(onClick = { showCleanup = true }) {
+                                        Icon(Icons.Filled.CleaningServices, contentDescription = "智能清理")
                                     }
                                     Box {
                                         IconButton(onClick = { sortMenuOpen = true }) {
@@ -1307,6 +1442,44 @@ fun GalleryApp() {
         // M19: settings / duplicates / hidden render as overlays on top of
         // the shell instead of replacing it, so grid scroll state and the
         // viewer survive the round trip.
+        if (showSmartSearch) {
+            SmartSearchScreen(
+                items = items,
+                onOpenItem = { item, startMs ->
+                    showSmartSearch = false
+                    viewerIds = items.map { it.id }
+                    viewerStartId = item.id
+                    viewerStartMs = startMs
+                },
+                onClose = { showSmartSearch = false }
+            )
+        }
+        if (showCleanup) {
+            CleanupScreen(
+                items = items,
+                onTrash = { item ->
+                    if (item.uri.scheme == "content") {
+                        launchConsent(
+                            MediaRepository.trashRequest(context, listOf(item.uri), true)
+                        )
+                    } else if (item.filePath != null) {
+                        scope.launch(Dispatchers.IO) {
+                            val trashDir = java.io.File(
+                                context.getExternalFilesDir(null), "trash"
+                            ).apply { mkdirs() }
+                            val src = java.io.File(item.filePath)
+                            if (src.exists()) {
+                                runCatching {
+                                    src.renameTo(java.io.File(trashDir, src.name))
+                                }
+                            }
+                            reload()
+                        }
+                    }
+                },
+                onClose = { showCleanup = false }
+            )
+        }
         if (showSettings) {
             BackHandler { showSettings = false }
             Box(
@@ -1321,7 +1494,7 @@ fun GalleryApp() {
                         gridColumns = GalleryPrefs.gridColumns(context)
                     },
                     onRescan = {
-                        showSettings = false
+                        // Stay in settings so scan progress + report are visible.
                         scope.launch {
                             reload()
                             runFolderScan()
@@ -1682,7 +1855,12 @@ private fun networkVideoItem(url: String): MediaItem {
         sizeBytes = 0,
         isFavorite = false,
         isTrashed = false,
-        badge = if (url.contains(".m3u8", true)) "网络HLS" else "网络视频",
+        badge = when {
+            url.startsWith("rtsp://", true) -> "网络RTSP"
+            url.contains(".mpd", true) -> "网络DASH"
+            url.contains(".m3u8", true) -> "网络HLS"
+            else -> "网络视频"
+        },
         playable = true
     )
 }
@@ -1868,7 +2046,8 @@ private fun ViewerScreen(
     onHide: (MediaItem) -> Unit,
     onRename: (MediaItem, String) -> Unit,
     onSaved: () -> Unit,
-    albums: List<Pair<String, String>>
+    albums: List<Pair<String, String>>,
+    startAtMs: Long = 0L
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1889,6 +2068,7 @@ private fun ViewerScreen(
     var dragY by remember { mutableFloatStateOf(0f) }
     var backProgress by remember { mutableFloatStateOf(0f) }
     var showMediaStrip by remember { mutableStateOf(false) }
+    var shareTarget by remember { mutableStateOf<MediaItem?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     // L12: measured height of whichever bottom chrome is showing, used to
     // anchor the snackbar instead of hardcoded dp offsets.
@@ -2007,29 +2187,56 @@ private fun ViewerScreen(
                     )
                 ) {
                     if (item.isVideo) {
-                        VideoPlayer(
-                            uri = item.uri,
-                            modifier = Modifier.fillMaxSize(),
-                            autoPlay = page == pagerState.currentPage && !slideshow,
-                            onFullscreen = { isFullscreen = !isFullscreen },
-                            cacheKey = item.cacheKey,
-                            filePath = item.filePath,
-                            displayName = item.name,
-                            chromeVisible = chromeVisible,
-                            onToggleChrome = { chromeVisible = !chromeVisible },
-                            mediaItem = item,
-                            onMediaSaved = onSaved,
-                            isFavorite = item.isFavorite,
-                            onFavorite = { onFavorite(item) },
-                            onShare = {
-                                context.startActivity(
-                                    MediaOps.shareIntent(context, listOf(item))
-                                )
-                            },
-                            onDelete = { deleteWithUndo(item) },
-                            onOpenMediaStrip = { showMediaStrip = true },
-                            onShowDetails = { showDetails = true }
-                        )
+                        // Engine host: exotic containers go straight to
+                        // the libmpv fallback; ExoPlayer errors hand over
+                        // to it as well.
+                        var useMpv by remember(item.id) {
+                            mutableStateOf(
+                                com.cjy.gallery.data.FormatSupport
+                                    .needsMpvFallback(item.name) &&
+                                    com.cjy.gallery.player.MpvEngine.libraryLoaded
+                            )
+                        }
+                        val startPos = if (page == safeStart) startAtMs else 0L
+                        if (useMpv) {
+                            MpvPlayer(
+                                uri = item.uri,
+                                modifier = Modifier.fillMaxSize(),
+                                autoPlay = page == pagerState.currentPage && !slideshow,
+                                filePath = item.filePath,
+                                displayName = item.name,
+                                chromeVisible = chromeVisible,
+                                onToggleChrome = { chromeVisible = !chromeVisible },
+                                onFullscreen = { isFullscreen = !isFullscreen },
+                                isFavorite = item.isFavorite,
+                                onFavorite = { onFavorite(item) },
+                                onShare = { shareTarget = item },
+                                onDelete = { deleteWithUndo(item) },
+                                startPositionMs = startPos
+                            )
+                        } else {
+                            VideoPlayer(
+                                uri = item.uri,
+                                modifier = Modifier.fillMaxSize(),
+                                autoPlay = page == pagerState.currentPage && !slideshow,
+                                onFullscreen = { isFullscreen = !isFullscreen },
+                                cacheKey = item.cacheKey,
+                                filePath = item.filePath,
+                                displayName = item.name,
+                                chromeVisible = chromeVisible,
+                                onToggleChrome = { chromeVisible = !chromeVisible },
+                                mediaItem = item,
+                                onMediaSaved = onSaved,
+                                isFavorite = item.isFavorite,
+                                onFavorite = { onFavorite(item) },
+                                onShare = { shareTarget = item },
+                                onDelete = { deleteWithUndo(item) },
+                                onOpenMediaStrip = { showMediaStrip = true },
+                                onShowDetails = { showDetails = true },
+                                startPositionMs = startPos,
+                                onUseFallbackEngine = { useMpv = true }
+                            )
+                        }
                     } else {
                         ZoomablePhoto(item, onTap = { chromeVisible = !chromeVisible })
                     }
@@ -2202,9 +2409,7 @@ private fun ViewerScreen(
                             ViewerAction(
                                 Icons.Filled.Share, "分享", showLabel = showLabels
                             ) {
-                                context.startActivity(
-                                    MediaOps.shareIntent(context, listOf(current))
-                                )
+                                shareTarget = current
                             }
                             ViewerAction(
                                 Icons.Filled.Delete, "删除", showLabel = showLabels
@@ -2213,6 +2418,11 @@ private fun ViewerScreen(
                     }
                 }
             }
+        }
+
+        // Share-privacy sheet (strip EXIF / resize / mosaic / watermark).
+        shareTarget?.let { target ->
+            SharePrivacySheet(item = target, onDismiss = { shareTarget = null })
         }
 
         // Media-strip overlay sheet (video mode "选图"): temporary, sits

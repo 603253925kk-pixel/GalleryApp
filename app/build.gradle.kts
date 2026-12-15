@@ -133,9 +133,11 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.foundation:foundation")
 
-    // Media3 ExoPlayer (+ HLS for m3u8)
+    // Media3 ExoPlayer (+ HLS for m3u8, DASH, RTSP)
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-common:1.5.1")
     implementation("androidx.media3:media3-datasource:1.5.1")
@@ -146,6 +148,9 @@ dependencies {
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    // ML Kit scene labels (smart search) + face detection (share mosaic)
+    implementation("com.google.mlkit:image-labeling:17.0.9")
+    implementation("com.google.mlkit:face-detection:16.1.7")
 
     // SAF document access
     implementation("androidx.documentfile:documentfile:1.0.1")
@@ -163,6 +168,7 @@ dependencies {
     // Coil image loading
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.coil-kt:coil-video:2.7.0")
+    implementation("io.coil-kt:coil-svg:2.7.0")
 
     // Cloud: HTTP + encrypted token storage + Google authorization
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -201,14 +207,47 @@ val downloadSherpa by tasks.registering(Exec::class) {
     )
 }
 
+// libmpv fallback engine: stage prebuilt arm64 libs from the official
+// mpv-android release APK (NDK r30 build, 16 KB aligned) plus public
+// headers from the mpv repo. libplayer.so is mpv-android's own JNI and
+// is excluded; our mpv_jni.c binds the libmpv C API directly.
+val downloadMpv by tasks.registering(Exec::class) {
+    val jniOut = jniLibsDir.asFile
+    val includeOut = layout.projectDirectory.dir("src/main/cpp/include/mpv").asFile
+    outputs.dir(jniOut)
+    outputs.dir(includeOut)
+    doFirst {
+        jniOut.mkdirs()
+        includeOut.mkdirs()
+    }
+    commandLine(
+        "bash", "-c",
+        "set -e; " +
+            "if [ ! -f ${jniOut.absolutePath}/arm64-v8a/libmpv.so ]; then " +
+            "curl -sL -o /tmp/mpv-android.apk " +
+            "https://github.com/mpv-android/mpv-android/releases/download/2026-09-17/app-default-arm64-v8a-release.apk && " +
+            "mkdir -p ${jniOut.absolutePath}/arm64-v8a && " +
+            "cd /tmp && rm -rf mpv-extract && mkdir mpv-extract && cd mpv-extract && " +
+            "unzip -oq /tmp/mpv-android.apk 'lib/arm64-v8a/*.so' && " +
+            "cp lib/arm64-v8a/*.so ${jniOut.absolutePath}/arm64-v8a/ && " +
+            "rm -f ${jniOut.absolutePath}/arm64-v8a/libplayer.so; fi; " +
+            "for h in client.h render.h render_gl.h stream_cb.h; do " +
+            "if [ ! -f ${includeOut.absolutePath}/\$h ]; then " +
+            "curl -sL -o ${includeOut.absolutePath}/\$h " +
+            "https://raw.githubusercontent.com/mpv-player/mpv/v0.41.0/libmpv/\$h; fi; done; " +
+            "test -f ${jniOut.absolutePath}/arm64-v8a/libmpv.so && " +
+            "test -f ${includeOut.absolutePath}/client.h"
+    )
+}
+
 tasks.named("preBuild") {
-    dependsOn(downloadWhisper, downloadSherpa)
+    dependsOn(downloadWhisper, downloadSherpa, downloadMpv)
 }
 tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
-    dependsOn(downloadWhisper)
+    dependsOn(downloadWhisper, downloadMpv)
 }
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("NativeLibs") }
-    .configureEach { dependsOn(downloadSherpa) }
+    .configureEach { dependsOn(downloadSherpa, downloadMpv) }
 
 // Verify 16 KB alignment of all native libs; report via CI annotations.
 val verify16k by tasks.registering {

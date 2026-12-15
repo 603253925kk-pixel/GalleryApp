@@ -1,0 +1,283 @@
+package com.cjy.gallery.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.cjy.gallery.subtitle.AsrModel
+import com.cjy.gallery.subtitle.ModelManager
+import com.cjy.gallery.subtitle.SubtitleParser
+import com.cjy.gallery.subtitle.Transcriber
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/**
+ * Builds the smart-search index in the background:
+ *  - photos: ML Kit OCR full text + image-label scene tags
+ *  - videos: subtitle cues from the generated cache and sidecar files
+ * Incremental (skips unchanged items). Hidden-album media is excluded
+ * unless the user opts in (Settings → 智能搜索）. Everything stays
+ * on-device.
+ */
+object SmartIndexer {
+
+    data class State(
+        val running: Boolean = false,
+        val done: Int = 0,
+        val total: Int = 0,
+        val currentName: String = "",
+        val indexedTotal: Int = 0
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state
+
+    private fun includeHidden(context: Context): Boolean =
+        context.getSharedPreferences("smart_search", Context.MODE_PRIVATE)
+            .getBoolean("index_hidden", false)
+
+    fun setIncludeHidden(context: Context, v: Boolean) {
+        context.getSharedPreferences("smart_search", Context.MODE_PRIVATE)
+            .edit().putBoolean("index_hidden", v).apply()
+    }
+
+    fun includeHiddenPref(context: Context): Boolean = includeHidden(context)
+
+    /**
+     * Awaits an ML Kit [Task] without kotlinx-coroutines-play-services
+     * (not on the classpath); same pattern as ViewerExtras' OCR dialog.
+     */
+    private suspend fun <T> Task<T>.awaitMl(): T = suspendCancellableCoroutine { cont ->
+        addOnSuccessListener { result -> if (cont.isActive) cont.resume(result) }
+        addOnFailureListener { e -> if (cont.isActive) cont.resumeWithException(e) }
+        addOnCanceledListener { cont.cancel() }
+    }
+
+    suspend fun runIndex(context: Context): Unit = withContext(Dispatchers.IO) {
+        if (_state.value.running) return@withContext
+        val db = SearchDb(context)
+        try {
+            _state.value = State(running = true, indexedTotal = db.indexedCount())
+            val items = MediaRepository.loadMedia(context).filter { !it.isTrashed }
+            _state.value = _state.value.copy(total = items.size)
+            val ocr = TextRecognition.getClient(
+                ChineseTextRecognizerOptions.Builder().build()
+            )
+            val labeler = ImageLabeling.getClient(
+                ImageLabelerOptions.Builder().setConfidenceThreshold(0.6f).build()
+            )
+            try {
+                items.forEachIndexed { i, item ->
+                    currentCoroutineContext().ensureActive()
+                    _state.value = _state.value.copy(done = i, currentName = item.name)
+                    val key = item.cacheKey
+                    val hash = "${item.id}|${item.sizeBytes}|${item.dateAddedSec}"
+                    if (item.isVideo) {
+                        // Always refresh cues: subtitles may have been
+                        // generated after this video was first indexed,
+                        // and its file hash would not have changed.
+                        indexVideoCues(context, db, item)
+                        if (db.sourceHash(key) != hash) {
+                            db.putMediaIndex(key, item.name, true, "", "", hash)
+                        }
+                    } else {
+                        if (db.sourceHash(key) == hash) return@forEachIndexed
+                        val bmp = loadBitmap(context, item)
+                        var ocrText = ""
+                        var labels = ""
+                        if (bmp != null) {
+                            ocrText = runCatching {
+                                ocr.process(InputImage.fromBitmap(bmp, 0)).awaitMl().text
+                            }.getOrDefault("")
+                            labels = runCatching {
+                                labeler.process(InputImage.fromBitmap(bmp, 0)).awaitMl()
+                                    .joinToString(" ") { it.text }
+                            }.getOrDefault("")
+                            bmp.recycle()
+                        }
+                        db.putMediaIndex(key, item.name, false, ocrText, labels, hash)
+                    }
+                }
+                _state.value = _state.value.copy(done = items.size, currentName = "")
+                if (includeHidden(context)) {
+                    HiddenStore.entries(context).forEach { entry ->
+                        val key = "hidden_${entry.id}"
+                        val hash = "${entry.id}|${entry.sizeBytes}"
+                        if (db.sourceHash(key) == hash) return@forEach
+                        if (!entry.isVideo) {
+                            val bmp = BitmapFactory.decodeFile(entry.file(context).path)
+                            var ocrText = ""
+                            var labels = ""
+                            if (bmp != null) {
+                                val scaled = scaleDown(bmp, 1024)
+                                ocrText = runCatching {
+                                    ocr.process(InputImage.fromBitmap(scaled, 0)).awaitMl().text
+                                }.getOrDefault("")
+                                labels = runCatching {
+                                    labeler.process(InputImage.fromBitmap(scaled, 0)).awaitMl()
+                                        .joinToString(" ") { it.text }
+                                }.getOrDefault("")
+                                if (scaled !== bmp) scaled.recycle()
+                                bmp.recycle()
+                            }
+                            db.putMediaIndex(key, entry.name, false, ocrText, labels, hash)
+                        } else {
+                            db.putMediaIndex(key, entry.name, true, "", "", hash)
+                        }
+                    }
+                }
+                val existingKeys = items.map { it.cacheKey }.toMutableSet()
+                if (includeHidden(context)) {
+                    existingKeys += HiddenStore.entries(context).map { "hidden_${it.id}" }
+                }
+                db.pruneMissing(existingKeys)
+            } finally {
+                ocr.close()
+                labeler.close()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Indexing is best-effort; partial progress persists.
+        } finally {
+            _state.value = State(
+                indexedTotal = try {
+                    db.indexedCount()
+                } catch (e: Exception) {
+                    _state.value.indexedTotal
+                }
+            )
+            db.close()
+        }
+    }
+
+    private fun indexVideoCues(context: Context, db: SearchDb, item: MediaItem) {
+        // Generated subtitles cache. Caches are per-model, so check the
+        // selected model first, then any other model's cache for this
+        // video (subtitles generated before a model switch still count).
+        val selected = ModelManager.selectedModel(context)
+        val models = listOf(selected) + AsrModel.entries.filter { it != selected }
+        for (model in models) {
+            val cache = Transcriber.cacheFile(context, item.cacheKey, model)
+            if (!cache.exists()) continue
+            val cues = runCatching {
+                SubtitleParser.cuesFromJson(cache.readText())
+            }.getOrDefault(emptyList())
+            if (cues.isNotEmpty()) {
+                db.replaceCues(
+                    item.cacheKey,
+                    cues.map { Triple(it.startMs, it.endMs, it.text) },
+                    cues.map { it.translated ?: "" },
+                    "自动生成"
+                )
+                return
+            }
+        }
+        // Sidecar subtitle files next to the video
+        val file = item.filePath?.let { File(it) } ?: return
+        val base = file.nameWithoutExtension
+        val dir = file.parentFile ?: return
+        val sidecar = listOf("srt", "ass", "ssa", "vtt")
+            .map { File(dir, "$base.$it") }
+            .firstOrNull { it.exists() } ?: return
+        val cues = runCatching {
+            SubtitleParser.parse(sidecar.readText(), sidecar.name)
+        }.getOrDefault(emptyList())
+        if (cues.isNotEmpty()) {
+            db.replaceCues(
+                item.cacheKey,
+                cues.map { Triple(it.startMs, it.endMs, it.text) },
+                cues.map { it.translated ?: "" },
+                "外挂"
+            )
+        }
+    }
+
+    private fun loadBitmap(context: Context, item: MediaItem): Bitmap? {
+        return runCatching {
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(item.uri)?.use {
+                BitmapFactory.decodeStream(it, null, options)
+            }
+            val maxDim = maxOf(options.outWidth, options.outHeight).coerceAtLeast(1)
+            var sample = 1
+            while (maxDim / sample > 1024) sample *= 2
+            val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sample }
+            context.contentResolver.openInputStream(item.uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOptions)
+            }
+        }.getOrNull()
+    }
+
+    private fun scaleDown(bmp: Bitmap, maxDim: Int): Bitmap {
+        val w = bmp.width
+        val h = bmp.height
+        val scale = maxDim.toFloat() / maxOf(w, h)
+        if (scale >= 1f) return bmp
+        return Bitmap.createScaledBitmap(
+            bmp, (w * scale).toInt().coerceAtLeast(1),
+            (h * scale).toInt().coerceAtLeast(1), true
+        )
+    }
+
+    // ---- Scheduling ----
+
+    fun schedulePeriodic(context: Context) {
+        val request = PeriodicWorkRequestBuilder<SmartIndexWorker>(1, TimeUnit.DAYS)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiresCharging(true)
+                    .setRequiresDeviceIdle(true)
+                    .build()
+            )
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
+            .build()
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request
+        )
+    }
+
+    fun runNow(context: Context) {
+        val request = OneTimeWorkRequestBuilder<SmartIndexWorker>().build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            MANUAL_NAME, ExistingWorkPolicy.REPLACE, request
+        )
+    }
+
+    private const val PERIODIC_NAME = "smart-search-index"
+    private const val MANUAL_NAME = "smart-search-index-now"
+}
+
+class SmartIndexWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        SmartIndexer.runIndex(applicationContext)
+        return Result.success()
+    }
+}

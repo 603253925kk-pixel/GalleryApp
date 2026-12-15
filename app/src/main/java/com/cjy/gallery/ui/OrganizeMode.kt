@@ -27,7 +27,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.AlertDialog
@@ -96,6 +100,7 @@ fun OrganizeMode(
     // a fresh snapshot is taken then, never when trash/move shrinks items.
     sessionKey: Any = Unit
 ) {
+    val context = LocalContext.current
     // H8: snapshot the queue on entry. Trash/move reloads shrink `items`,
     // so advancing an index into the live list would skip the next unseen
     // item (double advance). Progress counts against the snapshot; the
@@ -306,9 +311,14 @@ fun OrganizeMode(
     if (showAlbumPicker) {
         AlbumPickerDialog(
             albums = albumPaths,
+            currentPath = current?.relativePath ?: "",
+            isVideo = current?.isVideo == true,
             onDismiss = { showAlbumPicker = false },
-            onPick = { path ->
+            onPick = { path, albumName ->
                 showAlbumPicker = false
+                android.widget.Toast.makeText(
+                    context, "移动到「$albumName」", android.widget.Toast.LENGTH_SHORT
+                ).show()
                 advance(OrganizeAction.MOVE, toPath = path)
             }
         )
@@ -359,42 +369,116 @@ private fun ActionButton(
 @Composable
 private fun AlbumPickerDialog(
     albums: List<Pair<String, String>>,
+    currentPath: String,
+    isVideo: Boolean,
     onDismiss: () -> Unit,
-    onPick: (String) -> Unit
+    onPick: (path: String, albumName: String) -> Unit
 ) {
-    var newName by remember { mutableStateOf("") }
+    var showNameDialog by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("移动到相册") },
         text = {
             Column {
-                albums.forEach { (name, path) ->
-                    TextButton(onClick = { onPick(path) }) {
-                        Text(name)
+                // Scrollable, height-bounded list: with many albums the
+                // old plain Column pushed the new-album field off-screen
+                // and the confirm button stayed greyed forever.
+                androidx.compose.foundation.lazy.LazyColumn(
+                    modifier = Modifier.heightIn(max = 320.dp)
+                ) {
+                    items(albums) { (name, path) ->
+                        val isCurrent = path == currentPath
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isCurrent) { onPick(path, name) }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Filled.Folder,
+                                contentDescription = null,
+                                tint = if (isCurrent) Color.Gray else Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                name,
+                                color = if (isCurrent) Color.Gray else Color.White,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isCurrent) {
+                                Text("当前", color = Color.Gray, fontSize = 12.sp)
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = newName,
-                    onValueChange = { newName = it },
-                    label = { Text("新建相册名") },
-                    singleLine = true
-                )
+                TextButton(
+                    onClick = { showNameDialog = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        Icons.Filled.CreateNewFolder,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("新建相册并移动")
+                }
             }
         },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    val name = newName.trim()
-                    if (name.isNotEmpty()) onPick("Pictures/$name/")
-                },
-                enabled = newName.isNotBlank()
-            ) { Text("新建并移动") }
-        },
+        confirmButton = {},
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
+    if (showNameDialog) {
+        var newName by remember { mutableStateOf("") }
+        val trimmed = newName.trim()
+        val invalidChars = trimmed.any { it in "/\\:*?\"<>|" }
+        val nameValid = trimmed.isNotEmpty() && !invalidChars &&
+            trimmed != "." && trimmed != ".." &&
+            albums.none { it.first.equals(trimmed, ignoreCase = true) }
+        AlertDialog(
+            onDismissRequest = { showNameDialog = false },
+            title = { Text("新建相册") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text("相册名") },
+                        singleLine = true,
+                        isError = newName.isNotEmpty() && !nameValid,
+                        supportingText = {
+                            Text(
+                                when {
+                                    invalidChars -> "名字里不能有 / \\ : * ? \" < > |"
+                                    albums.any {
+                                        it.first.equals(trimmed, ignoreCase = true)
+                                    } -> "已有同名相册，直接在列表里选它即可"
+                                    else -> "建好后当前文件会直接移进去"
+                                }
+                            )
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val base = if (isVideo) "Movies/" else "Pictures/"
+                        onPick("$base$trimmed/", trimmed)
+                    },
+                    enabled = nameValid
+                ) { Text("新建并移动") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNameDialog = false }) { Text("取消") }
+            }
+        )
+    }
 }
 
 @Composable
