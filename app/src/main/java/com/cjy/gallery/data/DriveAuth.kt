@@ -4,7 +4,6 @@ import android.content.Context
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
-import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -48,7 +47,7 @@ object DriveAuth {
      * treated as "unknown" (some GMS paths omit it) and accepted.
      */
     fun hasRequiredScopes(result: AuthorizationResult): Boolean {
-        val granted = result.grantedScopes.map { it.scopeUri }
+        val granted = result.grantedScopes.map { it.toString() }
         if (granted.isEmpty()) return true
         return granted.containsAll(REQUIRED_SCOPE_URIS)
     }
@@ -117,18 +116,29 @@ object DriveAuth {
      * Also clears the locally stored token.
      */
     suspend fun revokeAccess(context: Context): Boolean {
-        val ok = suspendCancellableCoroutine { cont ->
-            try {
-                Identity.getAuthorizationClient(context)
-                    .revokeAccess(
-                        RevokeAccessRequest.builder().setScopes(SCOPES).build()
-                    )
-                    .addOnSuccessListener { if (cont.isActive) cont.resume(true) }
-                    .addOnFailureListener { if (cont.isActive) cont.resume(false) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (cont.isActive) cont.resume(false)
+        // The Identity Authorization API has no revoke call in this GMS
+        // version, so revoke the access token directly with Google's
+        // OAuth revoke endpoint (best-effort): this invalidates the
+        // grant, so the next authorize() shows the account chooser
+        // instead of silently signing back into the same account.
+        val token = CloudStore.driveAccessToken(context)
+        val ok = if (token.isEmpty()) {
+            true
+        } else {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val conn = java.net.URL("https://oauth2.googleapis.com/revoke")
+                        .openConnection() as java.net.HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 10_000
+                    val body = "token=" + java.net.URLEncoder.encode(token, "UTF-8")
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    code in 200..299
+                }.getOrDefault(false)
             }
         }
         CloudStore.clearDriveToken(context)

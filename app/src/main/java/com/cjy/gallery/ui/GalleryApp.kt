@@ -2007,14 +2007,19 @@ private fun ViewerScreen(
                     )
                 ) {
                     if (item.isVideo) {
-                        VideoPlayerHost(
-                            item = item,
+                        VideoPlayer(
+                            uri = item.uri,
                             modifier = Modifier.fillMaxSize(),
                             autoPlay = page == pagerState.currentPage && !slideshow,
                             onFullscreen = { isFullscreen = !isFullscreen },
+                            cacheKey = item.cacheKey,
+                            filePath = item.filePath,
+                            displayName = item.name,
                             chromeVisible = chromeVisible,
                             onToggleChrome = { chromeVisible = !chromeVisible },
+                            mediaItem = item,
                             onMediaSaved = onSaved,
+                            isFavorite = item.isFavorite,
                             onFavorite = { onFavorite(item) },
                             onShare = {
                                 context.startActivity(
@@ -2023,7 +2028,7 @@ private fun ViewerScreen(
                             },
                             onDelete = { deleteWithUndo(item) },
                             onOpenMediaStrip = { showMediaStrip = true },
-                            onShowDetails = { showDetails = true },
+                            onShowDetails = { showDetails = true }
                         )
                     } else {
                         ZoomablePhoto(item, onTap = { chromeVisible = !chromeVisible })

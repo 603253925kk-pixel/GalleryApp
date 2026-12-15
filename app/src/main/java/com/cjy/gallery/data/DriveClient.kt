@@ -408,6 +408,7 @@ object DriveClient {
         onProgress: (Float) -> Unit,
         sessionRestarts: Int
     ): Result<String> = withContext(Dispatchers.IO) {
+        var restarts = sessionRestarts
         try {
             val total = file.length()
             val sessionKey = "$displayName|$total|$folderId"
@@ -513,10 +514,10 @@ object DriveClient {
                                     404, 410 -> {
                                         // Session expired mid-upload: restart
                                         // the session once, then give up.
-                                        if (sessionRestarts >= 1) {
+                                        if (restarts >= 1) {
                                             throw Exception("Drive 上传会话已过期 ${it.code}")
                                         }
-                                        sessionRestarts++
+                                        restarts++
                                         CloudStore.clearUploadSession(context, sessionKey)
                                         throw SessionExpiredException()
                                     }

@@ -563,7 +563,8 @@ fun VideoPlayer(
 
             override fun onVideoInputFormatChanged(
                 eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
-                format: androidx.media3.common.Format
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
             ) {
                 val hdr = detectHdr()
                 if (hdr != isHdr) {

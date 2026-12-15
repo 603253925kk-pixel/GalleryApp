@@ -85,7 +85,7 @@ object MediaRepository {
     }
 
     private fun loadMediaInternal(context: Context, trashedOnly: Boolean): List<MediaItem> {
-        run {
+        return run {
             val items = mutableListOf<MediaItem>()
             val selection =
                 "(${MediaStore.Files.FileColumns.MEDIA_TYPE}=${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}" +

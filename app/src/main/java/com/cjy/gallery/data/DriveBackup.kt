@@ -83,7 +83,7 @@ object DriveBackup {
             return BackupOutcome("Google Drive 未连接", permanent = true)
         }
         _state.value = State(running = true)
-        try {
+        return try {
             val folderId = DriveClient.ensureBackupFolder(context).getOrElse {
                 _state.value = State(error = it.message)
                 return BackupOutcome(it.message, permanent = isPermanent(it))
