@@ -77,6 +77,13 @@ gradle assembleDebug
 
 如果这个项目帮到了你，点个 ⭐ Star 就是最大的支持！
 
+## 📮 反馈与建议
+
+有好提议、遇到 bug、或者想聊聊这个项目，欢迎联系作者：
+
+- 📧 邮箱：[603253925kk@gmail.com](mailto:603253925kk@gmail.com)
+- 💬 [GitHub Issues](https://github.com/603253925kk-pixel/GalleryApp/issues)（报 bug 请附截图和复现步骤）
+
 ## 📄 许可证
 
 [MIT](LICENSE) © 603253925kk-pixel
@@ -131,6 +138,13 @@ GitHub Actions builds every push to `main` and publishes APKs to Releases. Nativ
 ## 🤝 Contributing
 
 Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). If this project helps you, a ⭐ Star means a lot!
+
+## 📮 Feedback & suggestions
+
+Got an idea, hit a bug, or just want to talk about the project? Reach the author:
+
+- 📧 Email: [603253925kk@gmail.com](mailto:603253925kk@gmail.com)
+- 💬 [GitHub Issues](https://github.com/603253925kk-pixel/GalleryApp/issues) (please include screenshots and steps to reproduce for bugs)
 
 ## 📄 License
 
