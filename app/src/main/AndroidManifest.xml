@@ -45,20 +45,10 @@
                  it here hijacked the whole gallery task to the
                  foreground. External viewing lives in ViewMediaActivity
                  on its own throwaway task. -->
-            <!-- Pick media for other apps -->
-            <intent-filter>
-                <action android:name="android.intent.action.PICK" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="image/*" />
-                <data android:mimeType="video/*" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.GET_CONTENT" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.OPENABLE" />
-                <data android:mimeType="image/*" />
-                <data android:mimeType="video/*" />
-            </intent-filter>
+            <!-- PICK/GET_CONTENT live in PickerActivity: for-result
+                 calls must not land on this singleTask activity
+                 (result delivery across tasks is unreliable and
+                 finish() would close the user's main gallery). -->
             <!-- Share target -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -111,6 +101,32 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" />
                 <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Media picker for other apps (startActivityForResult):
+             standard launchMode so it joins the caller's task and
+             result delivery is guaranteed; hosts the same gallery
+             UI in pick mode. -->
+        <activity
+            android:name=".PickerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|density|uiMode|fontScale"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="true"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.PICK" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.GET_CONTENT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
             </intent-filter>
         </activity>
 
