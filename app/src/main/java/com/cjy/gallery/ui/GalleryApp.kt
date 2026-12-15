@@ -418,6 +418,7 @@ fun GalleryApp() {
     var consentRenameId by remember { mutableLongStateOf(-1L) }
     var consentTrashId by remember { mutableLongStateOf(-1L) }
     var consentDeleteId by remember { mutableLongStateOf(-1L) }
+    var chainedConsent by remember { mutableStateOf<android.app.PendingIntent?>(null) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
@@ -450,10 +451,12 @@ fun GalleryApp() {
                     // Build-45: same for permanent delete — approval
                     // only grants access, the delete must run again
                     // (this missing retry is why the first trash
-                    // item could never be deleted).
+                    // item could never be deleted). A further consent
+                    // round is chained via state because the local
+                    // launchConsent function is declared below.
                     val outcome = MediaRepository.retryPendingDelete(context, deleteId)
                     if (outcome.consent != null) {
-                        launchConsent(outcome.consent)
+                        chainedConsent = outcome.consent
                         return@launch
                     }
                     if (outcome.failedNames.isNotEmpty()) {
@@ -501,6 +504,14 @@ fun GalleryApp() {
                 IntentSenderRequest.Builder(pending.intentSender).build()
             )
         }
+    }
+
+    // Build-45: launch a chained consent round staged by the
+    // permanent-delete retry (next row needing approval).
+    LaunchedEffect(chainedConsent) {
+        val next = chainedConsent ?: return@LaunchedEffect
+        chainedConsent = null
+        launchConsent(next)
     }
 
     // Build-44: every trash/restore action goes through the
