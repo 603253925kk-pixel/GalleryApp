@@ -440,7 +440,6 @@ private fun openPicker(context: Context, pickerUri: String) {
     val uri = Uri.parse(url)
     val customTab = Intent(Intent.ACTION_VIEW, uri).apply {
         addCategory(Intent.CATEGORY_BROWSABLE)
-        putExtra("android.support.customtabs.extra.SESSION", null as IBinder?)
         putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
         if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }

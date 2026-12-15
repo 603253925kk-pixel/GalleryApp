@@ -233,10 +233,10 @@ val downloadMpv by tasks.registering(Exec::class) {
             "rm -f ${jniOut.absolutePath}/arm64-v8a/libplayer.so; fi; " +
             "for h in client.h render.h render_gl.h stream_cb.h; do " +
             "if [ ! -f ${includeOut.absolutePath}/\$h ]; then " +
-            "curl -sL -o ${includeOut.absolutePath}/\$h " +
-            "https://raw.githubusercontent.com/mpv-player/mpv/v0.41.0/libmpv/\$h; fi; done; " +
+            "curl -fsSL -o ${includeOut.absolutePath}/\$h " +
+            "https://raw.githubusercontent.com/mpv-player/mpv/master/libmpv/\$h; fi; done; " +
             "test -f ${jniOut.absolutePath}/arm64-v8a/libmpv.so && " +
-            "test -f ${includeOut.absolutePath}/client.h"
+            "grep -q mpv_create ${includeOut.absolutePath}/client.h"
     )
 }
 

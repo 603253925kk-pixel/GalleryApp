@@ -49,25 +49,17 @@ object DriveAuth {
         val api = e as? com.google.android.gms.common.api.ApiException
         val code = api?.statusCode
         val raw = e?.message?.takeIf { it.isNotBlank() } ?: e?.javaClass?.simpleName
+        // CommonStatusCodes values (literals: some constants are not
+        // present in every GMS version).
         val friendly = when (code) {
-            com.google.android.gms.common.api.CommonStatusCodes.DEVELOPER_ERROR ->
-                "Google 后台未配置（缺少本应用的 OAuth 客户端），请联系开发者"
-            com.google.android.gms.common.api.CommonStatusCodes.NETWORK_ERROR ->
-                "网络不通，请检查网络（需要能访问 Google 服务）后重试"
-            com.google.android.gms.common.api.CommonStatusCodes.CANCELED ->
-                "你取消了授权"
-            com.google.android.gms.common.api.CommonStatusCodes.API_NOT_CONNECTED,
-            com.google.android.gms.common.api.CommonStatusCodes.SERVICE_VERSION_UPDATE_REQUIRED,
-            com.google.android.gms.common.api.CommonStatusCodes.SERVICE_DISABLED,
-            com.google.android.gms.common.api.CommonStatusCodes.SERVICE_INVALID,
-            com.google.android.gms.common.api.CommonStatusCodes.SERVICE_MISSING ->
+            10 -> "Google 后台未配置（缺少本应用的 OAuth 客户端），请联系开发者"
+            7 -> "网络不通，请检查网络（需要能访问 Google 服务）后重试"
+            16 -> "你取消了授权"
+            1, 2, 3, 9, 17 ->
                 "Google Play 服务不可用或版本太旧，请更新 Play 服务后重试"
-            com.google.android.gms.common.api.CommonStatusCodes.SIGN_IN_REQUIRED ->
-                "需要先在手机上登录 Google 账号"
-            com.google.android.gms.common.api.CommonStatusCodes.TIMEOUT ->
-                "连接超时，请稍后重试"
-            com.google.android.gms.common.api.CommonStatusCodes.INTERNAL_ERROR ->
-                "Google 服务内部错误，请稍后重试"
+            4 -> "需要先在手机上登录 Google 账号"
+            15 -> "连接超时，请稍后重试"
+            8 -> "Google 服务内部错误，请稍后重试"
             else -> "授权失败"
         }
         val detail = buildString {
