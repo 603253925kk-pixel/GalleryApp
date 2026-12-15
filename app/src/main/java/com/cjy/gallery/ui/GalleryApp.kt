@@ -654,6 +654,11 @@ fun GalleryApp() {
                 val r = Runnable {
                     scope.launch {
                         reload()
+                        // New/changed media: analyze incrementally
+                        // in the background right away (build-47),
+                        // so 查重 picks up new duplicates without
+                        // waiting for a folder walk or manual scan.
+                        com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
                         // Incremental: MediaStore reload covers new
                         // media; walk only if the fingerprint moved.
                         if (GallerySettings.autoScan(context) &&
@@ -835,6 +840,26 @@ fun GalleryApp() {
             ThumbLoader.prefetch(context, items)
             com.cjy.gallery.data.DriveBackup.scheduleAutoBackup(context)
             com.cjy.gallery.data.AnalysisWorker.schedulePeriodic(context)
+            // Build-47: first install / app update warms analysis
+            // results with an expedited pass so 查重/智能清理
+            // open instantly instead of analyzing on demand.
+            run {
+                val prefs = context.getSharedPreferences("analysis_warm", android.content.Context.MODE_PRIVATE)
+                val lastVersion = prefs.getInt("version", -1)
+                val curVersion = runCatching {
+                    context.packageManager.getPackageInfo(context.packageName, 0)
+                        .longVersionCode.toInt()
+                }.getOrDefault(-1)
+                val hasSnapshot = java.io.File(context.filesDir, "analysis-cache.json").exists()
+                if (lastVersion != curVersion || !hasSnapshot) {
+                    com.cjy.gallery.data.AnalysisWorker.enqueueExpeditedFirstRun(context)
+                    prefs.edit().putInt("version", curVersion).apply()
+                } else {
+                    // Warm incremental pass on every launch: cheap
+                    // now that fingerprints persist (build-47).
+                    com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
+                }
+            }
             if (!MediaRepository.canManageMedia(context)) showManageMediaTip = true
             // Full walk only when the library actually changed
             // (or first launch / >6h); otherwise the cached index

@@ -12,7 +12,7 @@ import java.security.MessageDigest
  * Keyed by absolute path; stores size/mtime for stat-compare plus
  * lazily computed hashes (SHA-256 for exact dupes, pHash for similar).
  */
-class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", null, 3) {
+class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", null, 4) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -40,6 +40,8 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         )
         db.execSQL("CREATE INDEX idx_files_sha ON files(sha256)")
         db.execSQL("CREATE INDEX idx_files_size ON files(size)")
+        db.execSQL("ALTER TABLE files ADD COLUMN ms_id INTEGER")
+        db.execSQL("CREATE INDEX idx_files_msid ON files(ms_id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
@@ -55,6 +57,12 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
             runCatching { db.execSQL("ALTER TABLE files ADD COLUMN drive_md5 TEXT") }
             runCatching { db.execSQL("ALTER TABLE files ADD COLUMN drive_ms INTEGER") }
             runCatching { db.execSQL("ALTER TABLE files ADD COLUMN photos_ms INTEGER") }
+        }
+        if (old < 4) {
+            // v4: MediaStore id so fingerprints key on id+size+mtime
+            // and survive rescans (build-47 precompute fix).
+            runCatching { db.execSQL("ALTER TABLE files ADD COLUMN ms_id INTEGER") }
+            runCatching { db.execSQL("CREATE INDEX idx_files_msid ON files(ms_id)") }
         }
     }
 
@@ -81,8 +89,14 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         /** When the Drive backup of this file completed (epoch ms). */
         val driveMs: Long? = null,
         /** When the Google Photos backup of this file completed. */
-        val photosMs: Long? = null
-    )
+        val photosMs: Long? = null,
+        /** MediaStore _ID when known (v4); fingerprint identity anchor. */
+        val msId: Long? = null
+    ) {
+        /** Cached fingerprints are valid only for the same size+mtime. */
+        fun freshFor(size: Long, mtime: Long): Boolean =
+            this.size == size && (mtime <= 0 || this.mtime == mtime)
+    }
 
     fun get(path: String): Entry? {
         readableDatabase.query(
@@ -106,7 +120,8 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                 driveId = if (c.columnCount > 13 && !c.isNull(13)) c.getString(13) else null,
                 driveMd5 = if (c.columnCount > 14 && !c.isNull(14)) c.getString(14) else null,
                 driveMs = if (c.columnCount > 15 && !c.isNull(15)) c.getLong(15) else null,
-                photosMs = if (c.columnCount > 16 && !c.isNull(16)) c.getLong(16) else null
+                photosMs = if (c.columnCount > 16 && !c.isNull(16)) c.getLong(16) else null,
+                msId = if (c.columnCount > 17 && !c.isNull(17)) c.getLong(17) else null
             )
         }
     }
@@ -142,6 +157,23 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                 old.photosMs?.let { cv.put("photos_ms", it) }
             }
         }
+        // Build-47 precompute fix: scanner Entries carry no
+        // fingerprints, and CONFLICT_REPLACE used to erase every
+        // cached hash on each rescan — analysis then recomputed
+        // the whole library on every open and never finished.
+        // Preserve fingerprints while size+mtime are unchanged;
+        // a changed file drops them (stale) via freshFor checks.
+        get(e.path)?.let { old ->
+            if (old.freshFor(e.size, e.mtime)) {
+                if (e.sha256 == null) old.sha256?.let { cv.put("sha256", it) }
+                if (e.phash == null) old.phash?.let { cv.put("phash", it) }
+                if (e.vphash == null) old.vphash?.let { cv.put("vphash", it) }
+                if (e.blur == null) old.blur?.let { cv.put("blur", it) }
+                if (e.ahash == null) old.ahash?.let { cv.put("ahash", it) }
+            }
+            if (e.msId == null) old.msId?.let { cv.put("ms_id", it) }
+        }
+        e.msId?.let { cv.put("ms_id", it) }
         writableDatabase.insertWithOnConflict(
             "files", null, cv, SQLiteDatabase.CONFLICT_REPLACE
         )
@@ -183,13 +215,53 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         }
     }
 
+    /**
+     * Insert a minimal row for [item] when the scanner never put
+     * one (MediaStore-only items). Without this, updateHash /
+     * updateAnalysis UPDATEs hit zero rows and fingerprints were
+     * recomputed on every analysis pass (build-47 fix).
+     */
+    fun ensureRow(item: MediaItem) {
+        val path = item.filePath ?: return
+        if (get(path) != null) return
+        val f = File(path)
+        put(
+            Entry(
+                path = path,
+                size = item.size,
+                mtime = if (f.exists()) f.lastModified() else item.dateAddedSec * 1000,
+                isVideo = item.isVideo,
+                durationMs = item.durationMs,
+                width = item.width,
+                height = item.height,
+                sha256 = null, phash = null, vphash = null,
+                playable = item.playable,
+                msId = item.id
+            )
+        )
+    }
+
+    /** Current on-disk mtime for [item] (0 when unknown). */
+    fun mtimeOf(item: MediaItem): Long {
+        val path = item.filePath ?: return 0L
+        val f = File(path)
+        return if (f.exists()) f.lastModified() else 0L
+    }
+
     fun updateHash(path: String, sha256: String?, phash: Long?, vphash: String?) {
         val cv = ContentValues()
         sha256?.let { cv.put("sha256", it) }
         phash?.let { cv.put("phash", it) }
         vphash?.let { cv.put("vphash", it) }
         if (cv.size() > 0) {
-            writableDatabase.update("files", cv, "path=?", arrayOf(path))
+            val db = writableDatabase
+            if (db.update("files", cv, "path=?", arrayOf(path)) == 0) {
+                cv.put("path", path)
+                cv.put("size", File(path).length())
+                cv.put("mtime", File(path).lastModified())
+                cv.put("is_video", 0)
+                db.insertWithOnConflict("files", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
         }
     }
 
@@ -198,7 +270,14 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         blur?.let { cv.put("blur", it) }
         ahash?.let { cv.put("ahash", it) }
         if (cv.size() > 0) {
-            writableDatabase.update("files", cv, "path=?", arrayOf(path))
+            val db = writableDatabase
+            if (db.update("files", cv, "path=?", arrayOf(path)) == 0) {
+                cv.put("path", path)
+                cv.put("size", File(path).length())
+                cv.put("mtime", File(path).lastModified())
+                cv.put("is_video", 0)
+                db.insertWithOnConflict("files", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
         }
     }
 
@@ -231,7 +310,8 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                         driveId = if (c.columnCount > 13 && !c.isNull(13)) c.getString(13) else null,
                         driveMd5 = if (c.columnCount > 14 && !c.isNull(14)) c.getString(14) else null,
                         driveMs = if (c.columnCount > 15 && !c.isNull(15)) c.getLong(15) else null,
-                        photosMs = if (c.columnCount > 16 && !c.isNull(16)) c.getLong(16) else null
+                        photosMs = if (c.columnCount > 16 && !c.isNull(16)) c.getLong(16) else null,
+                        msId = if (c.columnCount > 17 && !c.isNull(17)) c.getLong(17) else null
                     )
                 )
             }

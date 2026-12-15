@@ -30,7 +30,6 @@ object Cleanup {
     private const val LARGE_THRESHOLD = 500L * 1024 * 1024
     private const val BLUR_THRESHOLD = 60.0
     private const val DUP_DURATION_TOLERANCE_MS = 1500L
-    private const val DUP_SIZE_RATIO = 0.98
     private const val AHASH_HAMMING_TOLERANCE = 6
 
     /**
@@ -103,7 +102,12 @@ object Cleanup {
         for (item in videos) {
             coroutineContext.ensureActive()
             val path = item.filePath
-            var cached = path?.let { index?.get(it)?.ahash }
+            if (path != null) index?.ensureRow(item)
+            var cached = path?.let {
+                index?.get(it)?.takeIf { e ->
+                    index != null && e.freshFor(item.size, index.mtimeOf(item))
+                }?.ahash
+            }
             if (cached == null) {
                 val fp = videoFingerprint(context, item)
                 cached = fp.joinToString(",") { it?.toString() ?: "" }
@@ -117,8 +121,11 @@ object Cleanup {
         }
         if (prints.size < 2) return null
 
-        // Cluster by duration (±1500ms) + size (within 2%) + frame-hash match.
-        // Sorting by duration lets the inner loop stop early.
+        // Cluster by duration (max(1500ms, 2%)) + frame-hash match.
+        // No size gate (build-47): re-encoded copies differ in
+        // size by design; duration + 2-of-3 frames guards FPs.
+        // Sorting by duration lets the inner loop stop early;
+        // the break uses the widest tolerance in the window.
         val sorted = prints.sortedBy { it.first.durationMs }
         val used = HashSet<Long>()
         val groups = mutableListOf<List<MediaItem>>()
@@ -128,11 +135,12 @@ object Cleanup {
             val group = mutableListOf(a)
             for (j in i + 1 until sorted.size) {
                 val (b, pb) = sorted[j]
-                if (b.durationMs - a.durationMs > DUP_DURATION_TOLERANCE_MS) break
+                val tolerance = maxOf(
+                    DUP_DURATION_TOLERANCE_MS,
+                    (b.durationMs * 0.02).toLong()
+                )
+                if (b.durationMs - a.durationMs > tolerance) break
                 if (b.id in used) continue
-                val sizeRatio = minOf(a.sizeBytes, b.sizeBytes).toDouble() /
-                    maxOf(a.sizeBytes, b.sizeBytes).coerceAtLeast(1)
-                if (sizeRatio < DUP_SIZE_RATIO) continue
                 var comparable = 0
                 var matches = 0
                 for (k in pa.indices) {
@@ -245,7 +253,12 @@ object Cleanup {
             // marks undecodable so it is never retried. Only new or
             // changed files pay the decode cost on later runs.
             val path = item.filePath
-            var variance = path?.let { index?.get(it)?.blur }
+            if (path != null) index?.ensureRow(item)
+            var variance = path?.let {
+                index?.get(it)?.takeIf { e ->
+                    index != null && e.freshFor(item.size, index.mtimeOf(item))
+                }?.blur
+            }
             if (variance == null) {
                 variance = laplacianVariance(context, item) ?: -1.0
                 if (path != null) index?.updateAnalysis(path, variance, null)

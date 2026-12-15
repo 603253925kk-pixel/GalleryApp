@@ -41,17 +41,28 @@ class AnalysisWorker(
             if (full) index.clearAnalysis()
             setProgress(workDataOf(KEY_STAGE to "加载媒体库", KEY_FRACTION to 0f))
             val items = loadItems(context, index)
-            val dupGroups = DuplicateDetector.detect(context, items, index) { stage, f ->
+            val dupGroups = DuplicateDetector.detect(context, items, index) { stage, f, done, total ->
                 setProgressAsync(
-                    workDataOf(KEY_STAGE to stage, KEY_FRACTION to f * 0.6f)
+                    workDataOf(
+                        KEY_STAGE to stage, KEY_FRACTION to f * 0.6f,
+                        KEY_DONE to done, KEY_TOTAL to total
+                    )
                 )
             }
+            // Persist duplicate results immediately: if the
+            // cleanup stage is interrupted, the 查重 screen
+            // still opens with fresh groups (build-47). Keep
+            // the previous cleanup categories until stage 2
+            // replaces them.
+            val priorCleanup = AnalysisCache.load(context, items)?.cleanup ?: emptyList()
+            AnalysisCache.save(context, dupGroups, priorCleanup)
             setProgress(workDataOf(KEY_STAGE to "智能清理分析", KEY_FRACTION to 0.6f))
             val cleanup = Cleanup.scan(context, items, index) { done, total ->
                 setProgressAsync(
                     workDataOf(
                         KEY_STAGE to "智能清理分析",
-                        KEY_FRACTION to 0.6f + 0.4f * done / total.coerceAtLeast(1)
+                        KEY_FRACTION to 0.6f + 0.4f * done / total.coerceAtLeast(1),
+                        KEY_DONE to done, KEY_TOTAL to total
                     )
                 )
             }
@@ -117,6 +128,8 @@ class AnalysisWorker(
         const val KEY_FULL = "full"
         const val KEY_STAGE = "stage"
         const val KEY_FRACTION = "fraction"
+        const val KEY_DONE = "done"
+        const val KEY_TOTAL = "total"
 
         private val constraints: Constraints
             get() = Constraints.Builder()
@@ -150,20 +163,39 @@ class AnalysisWorker(
             WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_NAME)
         }
 
-        /** Daily idle/charging refresh so results are warm on open. */
+        /**
+         * Expedited first pass after install/update (build-47):
+         * results must be warm before the user first opens
+         * 查重/智能清理， not computed on demand. Runs as
+         * expedited when quota allows, else non-expedited.
+         */
+        fun enqueueExpeditedFirstRun(context: Context) {
+            val request = OneTimeWorkRequestBuilder<AnalysisWorker>()
+                .setConstraints(constraints)
+                .setExpedited(
+                    androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST
+                )
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UNIQUE_NAME, ExistingWorkPolicy.KEEP, request
+            )
+        }
+
+        /**
+         * Daily refresh so results stay warm. Build-47: charging
+         * is no longer required — incremental passes are cheap
+         * (fingerprints persist), and a charging-only gate left
+         * results stale for days on this device.
+         */
         fun schedulePeriodic(context: Context) {
             val request = PeriodicWorkRequestBuilder<AnalysisWorker>(
                 24, TimeUnit.HOURS
             )
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiresCharging(true)
-                        .setRequiresBatteryNotLow(true)
-                        .build()
-                )
+                .setConstraints(constraints)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                PERIODIC_NAME, ExistingPeriodicWorkPolicy.KEEP, request
+                PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request
             )
         }
     }

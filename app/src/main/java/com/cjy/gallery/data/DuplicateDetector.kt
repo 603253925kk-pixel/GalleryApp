@@ -36,13 +36,13 @@ object DuplicateDetector {
         context: Context,
         items: List<MediaItem>,
         index: IndexDb,
-        onProgress: (String, Float) -> Unit = { _, _ -> }
+        onProgress: (String, Float, Int, Int) -> Unit = { _, _, _, _ -> }
     ): List<DuplicateGroup> = withContext(Dispatchers.IO) {
         val groups = mutableListOf<DuplicateGroup>()
         val grouped = mutableSetOf<Long>()
 
         // 1) Exact duplicates: same size -> SHA-256
-        onProgress("计算文件指纹", 0.1f)
+        onProgress("计算文件指纹", 0.1f, 0, items.size)
         val bySize = items.groupBy { it.size }.filter { it.value.size > 1 && it.key > 0 }
         val totalToHash = bySize.values.sumOf { it.size }.coerceAtLeast(1)
         var hashed = 0
@@ -51,14 +51,20 @@ object DuplicateDetector {
             for (item in sameSize) {
                 coroutineContext.ensureActive()
                 val path = item.filePath ?: continue
+                index.ensureRow(item)
                 val entry = index.get(path)
-                var sha = entry?.sha256
+                // Fingerprints key on size+mtime: a changed file
+                // must never reuse a stale hash (build-47).
+                var sha = entry?.takeIf { it.freshFor(item.size, index.mtimeOf(item)) }?.sha256
                 if (sha == null) {
                     sha = Hashing.sha256(File(path))
                     if (sha != null) index.updateHash(path, sha, null, null)
                 }
                 hashed++
-                onProgress("计算文件指纹", 0.1f + 0.3f * hashed / totalToHash)
+                onProgress(
+                    "计算文件指纹", 0.1f + 0.3f * hashed / totalToHash,
+                    hashed, totalToHash
+                )
                 if (sha != null) byHash.getOrPut(sha) { mutableListOf() }.add(item)
             }
         }
@@ -68,13 +74,16 @@ object DuplicateDetector {
         }
 
         // 2) Similar images: pHash Hamming distance <= 6
-        onProgress("分析相似图片", 0.5f)
+        onProgress("分析相似图片", 0.5f, 0, items.size)
         val images = items.filter { !it.isVideo && it.id !in grouped }
         val imageHashes = mutableListOf<Pair<MediaItem, Long>>()
         images.forEachIndexed { idx, item ->
             coroutineContext.ensureActive()
             val path = item.filePath
-            var ph = path?.let { index.get(it)?.phash }
+            if (path != null) index.ensureRow(item)
+            var ph = path?.let {
+                index.get(it)?.takeIf { e -> e.freshFor(item.size, index.mtimeOf(item)) }?.phash
+            }
             // Long.MIN_VALUE is the persisted "undecodable" sentinel:
             // never retry those (they used to re-decode every run).
             if (ph == null) {
@@ -88,7 +97,10 @@ object DuplicateDetector {
                 }
             }
             if (ph != null && ph != Long.MIN_VALUE) imageHashes.add(item to ph)
-            onProgress("分析相似图片", 0.5f + 0.25f * (idx + 1) / images.size.coerceAtLeast(1))
+            onProgress(
+                "分析相似图片", 0.5f + 0.25f * (idx + 1) / images.size.coerceAtLeast(1),
+                idx + 1, images.size
+            )
         }
         val usedImg = mutableSetOf<Long>()
         for (i in imageHashes.indices) {
@@ -106,26 +118,38 @@ object DuplicateDetector {
             }
         }
 
-        // 3) Similar videos: duration ±1s + frame pHashes at 10/50/90%
-        onProgress("分析相似视频", 0.8f)
+        // 3) Near-duplicate videos (build-47): re-encoded/remuxed
+        // copies have different bytes, so group by duration
+        // (max(1.5s, 2%)) + frame pHashes at 10/50/90%. No size
+        // gate — a re-encode at lower bitrate is exactly the case
+        // to catch; the duration + 2-of-3 frame match is the
+        // false-positive guard.
+        onProgress("分析相似视频", 0.8f, 0, items.size)
         val videos = items.filter { it.isVideo && it.id !in grouped && it.durationMs > 0 }
         val videoPrints = mutableListOf<Pair<MediaItem, List<Long>>>()
         videos.forEachIndexed { idx, item ->
             coroutineContext.ensureActive()
             val path = item.filePath
-            var vp = path?.let { index.get(it)?.vphash }
-            // "" is the persisted failure sentinel (no retry storm).
+            if (path != null) index.ensureRow(item)
+            var vp = path?.let {
+                index.get(it)?.takeIf { e -> e.freshFor(item.size, index.mtimeOf(item)) }?.vphash
+            }
+            // "v2:" prefix = exact-frame fingerprints. Older
+            // keyframe-snapped prints (and the "" failure
+            // sentinel from v1) are recomputed once under v2.
+            if (vp != null && !vp.startsWith("v2:")) vp = null
             if (vp == null) {
                 val prints = videoFingerprint(context, item)
-                vp = prints.joinToString(",")
+                vp = "v2:" + prints.joinToString(",")
                 if (path != null) index.updateHash(path, null, null, vp)
             }
-            if (!vp.isNullOrEmpty()) {
-                videoPrints.add(
-                    item to vp.split(",").mapNotNull { it.toLongOrNull() }
-                )
-            }
-            onProgress("分析相似视频", 0.8f + 0.2f * (idx + 1) / videos.size.coerceAtLeast(1))
+            val prints = vp.removePrefix("v2:")
+                .split(",").mapNotNull { it.toLongOrNull() }
+            if (prints.size >= 2) videoPrints.add(item to prints)
+            onProgress(
+                "分析相似视频", 0.8f + 0.2f * (idx + 1) / videos.size.coerceAtLeast(1),
+                idx + 1, videos.size
+            )
         }
         val usedVid = mutableSetOf<Long>()
         for (i in videoPrints.indices) {
@@ -135,10 +159,13 @@ object DuplicateDetector {
             for (j in i + 1 until videoPrints.size) {
                 val (b, pb) = videoPrints[j]
                 if (b.id in usedVid) continue
-                if (kotlin.math.abs(a.durationMs - b.durationMs) > 1000) continue
-                val sizeRatio = minOf(a.size, b.size).toDouble() /
-                    maxOf(a.size, b.size).coerceAtLeast(1)
-                if (sizeRatio < 0.5) continue
+                val tolerance = maxOf(
+                    1500L,
+                    (maxOf(a.durationMs, b.durationMs) * 0.02).toLong()
+                )
+                if (kotlin.math.abs(a.durationMs - b.durationMs) > tolerance) continue
+                val comparable = minOf(pa.size, pb.size)
+                if (comparable < 2) continue
                 val matches = pa.zip(pb).count { (x, y) -> Hashing.hamming(x, y) <= 8 }
                 if (matches >= 2) group.add(b)
             }
@@ -148,7 +175,7 @@ object DuplicateDetector {
             }
         }
 
-        onProgress("完成", 1f)
+        onProgress("完成", 1f, items.size, items.size)
         groups.sortedByDescending { it.reclaimableBytes }
     }
 
@@ -159,10 +186,14 @@ object DuplicateDetector {
             else r.setDataSource(context, item.uri)
             val durUs = item.durationMs * 1000
             listOf(0.1, 0.5, 0.9).mapNotNull { frac ->
-                val bmp = r.getFrameAtTime(
-                    (durUs * frac).toLong(),
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                )
+                // Exact frame first: keyframe snapping
+                // (CLOSEST_SYNC) lands on different frames for
+                // re-encodes with different GOPs and breaks the
+                // match. Fall back to the sync frame when the
+                // decoder cannot produce the exact one.
+                val tUs = (durUs * frac).toLong()
+                val bmp = r.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: r.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 bmp?.let {
                     val h = Hashing.phash(it)
                     it.recycle()

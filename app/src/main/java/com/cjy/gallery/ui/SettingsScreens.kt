@@ -1271,11 +1271,25 @@ fun DuplicatesScreen(
     val fraction = workInfo?.progress?.getFloat(
         com.cjy.gallery.data.AnalysisWorker.KEY_FRACTION, 0f
     ) ?: 0f
+    val doneCount = workInfo?.progress?.getInt(
+        com.cjy.gallery.data.AnalysisWorker.KEY_DONE, 0
+    ) ?: 0
+    val totalCount = workInfo?.progress?.getInt(
+        com.cjy.gallery.data.AnalysisWorker.KEY_TOTAL, 0
+    ) ?: 0
 
     LaunchedEffect(Unit) {
         // No cache yet (first ever open): kick a background pass.
         if (snapshot == null) {
             com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
+        }
+    }
+    // Items may finish loading after first composition; re-resolve
+    // the cached snapshot against the live list (build-47).
+    LaunchedEffect(items.size) {
+        if (groups.isEmpty()) {
+            snapshot = com.cjy.gallery.data.AnalysisCache.load(context, items)
+            groups = snapshot?.dupGroups ?: groups
         }
     }
     LaunchedEffect(workInfo?.state) {
@@ -1337,7 +1351,8 @@ fun DuplicatesScreen(
                 if (running) {
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "后台更新中${if (stage.isNotEmpty()) " · $stage" else ""}",
+                        "后台更新中${if (stage.isNotEmpty()) " · $stage" else ""}" +
+                            if (totalCount > 0) " · 已分析 $doneCount/共 $totalCount" else "",
                         color = Color(0xFF8AB4F8), fontSize = 12.sp
                     )
                 }
@@ -1350,10 +1365,20 @@ fun DuplicatesScreen(
             }
             if (groups.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        if (running) "正在后台检测重复项…" else "没有发现重复项",
-                        color = Color.Gray
-                    )
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            if (running) "正在后台分析重复项" else "没有发现重复项",
+                            color = Color.Gray
+                        )
+                        if (running && totalCount > 0) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "已分析 $doneCount/共 $totalCount" +
+                                    if (stage.isNotEmpty()) " · $stage" else "",
+                                color = Color.Gray, fontSize = 12.sp
+                            )
+                        }
+                    }
                 }
             } else {
                 Card(
@@ -1407,7 +1432,7 @@ fun DuplicatesScreen(
                                     when (group.kind) {
                                         "exact" -> "完全相同"
                                         "similar-image" -> "相似图片"
-                                        else -> "相似视频"
+                                        else -> "近似重复视频"
                                     },
                                     color = Color.Gray, fontSize = 11.sp
                                 )

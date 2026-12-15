@@ -95,9 +95,18 @@ fun CleanupScreen(
     val running = workInfo?.state == androidx.work.WorkInfo.State.RUNNING ||
         workInfo?.state == androidx.work.WorkInfo.State.ENQUEUED
     val fraction = workInfo?.progress?.getFloat(AnalysisWorker.KEY_FRACTION, 0f) ?: 0f
+    val doneCount = workInfo?.progress?.getInt(AnalysisWorker.KEY_DONE, 0) ?: 0
+    val totalCount = workInfo?.progress?.getInt(AnalysisWorker.KEY_TOTAL, 0) ?: 0
 
     LaunchedEffect(Unit) {
         if (snapshot == null) AnalysisWorker.enqueueIncremental(context)
+    }
+    // Re-resolve cached results once the library finishes loading.
+    LaunchedEffect(items.size) {
+        if (categories.isEmpty()) {
+            snapshot = AnalysisCache.load(context, items)
+            categories = snapshot?.cleanup ?: categories
+        }
     }
     LaunchedEffect(workInfo?.state) {
         if (workInfo?.state == androidx.work.WorkInfo.State.SUCCEEDED) {
@@ -204,7 +213,8 @@ fun CleanupScreen(
                 if (running) {
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "后台更新中",
+                        "后台更新中" +
+                            if (totalCount > 0) " · 已分析 $doneCount/共 $totalCount" else "",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -237,11 +247,21 @@ fun CleanupScreen(
 
                 categories.isEmpty() -> {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            if (running) "正在后台分析…" else "没有发现可清理项",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                if (running) "正在后台分析" else "没有发现可清理项",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (running && totalCount > 0) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "已分析 $doneCount/共 $totalCount",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
 
