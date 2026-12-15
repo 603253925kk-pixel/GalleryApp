@@ -83,6 +83,10 @@ data class ScannedFile(
 
 object FileScanner {
 
+    /** M16: raw download-dir walking only works with all-files access. */
+    fun hasAllFilesAccess(): Boolean =
+        android.os.Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+
     fun downloadDirs(): List<File> {
         val root = Environment.getExternalStorageDirectory()
         val candidates = listOf(
@@ -105,16 +109,39 @@ object FileScanner {
         index: IndexDb,
         onFound: suspend (List<ScannedFile>) -> Unit
     ) = withContext(Dispatchers.IO) {
+        // M16: without all-files access listFiles() silently returns
+        // nothing; bail out so the UI can guide the user to grant it.
+        if (!hasAllFilesAccess()) return@withContext
         val batch = mutableListOf<ScannedFile>()
+        // L7: the same file can be reached via several candidate dirs
+        // (Download vs Download/ subpaths) — emit it once.
+        val seenPaths = HashSet<String>()
+        // M15: IndexDb writes are collected and flushed in one short
+        // transaction per batch instead of one transaction per file.
+        val pendingPuts = mutableListOf<IndexDb.Entry>()
+        fun flushPuts() {
+            if (pendingPuts.isEmpty()) return
+            val db = index.writableDatabase
+            db.beginTransaction()
+            try {
+                pendingPuts.forEach { index.put(it) }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+                pendingPuts.clear()
+            }
+        }
         for (dir in dirs) {
-            walk(dir, index, batch) {
+            walk(dir, index, batch, seenPaths, pendingPuts) {
                 if (batch.size >= 50) {
+                    flushPuts()
                     val copy = batch.toList()
                     batch.clear()
                     onFound(copy)
                 }
             }
         }
+        flushPuts()
         if (batch.isNotEmpty()) onFound(batch.toList())
     }
 
@@ -122,6 +149,8 @@ object FileScanner {
         dir: File,
         index: IndexDb,
         batch: MutableList<ScannedFile>,
+        seenPaths: MutableSet<String>,
+        pendingPuts: MutableList<IndexDb.Entry>,
         flushCheck: suspend () -> Unit
     ) {
         coroutineContext.ensureActive()
@@ -132,15 +161,21 @@ object FileScanner {
         } ?: return
         for (child in children) {
             if (child.isDirectory) {
-                walk(child, index, batch, flushCheck)
+                walk(child, index, batch, seenPaths, pendingPuts, flushCheck)
             } else {
-                scanOne(child, index)?.let { batch.add(it) }
+                if (seenPaths.add(child.absolutePath)) {
+                    scanOne(child, index, pendingPuts)?.let { batch.add(it) }
+                }
                 flushCheck()
             }
         }
     }
 
-    private fun scanOne(file: File, index: IndexDb): ScannedFile? {
+    private fun scanOne(
+        file: File,
+        index: IndexDb,
+        pendingPuts: MutableList<IndexDb.Entry>
+    ): ScannedFile? {
         var ext = FormatSupport.extOf(file.name)
         var isVideo = ext in FormatSupport.videoExts
         var isImage = ext in FormatSupport.imageExts
@@ -186,7 +221,7 @@ object FileScanner {
             h = opts.outHeight
             if (w <= 0 && ext in setOf("tiff", "tif", "dng")) playable = false
         }
-        index.put(
+        pendingPuts.add(
             IndexDb.Entry(
                 file.absolutePath, size, mtime, isVideo, duration, w, h,
                 null, null, null, playable

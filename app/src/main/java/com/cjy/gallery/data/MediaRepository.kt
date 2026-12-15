@@ -74,7 +74,18 @@ object MediaRepository {
         }
 
     suspend fun loadMedia(context: Context, trashedOnly: Boolean = false): List<MediaItem> =
-        withContext(Dispatchers.IO) {
+        loadMediaResult(context, trashedOnly).getOrDefault(emptyList())
+
+    /** M15: Result variant so the UI can show an error/retry state. */
+    suspend fun loadMediaResult(
+        context: Context,
+        trashedOnly: Boolean = false
+    ): Result<List<MediaItem>> = withContext(Dispatchers.IO) {
+        runCatching { loadMediaInternal(context, trashedOnly) }
+    }
+
+    private fun loadMediaInternal(context: Context, trashedOnly: Boolean): List<MediaItem> {
+        run {
             val items = mutableListOf<MediaItem>()
             val selection =
                 "(${MediaStore.Files.FileColumns.MEDIA_TYPE}=${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}" +
@@ -157,6 +168,7 @@ object MediaRepository {
             }
             items.sortedByDescending { it.displayDateMs }
         }
+    }
 
     fun albumsOf(items: List<MediaItem>): List<Album> =
         items.groupBy { it.bucketId }.map { (bucketId, list) ->
@@ -204,10 +216,24 @@ object MediaRepository {
      * Move items to a relative path (album). Tries direct update first;
      * if the platform requires consent, returns a write-request PendingIntent
      * after staging the update in [pendingMove] so the caller can retry.
+     *
+     * L8: runs on IO; the staged move is tagged with a request id so only
+     * the consent result for *this* request can trigger the retry, and a
+     * cancelled consent clears it instead of firing on the next grant.
      */
-    var pendingMove: Pair<List<Uri>, String>? = null
+    data class PendingMove(val requestId: Long, val uris: List<Uri>, val path: String)
 
-    fun moveToAlbum(context: Context, uris: List<Uri>, relativePath: String): PendingIntent? {
+    @Volatile
+    var pendingMove: PendingMove? = null
+        private set
+
+    private val moveSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    suspend fun moveToAlbum(
+        context: Context,
+        uris: List<Uri>,
+        relativePath: String
+    ): PendingIntent? = withContext(Dispatchers.IO) {
         val values = ContentValues().apply {
             put(MediaStore.Files.FileColumns.RELATIVE_PATH, relativePath)
         }
@@ -220,38 +246,72 @@ object MediaRepository {
                 needsConsent = true
             }
         }
-        if (!needsConsent) return null
+        if (!needsConsent) return@withContext null
         if (Build.VERSION.SDK_INT >= 30) {
-            pendingMove = uris to relativePath
-            return MediaStore.createWriteRequest(context.contentResolver, uris)
-        }
-        return null
+            pendingMove = PendingMove(moveSeq.incrementAndGet(), uris, relativePath)
+            MediaStore.createWriteRequest(context.contentResolver, uris)
+        } else null
     }
 
-    fun retryPendingMove(context: Context) {
-        val (uris, path) = pendingMove ?: return
+    /** Retry only if [requestId] is the staged move's id (consent approved). */
+    suspend fun retryPendingMove(context: Context, requestId: Long) {
+        val staged = pendingMove ?: return
+        if (staged.requestId != requestId) return
         pendingMove = null
-        val values = ContentValues().apply {
-            put(MediaStore.Files.FileColumns.RELATIVE_PATH, path)
+        withContext(Dispatchers.IO) {
+            val values = ContentValues().apply {
+                put(MediaStore.Files.FileColumns.RELATIVE_PATH, staged.path)
+            }
+            staged.uris.forEach {
+                runCatching { context.contentResolver.update(it, values, null, null) }
+            }
         }
-        uris.forEach { runCatching { context.contentResolver.update(it, values, null, null) } }
+    }
+
+    /** Consent cancelled/denied: drop the staged move for [requestId]. */
+    fun clearPendingMove(requestId: Long) {
+        if (pendingMove?.requestId == requestId) pendingMove = null
     }
 
     fun canManageMedia(context: Context): Boolean =
         Build.VERSION.SDK_INT >= 31 && MediaStore.canManageMedia(context)
+
+    /**
+     * L7: 64-bit FNV-1a hash → stable negative synthetic id. A 32-bit
+     * hashCode collides often enough to crash LazyGrid duplicate keys.
+     */
+    private fun stableNegativeId(key: String): Long {
+        var h = -3750763034362895579L // FNV-1a 64 offset basis
+        for (c in key) {
+            h = h xor c.code.toLong()
+            h *= 1099511628211L // FNV prime
+        }
+        val positive = h and Long.MAX_VALUE
+        return if (positive == 0L) -1L else -positive
+    }
+
+    /** Dedupe signature: catches the same file when DATA path is null. */
+    private fun signature(name: String, size: Long, mtimeSec: Long): String =
+        "${name.lowercase()}|$size|$mtimeSec"
+
+    private fun signatureOf(item: MediaItem): String =
+        signature(item.name, item.sizeBytes, item.dateAddedSec)
+
+    private fun signatureOf(s: ScannedFile): String =
+        signature(s.name, s.size, s.mtime / 1000)
 
     /** Converts a folder-scanned file into a MediaItem (negative synthetic id). */
     fun scannedToItem(s: ScannedFile): MediaItem {
         val path = s.file?.absolutePath ?: s.uri.toString()
         val parentName = s.file?.parentFile?.name ?: "下载文件夹"
         return MediaItem(
-            id = -(path.hashCode().toLong() and 0x7fffffffL) - 1,
+            id = stableNegativeId("file:$path"),
             uri = s.uri,
             name = s.name,
             isVideo = s.isVideo,
             dateTakenMs = s.mtime,
             dateAddedSec = s.mtime / 1000,
-            bucketId = -(parentName.hashCode().toLong() and 0x7fffffffL) - 1,
+            bucketId = stableNegativeId("bucket:$parentName"),
             bucketName = parentName,
             relativePath = s.file?.parentFile?.absolutePath ?: "",
             durationMs = s.durationMs,
@@ -266,16 +326,59 @@ object MediaRepository {
         )
     }
 
-    /** Merges MediaStore items with scanned items, deduping by file path. */
+    /**
+     * Merges MediaStore items with scanned items (L7: dedupe by path AND by
+     * name+size+mtime signature, because scoped storage often leaves the
+     * DATA column null so path-only dedupe lets the same file in twice).
+     */
     fun mergeScanned(
         mediaStoreItems: List<MediaItem>,
         scanned: List<ScannedFile>
+    ): List<MediaItem> = mergeScannedBatch(mediaStoreItems, scanned)
+
+    /**
+     * M15: incremental merge — dedupes only the incoming batch against the
+     * current list and binary-inserts survivors into the already-sorted
+     * list, instead of re-sorting the whole library every 50 files.
+     */
+    fun mergeScannedBatch(
+        current: List<MediaItem>,
+        batch: List<ScannedFile>
     ): List<MediaItem> {
-        val knownPaths = mediaStoreItems.mapNotNull { it.filePath }.toSet()
-        val extra = scanned
-            .filter { s -> s.file == null || s.file.absolutePath !in knownPaths }
-            .map { scannedToItem(it) }
-        return (mediaStoreItems + extra).sortedByDescending { it.displayDateMs }
+        if (batch.isEmpty()) return current
+        val knownPaths = current.mapNotNull { it.filePath }.toHashSet()
+        val knownSigs = current.mapTo(HashSet()) { signatureOf(it) }
+        val usedIds = current.mapTo(HashSet()) { it.id }
+        val out = current.toMutableList()
+        val seenInBatch = HashSet<String>()
+        for (s in batch) {
+            val path = s.file?.absolutePath
+            if (path != null && path in knownPaths) continue
+            val sig = signatureOf(s)
+            if (sig in knownSigs) continue
+            val dedupeKey = path ?: sig
+            if (!seenInBatch.add(dedupeKey)) continue
+            var item = scannedToItem(s)
+            // Collision-safe ids: rehash with the signature until unique so
+            // LazyGrid keys can never repeat (L7).
+            var salt = 0
+            while (item.id in usedIds) {
+                salt++
+                item = item.copy(id = stableNegativeId("file:${path ?: sig}#$salt"))
+            }
+            usedIds += item.id
+            if (path != null) knownPaths += path
+            knownSigs += sig
+            // Binary insertion into the date-descending list.
+            var lo = 0
+            var hi = out.size
+            while (lo < hi) {
+                val mid = (lo + hi) / 2
+                if (out[mid].displayDateMs > item.displayDateMs) lo = mid + 1 else hi = mid
+            }
+            out.add(lo, item)
+        }
+        return out
     }
 }
 

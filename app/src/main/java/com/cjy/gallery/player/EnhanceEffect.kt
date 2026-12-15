@@ -9,15 +9,21 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
+import kotlin.math.roundToInt
 
 /**
  * Realtime playback enhancement ("AI增强").
  *
- * Pipeline (all on-device, single GL pass after Media3's Presentation
- * upscale): edge-aware bilateral smoothing (denoise + deblock on flat
- * areas), unsharp masking, vibrance/saturation + gentle S-curve, and an
- * Anime4K-style mode (line darkening via Sobel edge detection, stronger
- * flattening, edge crispness) for animation.
+ * Pipeline (all on-device): the enhance shader runs at SOURCE resolution
+ * (edge-aware bilateral smoothing for denoise/deblock, unsharp masking,
+ * vibrance + gentle S-curve, Anime4K-style line darkening), and Media3's
+ * Presentation upscale runs AFTER it, so the 9-tap shader never burns GPU
+ * on upscaled pixels.
+ *
+ * HDR content (HDR10/HLG/Dolby Vision) is skipped by the player (see
+ * VideoPlayer); as a second line of defense the shader also has an
+ * HDR-safe branch (no Rec.601 clamp, no S-curve, no saturation boost)
+ * selected when Media3 reports an HDR pipeline.
  *
  * The structure deliberately separates the shader stage so a learned
  * super-resolution stage (FSRCNN/ESPCN-class weights) can replace the
@@ -44,6 +50,16 @@ class EnhanceParams {
     @Volatile var split = -1f
     /** Long-press compare: show the (upscaled) original full-frame. */
     @Volatile var showOriginal = false
+    /**
+     * Visible video rect inside the effect output frame, in normalized
+     * x coordinates: the video occupies [splitVideoLeft,
+     * splitVideoLeft + splitVideoWidth]. Presentation SCALE_TO_FIT pads
+     * the output frame with letterbox bars; the split-compare line is
+     * specified against the visible video, so the shader converts frame
+     * x to video x with these before comparing against [split].
+     */
+    @Volatile var splitVideoLeft = 0f
+    @Volatile var splitVideoWidth = 1f
 
     fun applyMode(mode: EnhanceMode) {
         when (mode) {
@@ -77,7 +93,7 @@ class EnhanceEffect(private val params: EnhanceParams) : GlEffect {
 
 @UnstableApi
 private class EnhanceShaderProgram(
-    useHdr: Boolean,
+    private val useHdr: Boolean,
     private val params: EnhanceParams
 ) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity= */ 1) {
 
@@ -102,6 +118,11 @@ private class EnhanceShaderProgram(
         glProgram.setFloatUniform("uContrast", params.contrast)
         glProgram.setFloatUniform("uAnime", params.anime)
         glProgram.setFloatUniform("uSplit", params.split)
+        glProgram.setFloatUniform("uVideoLeft", params.splitVideoLeft)
+        glProgram.setFloatUniform(
+            "uVideoWidth", params.splitVideoWidth.coerceAtLeast(0.01f)
+        )
+        glProgram.setFloatUniform("uHdr", if (useHdr) 1f else 0f)
         glProgram.setFloatUniform(
             "uShowOriginal", if (params.showOriginal) 1f else 0f
         )
@@ -133,7 +154,7 @@ private class EnhanceShaderProgram(
         """
 
         private const val FRAGMENT_SHADER = """
-            precision mediump float;
+            precision highp float;
             uniform sampler2D uTexSampler;
             uniform vec2 uTexelSize;
             uniform float uSharpen;
@@ -143,19 +164,28 @@ private class EnhanceShaderProgram(
             uniform float uContrast;
             uniform float uAnime;
             uniform float uSplit;
+            uniform float uVideoLeft;
+            uniform float uVideoWidth;
+            uniform float uHdr;
             uniform float uShowOriginal;
             varying vec2 vTexCoords;
 
             vec3 sampleAt(vec2 uv) { return texture2D(uTexSampler, uv).rgb; }
-            float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+            // Rec.709 luma (HD/UHD content); Rec.601 weights skew greens.
+            float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
             void main() {
               vec2 uv = vTexCoords;
               vec3 c = sampleAt(uv);
               if (uShowOriginal > 0.5) { gl_FragColor = vec4(c, 1.0); return; }
-              if (uSplit >= 0.0 && uv.x < uSplit) {
-                gl_FragColor = vec4(c, 1.0);
-                return;
+              if (uSplit >= 0.0) {
+                // Split position is relative to the visible video rect,
+                // not the (possibly letterboxed) effect frame.
+                float videoX = (uv.x - uVideoLeft) / uVideoWidth;
+                if (videoX < uSplit) {
+                  gl_FragColor = vec4(c, 1.0);
+                  return;
+                }
               }
 
               vec2 t = uTexelSize;
@@ -203,13 +233,27 @@ private class EnhanceShaderProgram(
               outColor = mix(outColor, outColor * (1.0 - 0.45 * edge), uAnime);
               outColor += detail * uAnime * edge * 0.6;
 
-              // Color: vibrance (boost muted colors more) + saturation.
+              if (uHdr > 0.5) {
+                // HDR-safe path: sharpen/denoise only. No saturation
+                // boost, no S-curve, no [0,1] clamp — those would crush
+                // PQ/HLG highlights and shift colors.
+                gl_FragColor = vec4(outColor, 1.0);
+                return;
+              }
+
+              // Clamp sharpening overshoot BEFORE the S-curve so the
+              // curve never sees out-of-range values (which inverted
+              // halos on hard edges).
+              outColor = clamp(outColor, 0.0, 1.0);
+
+              // Color: vibrance — saturation applied exactly once, with
+              // muted colors boosted more than already-saturated ones.
               float l0 = luma(outColor);
               float sat0 = max(max(outColor.r, outColor.g), outColor.b)
                          - min(min(outColor.r, outColor.g), outColor.b);
-              float vib = 1.0 + (uSaturation - 1.0) * (1.0 - sat0);
-              outColor = mix(vec3(l0), outColor, uSaturation * vib);
-              // Gentle S-curve contrast.
+              float satFactor = 1.0 + (uSaturation - 1.0) * (1.0 - sat0);
+              outColor = mix(vec3(l0), outColor, satFactor);
+              // Gentle S-curve contrast (input already clamped to [0,1]).
               outColor = mix(outColor, outColor * outColor * (3.0 - 2.0 * outColor), uContrast);
 
               gl_FragColor = vec4(clamp(outColor, 0.0, 1.0), 1.0);
@@ -223,12 +267,43 @@ private class EnhanceShaderProgram(
  * capped at 1440p height (and 2560 width). Returns null when no upscale
  * applies (source already >=1440p or unknown) — sharpen-only then.
  */
-fun enhanceOutputSize(srcWidth: Int, srcHeight: Int): Pair<Int, Int>? {
+fun enhanceOutputSize(srcWidth: Int, srcHeight: Int): Pair<Int, Int>? =
+    enhanceOutputSize(srcWidth, srcHeight, 0, 1f, 0, 0)
+
+/**
+ * Full form: accounts for rotation and pixel aspect ratio (the output
+ * frame is in display orientation) and caps the output by the actual
+ * PlayerView size when known ([maxWidth]/[maxHeight] <= 0 means the
+ * default 2560x1440 caps), so a small outer screen never pays for a
+ * 1440p upscale it cannot show.
+ */
+fun enhanceOutputSize(
+    srcWidth: Int,
+    srcHeight: Int,
+    rotationDegrees: Int,
+    pixelWidthHeightRatio: Float,
+    maxWidth: Int,
+    maxHeight: Int
+): Pair<Int, Int>? {
     if (srcWidth <= 0 || srcHeight <= 0) return null
-    if (srcHeight >= 1440) return null
-    val scale = minOf(2f, 1440f / srcHeight, 2560f / srcWidth)
+    val par = if (pixelWidthHeightRatio > 0f) pixelWidthHeightRatio else 1f
+    // Display dimensions: PAR stretches width, 90/270 rotation swaps axes.
+    var dispW = srcWidth * par
+    var dispH = srcHeight.toFloat()
+    val rot = ((rotationDegrees % 360) + 360) % 360
+    if (rot == 90 || rot == 270) {
+        val tmp = dispW
+        dispW = dispH
+        dispH = tmp
+    }
+    if (dispW <= 0f || dispH <= 0f) return null
+    val capW = minOf(if (maxWidth > 0) maxWidth else 2560, 2560).toFloat()
+    val capH = minOf(if (maxHeight > 0) maxHeight else 1440, 1440).toFloat()
+    if (dispH >= capH || dispW >= capW) return null
+    val scale = minOf(2f, capH / dispH, capW / dispW)
     if (scale <= 1.05f) return null
-    val w = (srcWidth * scale).toInt() / 2 * 2
-    val h = (srcHeight * scale).toInt() / 2 * 2
+    val w = (dispW * scale).roundToInt() / 2 * 2
+    val h = (dispH * scale).roundToInt() / 2 * 2
+    if (w <= 0 || h <= 0) return null
     return w to h
 }

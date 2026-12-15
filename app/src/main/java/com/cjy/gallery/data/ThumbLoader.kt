@@ -86,6 +86,7 @@ object ThumbLoader {
                 FileOutputStream(disk).use {
                     scaled.compress(Bitmap.CompressFormat.JPEG, 80, it)
                 }
+                pruneDiskCache(context)
             }
             return scaled
         }
@@ -145,10 +146,24 @@ object ThumbLoader {
         }
     }
 
-    /** Warm the cache for a batch (e.g. first screen after load). */
+    /** Keep the disk cache bounded (~200MB, oldest evicted first). */
+    private fun pruneDiskCache(context: Context) {
+        val dir = File(context.cacheDir, "thumbs")
+        val files = dir.listFiles() ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= 200L * 1024 * 1024) return
+        for (f in files.sortedBy { it.lastModified() }) {
+            if (total <= 200L * 1024 * 1024) break
+            total -= f.length()
+            f.delete()
+        }
+    }
+
+    /** Warm the cache for a batch (e.g. first screen after load), in parallel. */
     fun prefetch(context: Context, items: List<MediaItem>) {
         scope.async {
-            items.take(60).forEach { load(context, it) }
+            items.take(60).map { async { load(context, it) } }
+                .forEach { it.await() }
         }
     }
 }

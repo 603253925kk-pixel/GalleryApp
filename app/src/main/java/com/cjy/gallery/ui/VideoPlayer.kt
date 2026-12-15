@@ -67,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.State
@@ -80,6 +81,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,10 +101,15 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 fun formatTime(ms: Long): String {
@@ -176,35 +183,70 @@ fun VideoPlayer(
             }
     }
 
-    var isPlaying by remember { mutableStateOf(autoPlay) }
-    var playerError by remember { mutableStateOf<String?>(null) }
-    var durationMs by remember { mutableLongStateOf(0L) }
+    // All per-video state is keyed by uri so switching videos in the same
+    // composition slot never leaks duration/frames/downgrade state (M5).
+    var isPlaying by remember(uri) { mutableStateOf(autoPlay) }
+    var playerError by remember(uri) { mutableStateOf<String?>(null) }
+    var durationMs by remember(uri) { mutableLongStateOf(0L) }
     // Playback position lives in a stable holder updated every display
     // frame. Only leaf readers (strip offset, time pill, subtitle cue via
     // derivedStateOf) subscribe to it, so the chrome does not recompose
     // per frame.
-    val positionState = remember { mutableLongStateOf(0L) }
+    val positionState = remember(uri) { mutableLongStateOf(0L) }
     var muted by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(1f) }
     var looping by remember { mutableStateOf(false) }
-    var showTrim by remember { mutableStateOf(false) }
+    var showTrim by remember(uri) { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
 
     // ---- AI enhancement (realtime GL pipeline) ----
     val enhanceParams = remember { com.cjy.gallery.player.EnhanceParams() }
+    // Single reused GlEffect instance (M1): a fresh EnhanceEffect per
+    // apply forced Media3 to rebuild the whole GL pipeline.
+    val enhanceEffect = remember {
+        com.cjy.gallery.player.EnhanceEffect(enhanceParams)
+    }
     var enhanceMode by remember {
         mutableStateOf(com.cjy.gallery.data.GalleryPrefs.enhanceMode(context))
     }
     var showEnhancePanel by remember { mutableStateOf(false) }
     var splitCompare by remember { mutableStateOf(false) }
     var splitPos by remember { mutableFloatStateOf(0.5f) }
-    var videoW by remember { mutableIntStateOf(0) }
-    var videoH by remember { mutableIntStateOf(0) }
-    var outputW by remember { mutableIntStateOf(0) }
-    var outputH by remember { mutableIntStateOf(0) }
+    var videoW by remember(uri) { mutableIntStateOf(0) }
+    var videoH by remember(uri) { mutableIntStateOf(0) }
+    var videoRotation by remember(uri) { mutableIntStateOf(0) }
+    var videoPar by remember(uri) { mutableFloatStateOf(1f) }
+    var isHdr by remember(uri) { mutableStateOf(false) }
+    var outputW by remember(uri) { mutableIntStateOf(0) }
+    var outputH by remember(uri) { mutableIntStateOf(0) }
     // Performance guard: 0 = full, 1 = sharpen-only (no upscale), 2 = off.
-    var downgradeLevel by remember { mutableIntStateOf(0) }
+    var downgradeLevel by remember(uri) { mutableIntStateOf(0) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    // Signature of the last applied effect list; identical re-applies are
+    // skipped so the GL pipeline is not rebuilt (M1 black flash).
+    var lastEffectKey by remember(uri) { mutableStateOf<String?>(null) }
+    // Frame-drop guard bookkeeping (H2). All written on the main thread
+    // (player listener callbacks + tickers) except the dropped-frame
+    // counter, which the analytics callback increments atomically.
+    var playbackStartMs by remember(uri) { mutableLongStateOf(0L) }
+    var lastSeekMs by remember(uri) { mutableLongStateOf(0L) }
+    var thermalStatus by remember(uri) { mutableIntStateOf(0) }
+    var extractionCount by remember(uri) { mutableIntStateOf(0) }
+    val droppedCounter = remember(uri) {
+        java.util.concurrent.atomic.AtomicInteger(0)
+    }
+
+    fun detectHdr(): Boolean {
+        val format = player.videoFormat ?: return false
+        val transfer = format.colorInfo?.colorTransfer
+        if (transfer == androidx.media3.common.C.COLOR_TRANSFER_ST2084 ||
+            transfer == androidx.media3.common.C.COLOR_TRANSFER_HLG
+        ) return true
+        val mime = format.sampleMimeType ?: format.codecs ?: ""
+        return mime.contains("dolby-vision", ignoreCase = true) ||
+            mime.contains("dvhe", ignoreCase = true) ||
+            mime.contains("dvh1", ignoreCase = true)
+    }
 
     fun applyEnhance() {
         val mode = if (downgradeLevel >= 2) {
@@ -215,27 +257,73 @@ fun VideoPlayer(
             if (splitCompare && mode != com.cjy.gallery.player.EnhanceMode.OFF) {
                 splitPos
             } else -1f
-        if (mode == com.cjy.gallery.player.EnhanceMode.OFF) {
-            player.setVideoEffects(emptyList())
+        // HDR: skip enhancement entirely so the SDR shader can never
+        // crush PQ/HLG highlights (M3). The shader also has an HDR-safe
+        // branch as a second line of defense.
+        if (mode == com.cjy.gallery.player.EnhanceMode.OFF || isHdr) {
+            val key = if (isHdr) "HDR_SKIP" else "OFF"
+            if (lastEffectKey != key) {
+                lastEffectKey = key
+                player.setVideoEffects(emptyList())
+            }
             outputW = videoW
             outputH = videoH
+            enhanceParams.splitVideoLeft = 0f
+            enhanceParams.splitVideoWidth = 1f
             return
         }
-        val effects = mutableListOf<androidx.media3.common.Effect>()
+        // Wait for the first non-zero video size before touching the GL
+        // pipeline (M1): applying at size 0 and again at first size
+        // rebuilt the pipeline twice and flashed black at start.
+        if (videoW <= 0 || videoH <= 0) return
+        val viewW = playerViewRef?.width ?: 0
+        val viewH = playerViewRef?.height ?: 0
         val out = if (downgradeLevel >= 1) null
-        else com.cjy.gallery.player.enhanceOutputSize(videoW, videoH)
+        else com.cjy.gallery.player.enhanceOutputSize(
+            videoW, videoH, videoRotation, videoPar, viewW, viewH
+        )
+        // Split-compare geometry (L17): Presentation SCALE_TO_FIT may pad
+        // the output frame; express the visible video rect so the shader
+        // can place the split line on the video, not the padded frame.
+        if (out != null) {
+            val par = if (videoPar > 0f) videoPar else 1f
+            var dispW = videoW * par
+            var dispH = videoH.toFloat()
+            val rot = ((videoRotation % 360) + 360) % 360
+            if (rot == 90 || rot == 270) {
+                val tmp = dispW; dispW = dispH; dispH = tmp
+            }
+            val videoAspect = dispW / dispH.coerceAtLeast(1f)
+            val outAspect = out.first.toFloat() / out.second.coerceAtLeast(1)
+            if (outAspect > videoAspect) {
+                val widthRatio = videoAspect / outAspect
+                enhanceParams.splitVideoLeft = (1f - widthRatio) / 2f
+                enhanceParams.splitVideoWidth = widthRatio
+            } else {
+                enhanceParams.splitVideoLeft = 0f
+                enhanceParams.splitVideoWidth = 1f
+            }
+            outputW = out.first
+            outputH = out.second
+        } else {
+            enhanceParams.splitVideoLeft = 0f
+            enhanceParams.splitVideoWidth = 1f
+            outputW = videoW
+            outputH = videoH
+        }
+        val key = "$mode|$downgradeLevel|${out?.first}x${out?.second}"
+        if (lastEffectKey == key) return
+        lastEffectKey = key
+        val effects = mutableListOf<androidx.media3.common.Effect>()
+        // Shader first at source resolution, Presentation upscale last
+        // (M2): the 9-tap shader must not run on upscaled pixels.
+        effects += enhanceEffect
         if (out != null) {
             effects += androidx.media3.effect.Presentation.createForWidthAndHeight(
                 out.first, out.second,
                 androidx.media3.effect.Presentation.LAYOUT_SCALE_TO_FIT
             )
-            outputW = out.first
-            outputH = out.second
-        } else {
-            outputW = videoW
-            outputH = videoH
         }
-        effects += com.cjy.gallery.player.EnhanceEffect(enhanceParams)
         player.setVideoEffects(effects)
     }
 
@@ -258,35 +346,46 @@ fun VideoPlayer(
             android.widget.Toast.LENGTH_SHORT
         ).show()
     }
-    var trimRange by remember { mutableStateOf(0f..1f) }
-    var trimming by remember { mutableStateOf(false) }
-    var trimProgress by remember { mutableFloatStateOf(0f) }
+
+    fun upgradeEnhance() {
+        if (downgradeLevel <= 0) return
+        downgradeLevel--
+        applyEnhance()
+        android.widget.Toast.makeText(
+            context,
+            if (downgradeLevel == 0) "AI增强已恢复全开（播放流畅）"
+            else "AI增强已升档（播放流畅）",
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+    }
+    var trimRange by remember(uri) { mutableStateOf(0f..1f) }
+    var trimming by remember(uri) { mutableStateOf(false) }
+    var trimProgress by remember(uri) { mutableFloatStateOf(0f) }
 
     // Scrub state
-    var scrubbing by remember { mutableStateOf(false) }
-    var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
+    var scrubbing by remember(uri) { mutableStateOf(false) }
+    var wasPlayingBeforeScrub by remember(uri) { mutableStateOf(false) }
 
     // ---- Subtitle state ----
-    var subtitleTracks by remember {
+    var subtitleTracks by remember(uri) {
         mutableStateOf<List<Pair<String, List<com.cjy.gallery.subtitle.SubtitleCue>>>>(emptyList())
     }
-    var activeTrack by remember { mutableIntStateOf(-1) } // -1 = off
+    var activeTrack by remember(uri) { mutableIntStateOf(-1) } // -1 = off
     var subtitleMode by remember {
         mutableStateOf(com.cjy.gallery.subtitle.SubtitleTranslator.subtitleMode(context))
     }
-    var generating by remember { mutableStateOf(false) }
-    var genStage by remember { mutableStateOf("") }
-    var genFraction by remember { mutableFloatStateOf(0f) }
-    var genJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var showTrackMenu by remember { mutableStateOf(false) }
-    var subtitleError by remember { mutableStateOf<String?>(null) }
+    var generating by remember(uri) { mutableStateOf(false) }
+    var genStage by remember(uri) { mutableStateOf("") }
+    var genFraction by remember(uri) { mutableFloatStateOf(0f) }
+    var genJob by remember(uri) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var showTrackMenu by remember(uri) { mutableStateOf(false) }
+    var subtitleError by remember(uri) { mutableStateOf<String?>(null) }
     val subPrefs = remember {
         context.getSharedPreferences("subtitle_settings", android.content.Context.MODE_PRIVATE)
     }
     val subFontSize = subPrefs.getFloat("font_size", 18f)
     val subBgAlpha = subPrefs.getFloat("bg_alpha", 0.55f)
     val subBottomDp = subPrefs.getFloat("bottom_dp", 110f)
-
     val subtitlePicker = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
     ) { picked ->
@@ -398,6 +497,23 @@ fun VideoPlayer(
                 if (state == Player.STATE_READY) {
                     playerError = null
                     durationMs = player.duration.coerceAtLeast(0)
+                    if (playbackStartMs == 0L) {
+                        playbackStartMs = System.currentTimeMillis()
+                    }
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                // Seek flushes drop frames; the drop guard ignores the
+                // 2s after any seek (H2).
+                if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                ) {
+                    lastSeekMs = System.currentTimeMillis()
                 }
             }
 
@@ -417,45 +533,99 @@ fun VideoPlayer(
         }
     }
 
-    // AI enhancement wiring: track source size, apply effects, and watch
-    // dropped frames / thermals for the automatic downgrade guard.
+    // AI enhancement wiring: track source size/rotation/HDR, apply
+    // effects once the size is known, and count dropped frames for the
+    // guard ticker below. No applyEnhance() at setup time (M1): the
+    // first non-zero video size triggers the single initial apply.
     DisposableEffect(player) {
         val sizeListener = object : Player.Listener {
             override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
                 if (size.width > 0 && size.height > 0) {
                     videoW = size.width
                     videoH = size.height
+                    videoRotation = size.unappliedRotationDegrees
+                    videoPar = size.pixelWidthHeightRatio
+                    isHdr = detectHdr()
                     applyEnhance()
                 }
             }
         }
-        var droppedWindow = 0
-        var windowStartMs = System.currentTimeMillis()
         val analytics = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
             override fun onDroppedVideoFrames(
                 eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
                 droppedFrames: Int,
                 elapsedMs: Long
             ) {
-                val now = System.currentTimeMillis()
-                if (now - windowStartMs > 5_000) {
-                    droppedWindow = 0
-                    windowStartMs = now
-                }
-                droppedWindow += droppedFrames
-                if (droppedWindow > 30) {
-                    droppedWindow = 0
-                    windowStartMs = now
-                    downgradeEnhance("播放掉帧")
+                // Only accumulate here; the 5s ticker evaluates windows
+                // (so clean windows are observed too, H2).
+                droppedCounter.addAndGet(droppedFrames)
+            }
+
+            override fun onVideoInputFormatChanged(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format
+            ) {
+                val hdr = detectHdr()
+                if (hdr != isHdr) {
+                    isHdr = hdr
+                    applyEnhance()
                 }
             }
         }
         player.addListener(sizeListener)
         player.addAnalyticsListener(analytics)
-        applyEnhance()
         onDispose {
             player.removeListener(sizeListener)
             player.removeAnalyticsListener(analytics)
+        }
+    }
+
+    // Frame-drop guard (H2): 5s windows, but a window only counts when
+    // playback is past the 10s start grace, no seek in the last 2s, no
+    // filmstrip/fine extraction running, and not scrubbing. Three
+    // consecutive bad windows downgrade one level; 30s of clean playback
+    // steps back up one level (unless thermally throttled).
+    LaunchedEffect(player, uri) {
+        var consecutiveBad = 0
+        var cleanMs = 0L
+        while (true) {
+            kotlinx.coroutines.delay(5_000)
+            val drops = droppedCounter.getAndSet(0)
+            if (enhanceMode == com.cjy.gallery.player.EnhanceMode.OFF ||
+                isHdr || !player.isPlaying
+            ) {
+                consecutiveBad = 0
+                cleanMs = 0
+                continue
+            }
+            val now = System.currentTimeMillis()
+            val suppressed = playbackStartMs == 0L ||
+                now - playbackStartMs < 10_000 ||
+                now - lastSeekMs < 2_000 ||
+                extractionCount > 0 ||
+                scrubbing
+            if (suppressed) {
+                consecutiveBad = 0
+                cleanMs = 0
+                continue
+            }
+            if (drops > 30) {
+                consecutiveBad++
+                cleanMs = 0
+                if (consecutiveBad >= 3) {
+                    consecutiveBad = 0
+                    downgradeEnhance("播放掉帧")
+                }
+            } else {
+                consecutiveBad = 0
+                cleanMs += 5_000
+                val thermallyBlocked = android.os.Build.VERSION.SDK_INT >= 29 &&
+                    thermalStatus >= android.os.PowerManager.THERMAL_STATUS_SEVERE
+                if (cleanMs >= 30_000 && downgradeLevel > 0 && !thermallyBlocked) {
+                    cleanMs = 0
+                    upgradeEnhance()
+                }
+            }
         }
     }
 
@@ -468,8 +638,10 @@ fun VideoPlayer(
             ) splitPos else -1f
     }
 
-    // Thermal guard: checked a few times per second from the frame loop
-    // cadence via a slow ticker (not per frame).
+    // Thermal guard: CRITICAL disables enhancement immediately (no
+    // consecutive-window requirement); SEVERE drops to sharpen-only.
+    // Recovery is left to the drop guard's clean-playback step-up, which
+    // stays blocked while thermal status is SEVERE or worse.
     LaunchedEffect(player) {
         val pm = context.getSystemService(android.content.Context.POWER_SERVICE)
             as android.os.PowerManager
@@ -477,10 +649,18 @@ fun VideoPlayer(
             kotlinx.coroutines.delay(3_000)
             if (android.os.Build.VERSION.SDK_INT >= 29) {
                 val status = pm.currentThermalStatus
+                thermalStatus = status
                 if (status >= android.os.PowerManager.THERMAL_STATUS_CRITICAL) {
-                    if (downgradeLevel < 2) {
-                        downgradeLevel = 1
-                        downgradeEnhance("设备发热")
+                    if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF &&
+                        downgradeLevel < 2
+                    ) {
+                        downgradeLevel = 2
+                        applyEnhance()
+                        android.widget.Toast.makeText(
+                            context,
+                            "AI增强已自动关闭（设备发热）",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                     }
                 } else if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
                     if (downgradeLevel < 1) downgradeEnhance("设备发热")
@@ -507,46 +687,130 @@ fun VideoPlayer(
         }
     }
 
-    // Samsung-style filmstrip: extract frames progressively (disk-cached)
-    var filmFrames by remember { mutableStateOf<List<Bitmap?>>(emptyList()) }
-    var scrubTimeMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(durationMs, uri) {
-        if (durationMs > 0) {
-            loadFilmstrip(context, uri, headers, cacheKey, durationMs) { frames ->
-                filmFrames = frames
+    // Samsung-style filmstrip: extract frames progressively (disk-cached).
+    // Keyed by uri only (L4): duration micro-updates from ExoPlayer must
+    // not restart extraction and flash the strip; the effect waits for
+    // the first positive duration instead.
+    var filmFrames by remember(uri) { mutableStateOf<List<Bitmap?>>(emptyList()) }
+    var scrubTimeMs by remember(uri) { mutableLongStateOf(0L) }
+    var filmGen by remember(uri) { mutableIntStateOf(0) }
+    LaunchedEffect(uri) {
+        val dur = snapshotFlow { durationMs }.first { it > 0 }
+        val gen = ++filmGen
+        extractionCount++
+        try {
+            loadFilmstrip(context, uri, headers, cacheKey, dur) { frames ->
+                if (gen == filmGen) filmFrames = frames
             }
+        } finally {
+            extractionCount--
         }
     }
 
     // Fine frames: 1s-spaced extraction in a ±30s window around the
-    // playhead, so long videos (coarse strip = ~10s/cell) still scrub
-    // with per-second preview precision. Window reloads when the
-    // playhead crosses into a new 15s bucket.
-    var fineFrames by remember { mutableStateOf<Map<Int, Bitmap>>(emptyMap()) }
-    val fineBucket by remember {
-        derivedStateOf {
-            ((if (scrubbing) scrubTimeMs else positionState.longValue) / 15_000L).toInt()
+    // scrub position, extracted ONLY while scrubbing (H3) — normal
+    // playback must not continuously burn decoder/CPU on previews.
+    // Jobs are serialized (cancel+join previous) and generation-guarded
+    // so a stale job can never overwrite newer frames. Memory is capped
+    // by a 32MB byte budget over a ±30s window; evicted bitmaps are
+    // recycled (H4).
+    var fineFrames by remember(uri) { mutableStateOf<Map<Int, Bitmap>>(emptyMap()) }
+    var fineJob by remember(uri) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var fineGen by remember(uri) { mutableIntStateOf(0) }
+    val fineBucket by remember(uri) {
+        derivedStateOf { (scrubTimeMs / 15_000L).toInt() }
+    }
+
+    fun mergeFine(loaded: Map<Int, Bitmap>, centerMs: Long) {
+        if (loaded.isEmpty()) return
+        val centerSec = (centerMs / 1000).toInt()
+        val merged = LinkedHashMap<Int, Bitmap>()
+        merged.putAll(fineFrames)
+        merged.putAll(loaded)
+        val evicted = mutableListOf<Bitmap>()
+        // Window cap: keep ±30s around the scrub center.
+        val outOfWindow = merged.keys.filter { abs(it - centerSec) > 30 }
+        outOfWindow.forEach { sec -> merged.remove(sec)?.let { evicted += it } }
+        // Byte-budget cap (~32MB): evict farthest-from-center first.
+        fun bytesOf(b: Bitmap): Long =
+            runCatching { b.allocationByteCount.toLong() }
+                .getOrElse { b.byteCount.toLong() }
+        var totalBytes = merged.values.sumOf { bytesOf(it) }
+        if (totalBytes > 32L * 1024 * 1024) {
+            val byDistance = merged.keys.sortedByDescending { abs(it - centerSec) }
+            for (sec in byDistance) {
+                if (totalBytes <= 32L * 1024 * 1024) break
+                val bmp = merged.remove(sec) ?: continue
+                totalBytes -= bytesOf(bmp)
+                evicted += bmp
+            }
+        }
+        val newMap = merged.toMap()
+        fineFrames = newMap
+        val kept = newMap.values.toSet()
+        val currentSec = (scrubTimeMs / 1000).toInt()
+        evicted.forEach { bmp ->
+            if (bmp !in kept && !bmp.isRecycled) {
+                // Never recycle the frame the preview may still show.
+                val stillShown = fineFrames[currentSec] === bmp
+                if (!stillShown) bmp.recycle()
+            }
         }
     }
-    LaunchedEffect(fineBucket, durationMs, uri) {
-        if (durationMs > 0) {
-            val center = if (scrubbing) scrubTimeMs else positionState.longValue
-            loadFineWindow(context, uri, headers, cacheKey, durationMs, center) { loaded ->
-                fineFrames = (fineFrames + loaded).filterKeys {
-                    kotlin.math.abs(it * 1000L - center) <= 90_000L
+
+    LaunchedEffect(scrubbing, fineBucket, uri) {
+        if (!scrubbing) {
+            fineJob?.cancel()
+            return@LaunchedEffect
+        }
+        val dur = durationMs
+        if (dur <= 0) return@LaunchedEffect
+        val center = scrubTimeMs
+        val gen = ++fineGen
+        val prev = fineJob
+        fineJob = scope.launch {
+            // Serialize extraction: the previous job fully stops before
+            // the new retriever opens (H3).
+            prev?.cancel()
+            prev?.join()
+            extractionCount++
+            try {
+                loadFineWindow(context, uri, headers, cacheKey, dur, center) { loaded ->
+                    if (gen == fineGen) mergeFine(loaded, center)
                 }
+            } finally {
+                extractionCount--
             }
         }
     }
 
     // Nearest extracted frame shown in the main view while scrubbing:
-    // fine (1s) frame when available, else the coarse strip frame.
+    // nearest fine (1s) frame when available, else the nearest non-null
+    // coarse strip frame by index distance (L2 — never the first frame
+    // just because the exact cell is still extracting).
     val scrubFrame: Bitmap? = if (scrubbing && durationMs > 0) {
-        fineFrames[(scrubTimeMs / 1000).toInt()]
+        val sec = (scrubTimeMs / 1000).toInt()
+        fineFrames[sec]
+            ?: fineFrames.entries
+                .filter { abs(it.key - sec) <= 5 }
+                .minByOrNull { abs(it.key - sec) }?.value
             ?: if (filmFrames.isNotEmpty()) {
                 val idx = ((scrubTimeMs.toFloat() / durationMs) * (filmFrames.size - 1))
                     .roundToInt().coerceIn(0, filmFrames.size - 1)
-                filmFrames[idx] ?: filmFrames.firstOrNull { it != null }
+                filmFrames[idx] ?: run {
+                    var best: Bitmap? = null
+                    var bestDist = Int.MAX_VALUE
+                    filmFrames.forEachIndexed { i, bmp ->
+                        if (bmp != null) {
+                            val dist = abs(i - idx)
+                            if (dist < bestDist) {
+                                bestDist = dist
+                                best = bmp
+                            }
+                        }
+                    }
+                    best
+                }
             } else null
     } else null
 
@@ -559,6 +823,14 @@ fun VideoPlayer(
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
                     playerViewRef = this
+                    // Re-cap the upscale output when the view size changes
+                    // (fold/rotate, M2). applyEnhance skips unchanged
+                    // effect lists, so this never rebuilds needlessly.
+                    addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+                        if (r - l != orr - ol || b - t != ob - ot) {
+                            applyEnhance()
+                        }
+                    }
                 }
             },
             update = { view ->
@@ -949,7 +1221,10 @@ fun VideoPlayer(
                             .padding(top = 6.dp, bottom = 8.dp)
                     ) {
                         // Time pill + frame scrubber (drag strip under the
-                        // fixed center playhead; main view follows live)
+                        // fixed center playhead; main view follows live).
+                        // key(uri) resets all scrubber-internal state
+                        // (list scroll, scrub flags) per video (M5).
+                        key(uri) {
                         FilmstripScrubber(
                             frames = filmFrames,
                             durationMs = durationMs,
@@ -957,6 +1232,7 @@ fun VideoPlayer(
                             isPlaying = isPlaying,
                             onScrubStart = {
                                 wasPlayingBeforeScrub = player.isPlaying
+                                scrubTimeMs = positionState.longValue
                                 player.pause()
                                 scrubbing = true
                             },
@@ -966,6 +1242,12 @@ fun VideoPlayer(
                             },
                             onScrubEnd = { t ->
                                 scrubbing = false
+                                // Seed the position holder with the target
+                                // so the strip does not flash back to the
+                                // pre-seek position for a frame (L1).
+                                positionState.longValue = t
+                                scrubTimeMs = t
+                                lastSeekMs = System.currentTimeMillis()
                                 player.seekTo(t)
                                 if (wasPlayingBeforeScrub) player.play()
                             },
@@ -973,6 +1255,7 @@ fun VideoPlayer(
                                 if (player.isPlaying) player.pause() else player.play()
                             }
                         )
+                        }
 
                         // Secondary actions panel (compact screens)
                         androidx.compose.animation.AnimatedVisibility(
@@ -1108,6 +1391,8 @@ fun VideoPlayer(
                                                 append("（源 ${videoW}×${videoH}）")
                                             }
                                             when {
+                                                isHdr ->
+                                                    append(" · HDR视频已跳过增强以保画质")
                                                 downgradeLevel >= 2 ->
                                                     append(" · 已自动关闭（性能保护）")
                                                 downgradeLevel == 1 ->
@@ -1491,21 +1776,47 @@ private fun FilmstripScrubber(
         val totalPx = ((count - 1) * cellPx).coerceAtLeast(1f)
         val sidePad = ((viewportW - cellW) / 2).coerceAtLeast(0.dp)
 
-        fun timeForPx(px: Float): Long =
-            if (durationMs <= 0) 0L
-            else (durationMs * (px / totalPx)).toLong().coerceIn(0, durationMs)
-
-        fun currentPx(): Float =
-            listState.firstVisibleItemIndex * cellPx +
+        // Geometry is part of every effect/pointer key below (H6): a
+        // fold/rotate changes cellPx/totalPx, and stale captures made
+        // drag/tap land at the wrong time. rememberUpdatedState gives
+        // the long-lived collectors the freshest geometry as well.
+        val cellPxState by rememberUpdatedState(cellPx)
+        val totalPxState by rememberUpdatedState(totalPx)
+        val durationState by rememberUpdatedState(durationMs)
+        fun timeForPxFresh(px: Float): Long {
+            val dur = durationState
+            val total = totalPxState.coerceAtLeast(1f)
+            return if (dur <= 0) 0L
+            else (dur * (px / total)).toLong().coerceIn(0, dur)
+        }
+        fun currentPxFresh(): Float =
+            listState.firstVisibleItemIndex * cellPxState +
                 listState.firstVisibleItemScrollOffset
+        var tapJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-        // User drags only (DragInteraction distinguishes them from the
-        // programmatic per-frame glide below).
+        fun endScrub() {
+            if (!scrubbing) return
+            val t = timeForPxFresh(currentPxFresh())
+            // Seed the pill/strip target before handing off so the strip
+            // does not flash back toward the old position (L1).
+            displayTimeState.longValue = t
+            scrubbing = false
+            dragEnded = false
+            onScrubEnd(t)
+        }
+
+        // Single source of truth for scrub end (H1): the Stop/Cancel
+        // handler itself waits for the scroll to settle. snapshotFlow
+        // emits the current value immediately, so a gentle release with
+        // no fling (isScrollInProgress already false before Stop) still
+        // ends the scrub — the old two-collector design could wait
+        // forever for a false-transition that had already happened.
         LaunchedEffect(listState) {
             listState.interactionSource.interactions.collect { interaction ->
                 when (interaction) {
                     is DragInteraction.Start -> {
                         dragEnded = false
+                        tapJob?.cancel()
                         if (!scrubbing) {
                             scrubbing = true
                             onScrubStart()
@@ -1513,28 +1824,23 @@ private fun FilmstripScrubber(
                     }
                     is DragInteraction.Stop, is DragInteraction.Cancel -> {
                         dragEnded = true
+                        scope.launch {
+                            snapshotFlow { listState.isScrollInProgress }
+                                .first { !it }
+                            if (dragEnded) endScrub()
+                        }
                     }
-                }
-            }
-        }
-        // Scrub ends once the fling settles after the finger lifts.
-        LaunchedEffect(listState) {
-            snapshotFlow { listState.isScrollInProgress }.collect { inProgress ->
-                if (!inProgress && scrubbing && dragEnded) {
-                    scrubbing = false
-                    dragEnded = false
-                    onScrubEnd(timeForPx(currentPx()))
                 }
             }
         }
         // While scrubbing: strip position -> time. The strip itself moves
         // with the finger unthrottled; only player seeks are throttled.
-        LaunchedEffect(listState, durationMs, count) {
+        LaunchedEffect(listState, durationMs, count, cellPx, totalPx) {
             snapshotFlow {
                 listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
             }.collect { (idx, off) ->
                 if (scrubbing) {
-                    val t = timeForPx(idx * cellPx + off)
+                    val t = timeForPxFresh(idx * cellPxState + off)
                     displayTimeState.longValue = t
                     val now = System.currentTimeMillis()
                     if (now - lastSeekAt >= 80) {
@@ -1545,10 +1851,11 @@ private fun FilmstripScrubber(
             }
         }
         // Playback glide: every display frame, position the strip at the
-        // fractional pixel offset for the current playback time. No
-        // animation, no steps — the strip moves a fraction of a pixel
-        // per frame at 120Hz.
-        LaunchedEffect(durationMs, count) {
+        // fractional pixel offset for the current playback time. Sub-
+        // half-pixel moves are skipped (L1) so a paused strip does not
+        // churn scrollToItem at 120Hz.
+        LaunchedEffect(durationMs, count, cellPx, totalPx) {
+            var lastPx = -1f
             while (true) {
                 withFrameMillis { }
                 if (!scrubbing && !listState.isScrollInProgress &&
@@ -1557,9 +1864,14 @@ private fun FilmstripScrubber(
                     val pos = positionState.value.coerceIn(0, durationMs)
                     displayTimeState.longValue = pos
                     val px = totalPx * pos / durationMs
-                    val idx = (px / cellPx).toInt().coerceIn(0, count - 1)
-                    val off = (px - idx * cellPx).roundToInt()
-                    listState.scrollToItem(idx, off)
+                    if (abs(px - lastPx) >= 0.5f) {
+                        lastPx = px
+                        val idx = (px / cellPx).toInt().coerceIn(0, count - 1)
+                        val off = (px - idx * cellPx).roundToInt()
+                        listState.scrollToItem(idx, off)
+                    }
+                } else {
+                    lastPx = -1f
                 }
             }
         }
@@ -1630,13 +1942,36 @@ private fun FilmstripScrubber(
                                 Modifier.size(cellW, cellH)
                                     .clip(RoundedCornerShape(4.dp))
                                     .background(Color.DarkGray)
-                                    .pointerInput(idx) {
+                                    .pointerInput(idx, cellPx, totalPx, durationMs, count) {
                                         detectTapGestures {
-                                            scope.launch {
-                                                scrubbing = true
-                                                listState.animateScrollToItem(idx)
-                                                scrubbing = false
-                                                onScrubEnd(timeForPx(idx * cellPx))
+                                            // Tap goes through scrub-start
+                                            // like a drag (M4) so
+                                            // wasPlayingBeforeScrub is set
+                                            // and a paused video never
+                                            // starts playing on its own. A
+                                            // new tap cancels the previous
+                                            // tap animation.
+                                            tapJob?.cancel()
+                                            tapJob = scope.launch {
+                                                if (!scrubbing) {
+                                                    scrubbing = true
+                                                    onScrubStart()
+                                                }
+                                                try {
+                                                    listState.animateScrollToItem(idx)
+                                                    val t = timeForPxFresh(
+                                                        idx * cellPxState
+                                                    )
+                                                    displayTimeState.longValue = t
+                                                    scrubbing = false
+                                                    dragEnded = false
+                                                    onScrubEnd(t)
+                                                } catch (e: CancellationException) {
+                                                    // Superseded by a newer
+                                                    // tap or a real drag;
+                                                    // that path owns the
+                                                    // scrub end.
+                                                }
                                             }
                                         }
                                     }
@@ -1701,12 +2036,22 @@ private suspend fun loadFilmstrip(
             context.cacheDir,
             "filmstrip/${cacheKey.hashCode().toString(16)}_$count"
         ).apply { mkdirs() }
-        // Disk cache first
+        // Disk cache first. A file that exists but decodes to null is a
+        // corrupt/partial write — treat it as a miss and delete it so
+        // the cell is not permanently dark (L5).
         var allCached = true
         for (i in 0 until count) {
+            currentCoroutineContext().ensureActive()
             val f = java.io.File(dir, "f$i.jpg")
             if (f.exists() && f.length() > 0) {
-                frames[i] = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                val decoded =
+                    android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                if (decoded != null) {
+                    frames[i] = decoded
+                } else {
+                    allCached = false
+                    runCatching { f.delete() }
+                }
             } else {
                 allCached = false
             }
@@ -1722,6 +2067,9 @@ private suspend fun loadFilmstrip(
                 retriever.setDataSource(context, uri)
             }
             for (i in 0 until count) {
+                // Cooperative cancellation every iteration (H3): a
+                // cancelled job must stop instead of fighting playback.
+                currentCoroutineContext().ensureActive()
                 if (frames[i] != null) continue
                 val tMs = if (count == 1) 0L else durationMs * i / (count - 1)
                 val bmp = try {
@@ -1734,20 +2082,35 @@ private suspend fun loadFilmstrip(
                     )?.let { raw ->
                         val ratio = 162f / raw.width.coerceAtLeast(1)
                         if (raw.width > 162) {
-                            Bitmap.createScaledBitmap(
+                            val scaled = Bitmap.createScaledBitmap(
                                 raw, 162,
                                 (raw.height * ratio).roundToInt().coerceAtLeast(1), true
                             )
+                            // Recycle the full-res raw after scaling (L6):
+                            // a 4K frame is ~33MB transient.
+                            if (scaled !== raw) raw.recycle()
+                            scaled
                         } else raw
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     null
                 }
+                currentCoroutineContext().ensureActive()
                 if (bmp != null) {
                     frames[i] = bmp
+                    // Atomic cache write: tmp + rename (L5), so a process
+                    // death mid-write never leaves a truncated jpg.
                     runCatching {
-                        java.io.FileOutputStream(java.io.File(dir, "f$i.jpg")).use {
+                        val target = java.io.File(dir, "f$i.jpg")
+                        val tmp = java.io.File(dir, "f$i.jpg.tmp")
+                        java.io.FileOutputStream(tmp).use {
                             bmp.compress(Bitmap.CompressFormat.JPEG, 75, it)
+                        }
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
                         }
                     }
                     // Batch UI updates: emitting per frame recomposes the
@@ -1755,6 +2118,8 @@ private suspend fun loadFilmstrip(
                     if (i % 6 == 5) onUpdate(frames.toList())
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Filmstrip is best-effort; playback works without it
         } finally {
@@ -1790,12 +2155,31 @@ private suspend fun loadFineWindow(
             context.cacheDir,
             "finefilm/${cacheKey.hashCode().toString(16)}"
         ).apply { mkdirs() }
+        // Preview frames are decoded at ~320px wide — the scrub preview
+        // never needs 480px, and 61 frames at 480x480 was ~160MB (H4).
+        fun scaleDown(bmp: Bitmap): Bitmap {
+            if (bmp.width <= 320) return bmp
+            val ratio = 320f / bmp.width
+            val scaled = Bitmap.createScaledBitmap(
+                bmp, 320,
+                (bmp.height * ratio).roundToInt().coerceAtLeast(1), true
+            )
+            if (scaled !== bmp) bmp.recycle()
+            return scaled
+        }
         val result = mutableMapOf<Int, Bitmap>()
         for (s in from..to) {
+            currentCoroutineContext().ensureActive()
             val f = java.io.File(dir, "s$s.jpg")
             if (f.exists() && f.length() > 0) {
-                android.graphics.BitmapFactory.decodeFile(f.absolutePath)
-                    ?.let { result[s] = it }
+                val decoded =
+                    android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                if (decoded != null) {
+                    result[s] = scaleDown(decoded)
+                } else {
+                    // Corrupt cache entry: delete so it re-extracts (L5).
+                    runCatching { f.delete() }
+                }
             }
         }
         if (result.isNotEmpty()) onLoaded(result.toMap())
@@ -1810,26 +2194,42 @@ private suspend fun loadFineWindow(
                 retriever.setDataSource(context, uri)
             }
             for (s in missing) {
+                // Cooperative cancellation every iteration (H3).
+                currentCoroutineContext().ensureActive()
                 val bmp = try {
+                    // OPTION_CLOSEST (not CLOSEST_SYNC): fine frames must
+                    // land on the requested second, not snap to a keyframe
+                    // 5-10s away on long-GOP video (L3).
                     retriever.getScaledFrameAtTime(
                         s * 1_000_000L,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        480, 480
+                        MediaMetadataRetriever.OPTION_CLOSEST,
+                        320, 320
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     null
                 }
+                currentCoroutineContext().ensureActive()
                 if (bmp != null) {
                     result[s] = bmp
                     runCatching {
-                        java.io.FileOutputStream(java.io.File(dir, "s$s.jpg")).use {
+                        val target = java.io.File(dir, "s$s.jpg")
+                        val tmp = java.io.File(dir, "s$s.jpg.tmp")
+                        java.io.FileOutputStream(tmp).use {
                             bmp.compress(Bitmap.CompressFormat.JPEG, 80, it)
+                        }
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
                         }
                     }
                     if (result.size % 10 == 0) onLoaded(result.toMap())
                 }
             }
             onLoaded(result.toMap())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Fine frames are best-effort
         } finally {

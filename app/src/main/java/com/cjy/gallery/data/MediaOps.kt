@@ -29,8 +29,49 @@ object MediaOps {
             ?: if (item.isVideo) "video/*" else "image/*"
     }
 
+    /**
+     * H10: turn any item uri into one other apps may read. content:// passes
+     * through; file:// (folder-scanned downloads) resolves to its MediaStore
+     * uri when possible, else a FileProvider uri — never a raw file://,
+     * which throws FileUriExposedException on share/open.
+     */
+    fun shareableUri(context: Context, item: MediaItem): Uri {
+        if (item.uri.scheme == "content") return item.uri
+        val path = item.filePath
+            ?: if (item.uri.scheme == "file") item.uri.path else null
+        if (path != null) {
+            mediaStoreUriForPath(context, path, item.isVideo)?.let { return it }
+            runCatching {
+                return androidx.core.content.FileProvider.getUriForFile(
+                    context, "${context.packageName}.fileprovider", File(path)
+                )
+            }
+        }
+        return item.uri
+    }
+
+    private fun mediaStoreUriForPath(context: Context, path: String, isVideo: Boolean): Uri? =
+        runCatching {
+            val collection = if (isVideo) {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
+            context.contentResolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.DATA}=?",
+                arrayOf(path),
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    android.content.ContentUris.withAppendedId(collection, c.getLong(0))
+                } else null
+            }
+        }.getOrNull()
+
     fun shareIntent(context: Context, items: List<MediaItem>): Intent {
-        val uris = ArrayList(items.map { it.uri })
+        val uris = ArrayList(items.map { shareableUri(context, it) })
         val type = when {
             items.all { it.isVideo } -> "video/*"
             items.none { it.isVideo } -> "image/*"
@@ -49,13 +90,21 @@ object MediaOps {
         }
         return Intent.createChooser(intent.apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            // ClipData carries the grant to every uri on multi-share.
+            if (uris.isNotEmpty()) {
+                val clip = android.content.ClipData.newUri(
+                    context.contentResolver, "media", uris.first()
+                )
+                uris.drop(1).forEach { clip.addItem(android.content.ClipData.Item(it)) }
+                clipData = clip
+            }
         }, "分享")
     }
 
-    fun openWithIntent(item: MediaItem): Intent =
+    fun openWithIntent(context: Context, item: MediaItem): Intent =
         Intent.createChooser(
             Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(item.uri, mimeOf(item))
+                setDataAndType(shareableUri(context, item), mimeOf(item))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             },
             "用其他应用打开"
@@ -112,26 +161,57 @@ object MediaOps {
             }.getOrNull()
         }
 
-    /** Rename via MediaStore; returns a consent PendingIntent if system requires it. */
-    fun renameRequest(context: Context, item: MediaItem, newName: String): PendingIntent? {
+    /** L8: staged rename, tagged so only its own consent result retries it. */
+    data class PendingRename(val requestId: Long, val uri: Uri, val finalName: String)
+
+    @Volatile
+    var pendingRename: PendingRename? = null
+        private set
+
+    private val renameSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Rename via MediaStore (IO); returns a consent PendingIntent if required. */
+    suspend fun renameRequest(
+        context: Context,
+        item: MediaItem,
+        newName: String
+    ): PendingIntent? = withContext(Dispatchers.IO) {
         val clean = newName.trim().replace(Regex("[/\\\\]"), "_")
-        if (clean.isEmpty()) return null
+        if (clean.isEmpty()) return@withContext null
         val ext = item.name.substringAfterLast('.', "")
         val finalName = if (clean.contains('.') || ext.isEmpty()) clean else "$clean.$ext"
-        return try {
+        try {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
             }
             val rows = context.contentResolver.update(item.uri, values, null, null)
             if (rows > 0) null
             else if (Build.VERSION.SDK_INT >= 30) {
+                pendingRename = PendingRename(renameSeq.incrementAndGet(), item.uri, finalName)
                 MediaStore.createWriteRequest(context.contentResolver, listOf(item.uri))
             } else null
         } catch (e: SecurityException) {
             if (Build.VERSION.SDK_INT >= 30) {
+                pendingRename = PendingRename(renameSeq.incrementAndGet(), item.uri, finalName)
                 MediaStore.createWriteRequest(context.contentResolver, listOf(item.uri))
             } else null
         }
+    }
+
+    suspend fun retryPendingRename(context: Context, requestId: Long) {
+        val staged = pendingRename ?: return
+        if (staged.requestId != requestId) return
+        pendingRename = null
+        withContext(Dispatchers.IO) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, staged.finalName)
+            }
+            runCatching { context.contentResolver.update(staged.uri, values, null, null) }
+        }
+    }
+
+    fun clearPendingRename(requestId: Long) {
+        if (pendingRename?.requestId == requestId) pendingRename = null
     }
 
     /** Copy an item into another album (new MediaStore row with same bytes). */
@@ -196,7 +276,17 @@ object MediaOps {
     suspend fun readExif(context: Context, item: MediaItem): ExifInfo? =
         withContext(Dispatchers.IO) {
             runCatching {
-                val exif = context.contentResolver.openInputStream(item.uri)?.use {
+                // L13: GPS EXIF is redacted unless ACCESS_MEDIA_LOCATION is
+                // granted and the original (unredacted) uri is requested.
+                val hasLocation = androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.ACCESS_MEDIA_LOCATION
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val readUri = if (hasLocation && Build.VERSION.SDK_INT >= 29 &&
+                    item.uri.scheme == "content"
+                ) {
+                    runCatching { MediaStore.setRequireOriginal(item.uri) }.getOrDefault(item.uri)
+                } else item.uri
+                val exif = context.contentResolver.openInputStream(readUri)?.use {
                     ExifInterface(it)
                 } ?: return@runCatching null
                 val make = exif.getAttribute(ExifInterface.TAG_MAKE)
@@ -262,41 +352,110 @@ object MediaOps {
      * Motion Photos embed an MP4 after the JPEG data. Detect by scanning for
      * the MP4 ftyp box near the end of the file.
      */
+    /** Cached motion video for [item], or null (no extraction performed). */
+    fun motionCacheFile(context: Context, item: MediaItem): File? {
+        val f = File(context.cacheDir, "motion_${item.id}.mp4")
+        return if (f.exists() && f.length() > 0) f else null
+    }
+
+    private fun pruneMotionCache(context: Context) {
+        runCatching {
+            val files = context.cacheDir.listFiles { f ->
+                f.name.startsWith("motion_") && f.name.endsWith(".mp4")
+            }?.sortedByDescending { it.lastModified() } ?: return
+            var keptBytes = 0L
+            files.forEachIndexed { idx, f ->
+                keptBytes += f.length()
+                if (idx >= 20 || keptBytes > 200L * 1024 * 1024) f.delete()
+            }
+        }
+    }
+
+    /**
+     * M18: cache-first, tail-only scan. The embedded MP4 lives at the end
+     * of the file, so only the last [TAIL_BYTES] are read to locate the
+     * ftyp box, then the video bytes are streamed out — the whole photo
+     * is never loaded into memory. A `.none` marker negative-caches
+     * non-motion photos so they are not rescanned.
+     */
     suspend fun extractMotionVideo(context: Context, item: MediaItem): File? =
         withContext(Dispatchers.IO) {
             if (item.isVideo) return@withContext null
+            motionCacheFile(context, item)?.let { return@withContext it }
+            val noneMarker = File(context.cacheDir, "motion_${item.id}.none")
+            if (noneMarker.exists()) return@withContext null
             runCatching {
-                val bytes = context.contentResolver.openInputStream(item.uri)?.use {
-                    it.readBytes()
-                } ?: return@runCatching null
-                if (bytes.size < 1024) return@runCatching null
-                // Find last 'ftyp' box header: box size (4 bytes) + 'ftyp'
-                var found = -1
-                var i = bytes.size - 8
-                while (i > 4) {
-                    if (bytes[i] == 'f'.code.toByte() && bytes[i + 1] == 't'.code.toByte() &&
-                        bytes[i + 2] == 'y'.code.toByte() && bytes[i + 3] == 'p'.code.toByte()
-                    ) {
-                        found = i - 4
-                        break
+                val tailBytes = 16 * 1024 * 1024
+                // Open a seekable channel over the photo.
+                val channel: java.nio.channels.FileChannel
+                val closer: () -> Unit
+                val direct = item.filePath?.let { File(it) }?.takeIf { it.exists() }
+                if (direct != null) {
+                    val raf = java.io.RandomAccessFile(direct, "r")
+                    channel = raf.channel
+                    closer = { runCatching { raf.close() } }
+                } else {
+                    val pfd = context.contentResolver.openFileDescriptor(item.uri, "r")
+                        ?: return@runCatching null
+                    val fis = java.io.FileInputStream(pfd.fileDescriptor)
+                    channel = fis.channel
+                    closer = { runCatching { fis.close() }; runCatching { pfd.close() } }
+                }
+                try {
+                    val total = channel.size()
+                    if (total < 1024) {
+                        noneMarker.createNewFile()
+                        return@runCatching null
                     }
-                    i--
-                }
-                if (found <= 0) return@runCatching null
-                val out = File(context.cacheDir, "motion_${item.id}.mp4")
-                FileOutputStream(out).use { it.write(bytes, found, bytes.size - found) }
-                // Sanity: must be probe-able as video
-                val r = MediaMetadataRetriever()
-                val ok = try {
-                    r.setDataSource(out.absolutePath)
-                    (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        ?.toLongOrNull() ?: 0) > 0
-                } catch (e: Exception) {
-                    false
+                    val tailLen = minOf(total, tailBytes.toLong()).toInt()
+                    val tailStart = total - tailLen
+                    val buf = java.nio.ByteBuffer.allocate(tailLen)
+                    channel.position(tailStart)
+                    while (buf.hasRemaining() && channel.read(buf) >= 0) { /* fill */ }
+                    val bytes = buf.array()
+                    var found = -1
+                    var i = tailLen - 8
+                    while (i > 4) {
+                        if (bytes[i] == 'f'.code.toByte() && bytes[i + 1] == 't'.code.toByte() &&
+                            bytes[i + 2] == 'y'.code.toByte() && bytes[i + 3] == 'p'.code.toByte()
+                        ) {
+                            found = i - 4
+                            break
+                        }
+                        i--
+                    }
+                    if (found <= 0) {
+                        noneMarker.createNewFile()
+                        return@runCatching null
+                    }
+                    val out = File(context.cacheDir, "motion_${item.id}.mp4")
+                    val videoStart = tailStart + found
+                    java.io.FileOutputStream(out).channel.use { outCh ->
+                        channel.position(videoStart)
+                        channel.transferTo(videoStart, total - videoStart, outCh)
+                    }
+                    // Sanity: must be probe-able as video
+                    val r = MediaMetadataRetriever()
+                    val ok = try {
+                        r.setDataSource(out.absolutePath)
+                        (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                            ?.toLongOrNull() ?: 0) > 0
+                    } catch (e: Exception) {
+                        false
+                    } finally {
+                        runCatching { r.release() }
+                    }
+                    if (ok) {
+                        pruneMotionCache(context)
+                        out
+                    } else {
+                        out.delete()
+                        noneMarker.createNewFile()
+                        null
+                    }
                 } finally {
-                    runCatching { r.release() }
+                    closer()
                 }
-                if (ok) out else null
             }.getOrNull()
         }
 
@@ -463,14 +622,18 @@ object HiddenStore {
         metaFile(context).writeText(arr.toString())
     }
 
-    /** Copy bytes into private storage. Caller deletes/trashes the original after. */
-    suspend fun hide(context: Context, item: MediaItem): Boolean =
+    /**
+     * Copy bytes into private storage; returns the entry so the caller can
+     * roll back with [rollbackHide] if deleting the original is cancelled
+     * (L9). Caller deletes/trashes the original after.
+     */
+    suspend fun hide(context: Context, item: MediaItem): HiddenEntry? =
         withContext(Dispatchers.IO) {
             runCatching {
                 val id = "h${System.currentTimeMillis()}_${item.id}"
                 val target = File(dir(context), id)
                 val input = context.contentResolver.openInputStream(item.uri)
-                    ?: return@runCatching false
+                    ?: return@runCatching null
                 input.use { ins -> FileOutputStream(target).use { ins.copyTo(it) } }
                 val entry = HiddenEntry(
                     id = id,
@@ -481,9 +644,14 @@ object HiddenStore {
                     originalPath = item.relativePath
                 )
                 save(context, entries(context) + entry)
-                true
-            }.getOrDefault(false)
+                entry
+            }.getOrNull()
         }
+
+    /** Undo a [hide] whose original-deletion consent was cancelled. */
+    suspend fun rollbackHide(context: Context, entry: HiddenEntry) {
+        withContext(Dispatchers.IO) { deleteForever(context, entry) }
+    }
 
     /** Restore a hidden entry back into MediaStore (Pictures/拉画相册恢复 or Movies). */
     suspend fun restore(context: Context, entry: HiddenEntry): Boolean =

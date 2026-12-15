@@ -11,32 +11,41 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -60,6 +69,12 @@ data class DlState(
         get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
 }
 
+/** Transient download failure (network/5xx/429): WorkManager should retry. */
+class TransientDlException(message: String) : Exception(message)
+
+/** Permanent download failure (disk full, SHA on all sources, install). */
+class PermanentDlException(message: String) : Exception(message)
+
 /**
  * Owns model-download state and WorkManager scheduling. Downloads run in
  * a foreground worker so leaving the settings screen (or the app) does
@@ -70,11 +85,23 @@ object DownloadController {
     private val _states = MutableStateFlow<Map<String, DlState>>(emptyMap())
     val states: StateFlow<Map<String, DlState>> = _states.asStateFlow()
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cancelIntents = mutableSetOf<String>()
+
     fun state(model: AsrModel): DlState =
         _states.value[model.id] ?: DlState(model.id, totalBytes = model.sizeBytes)
 
     internal fun update(state: DlState) {
-        _states.value = _states.value + (state.modelId to state)
+        // M23: CAS update so the speed sampler can never overwrite a
+        // PAUSED/FAILED transition with a stale read-modify-write.
+        _states.update { it + (state.modelId to state) }
+    }
+
+    internal fun updateState(model: AsrModel, transform: (DlState) -> DlState) {
+        _states.update { map ->
+            val cur = map[model.id] ?: DlState(model.id, totalBytes = model.sizeBytes)
+            map + (model.id to transform(cur))
+        }
     }
 
     fun wifiOnly(context: Context): Boolean =
@@ -92,6 +119,7 @@ object DownloadController {
     }
 
     fun start(context: Context, model: AsrModel) {
+        synchronized(cancelIntents) { cancelIntents.remove(model.id) }
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(
                 if (wifiOnly(context)) NetworkType.UNMETERED else NetworkType.CONNECTED
@@ -100,25 +128,118 @@ object DownloadController {
         val req = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
             .setInputData(workDataOf(ModelDownloadWorker.KEY_MODEL_ID to model.id))
             .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .addTag("model-download")
             .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            workName(model), ExistingWorkPolicy.KEEP, req
-        )
-        update(state(model).copy(status = DlStatus.RUNNING, error = null))
+        // H13: resuming from PAUSED/FAILED must REPLACE any cancelling
+        // work; KEEP silently dropped the new request and left the UI
+        // stuck on RUNNING forever. A genuinely running download is
+        // left alone.
+        val policy = if (state(model).status == DlStatus.RUNNING) {
+            ExistingWorkPolicy.KEEP
+        } else {
+            ExistingWorkPolicy.REPLACE
+        }
+        WorkManager.getInstance(context).enqueueUniqueWork(workName(model), policy, req)
+        updateState(model) { it.copy(status = DlStatus.RUNNING, error = null) }
+        observeWork(context, model)
     }
 
     /** Pause keeps the partial file + block map; resume continues from it. */
     fun pause(context: Context, model: AsrModel) {
         WorkManager.getInstance(context).cancelUniqueWork(workName(model))
-        val s = state(model)
-        update(s.copy(status = DlStatus.PAUSED, speedBps = 0, etaSec = -1))
+        updateState(model) { it.copy(status = DlStatus.PAUSED, speedBps = 0, etaSec = -1) }
     }
 
     fun cancel(context: Context, model: AsrModel) {
+        synchronized(cancelIntents) { cancelIntents.add(model.id) }
         WorkManager.getInstance(context).cancelUniqueWork(workName(model))
-        BlockDownloader.clearPartial(context, model)
-        update(DlState(model.id, totalBytes = model.sizeBytes))
+        updateState(model) { it.copy(status = DlStatus.PAUSED, speedBps = 0, etaSec = -1) }
+        // H13: cancelUniqueWork is async — only delete the partial once
+        // the worker has actually reached a terminal state, so we never
+        // delete files under a still-writing worker.
+        scope.launch {
+            awaitWorkTerminal(context, model)
+            synchronized(cancelIntents) { cancelIntents.remove(model.id) }
+            BlockDownloader.clearPartial(context, model)
+            update(DlState(model.id, totalBytes = model.sizeBytes))
+        }
+    }
+
+    private suspend fun awaitWorkTerminal(context: Context, model: AsrModel) {
+        val wm = WorkManager.getInstance(context)
+        withTimeoutOrNull(15_000) {
+            while (true) {
+                val infos = runCatching {
+                    wm.getWorkInfosForUniqueWork(workName(model)).get()
+                }.getOrNull()
+                if (infos.isNullOrEmpty() || infos.all { it.state.isFinished }) break
+                delay(200)
+            }
+        }
+    }
+
+    /**
+     * H13/M23: drives UI state from real WorkInfo so the UI can never
+     * claim RUNNING while no work exists (or vice versa).
+     */
+    private fun observeWork(context: Context, model: AsrModel) {
+        scope.launch {
+            val wm = WorkManager.getInstance(context)
+            var emptyPolls = 0
+            while (true) {
+                val infos = runCatching {
+                    wm.getWorkInfosForUniqueWork(workName(model)).get()
+                }.getOrNull()
+                val info = infos?.firstOrNull()
+                if (info == null) {
+                    // Work may not be visible for a moment after enqueue.
+                    if (++emptyPolls > 20) break
+                    delay(500)
+                    continue
+                }
+                when (info.state) {
+                    WorkInfo.State.SUCCEEDED -> {
+                        update(
+                            DlState(model.id, DlStatus.DONE, model.sizeBytes, model.sizeBytes)
+                        )
+                        break
+                    }
+                    WorkInfo.State.FAILED -> {
+                        val msg = info.outputData.getString("error") ?: "下载失败"
+                        updateState(model) {
+                            it.copy(status = DlStatus.FAILED, error = msg, speedBps = 0)
+                        }
+                        break
+                    }
+                    WorkInfo.State.CANCELLED -> {
+                        val cancelling = synchronized(cancelIntents) {
+                            model.id in cancelIntents
+                        }
+                        if (!cancelling && state(model).status == DlStatus.RUNNING) {
+                            // Cancelled underneath us (e.g. constraints):
+                            // reflect reality instead of a frozen RUNNING.
+                            val partial = BlockDownloader.partialProgress(context, model)
+                            updateState(model) {
+                                it.copy(
+                                    status = DlStatus.PAUSED, speedBps = 0, etaSec = -1,
+                                    downloadedBytes = partial?.first ?: it.downloadedBytes
+                                )
+                            }
+                        }
+                        break
+                    }
+                    else -> {
+                        // ENQUEUED/RUNNING/BLOCKED: keep RUNNING only while
+                        // work truly exists.
+                        if (state(model).status != DlStatus.RUNNING) {
+                            updateState(model) { it.copy(status = DlStatus.RUNNING) }
+                        }
+                        delay(1000)
+                    }
+                }
+            }
+        }
     }
 
     /** Rebuild PAUSED states from on-disk partials after process restart. */
@@ -169,22 +290,38 @@ class ModelDownloadWorker(
         val model = AsrModel.entries.firstOrNull { it.id == modelId }
             ?: return Result.failure()
         val context = applicationContext
-        setForeground(foregroundInfo(model, DlState(model.id, DlStatus.RUNNING, totalBytes = model.sizeBytes)))
-        DownloadController.update(
-            DownloadController.state(model).copy(status = DlStatus.RUNNING, error = null)
-        )
+        // M23: setForeground can throw (e.g. FGS start restrictions);
+        // surface it in state instead of dying with a stuck RUNNING UI.
+        try {
+            setForeground(
+                foregroundInfo(
+                    model, DlState(model.id, DlStatus.RUNNING, totalBytes = model.sizeBytes)
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DownloadController.updateState(model) {
+                it.copy(error = "无法启动前台下载服务：${e.message}，继续尝试后台下载")
+            }
+        }
+        DownloadController.updateState(model) {
+            it.copy(status = DlStatus.RUNNING, error = null)
+        }
         return try {
             val result = BlockDownloader.download(context, model) { st ->
                 DownloadController.update(st)
-                setProgress(
-                    workDataOf(
-                        "downloaded" to st.downloadedBytes,
-                        "total" to st.totalBytes,
-                        "speed" to st.speedBps,
-                        "eta" to st.etaSec
+                runCatching {
+                    setProgress(
+                        workDataOf(
+                            "downloaded" to st.downloadedBytes,
+                            "total" to st.totalBytes,
+                            "speed" to st.speedBps,
+                            "eta" to st.etaSec
+                        )
                     )
-                )
-                setForeground(foregroundInfo(model, st))
+                }
+                runCatching { setForeground(foregroundInfo(model, st)) }
             }
             if (result.isSuccess) {
                 DownloadController.update(
@@ -192,27 +329,53 @@ class ModelDownloadWorker(
                 )
                 Result.success()
             } else {
-                val msg = result.exceptionOrNull()?.message ?: "下载失败"
-                DownloadController.update(
-                    DownloadController.state(model).copy(
-                        status = DlStatus.FAILED, error = msg, speedBps = 0
-                    )
-                )
-                Result.failure()
+                val ex = result.exceptionOrNull()
+                val msg = ex?.message ?: "下载失败"
+                if (isTransient(ex) && runAttemptCount < 3) {
+                    // M23: transient IO failure retries with backoff
+                    // instead of failing permanently after one drop.
+                    DownloadController.updateState(model) {
+                        it.copy(
+                            status = DlStatus.RUNNING, speedBps = 0,
+                            error = "网络中断，稍后自动重试（第 ${runAttemptCount + 1} 次）"
+                        )
+                    }
+                    Result.retry()
+                } else {
+                    DownloadController.updateState(model) {
+                        it.copy(status = DlStatus.FAILED, error = msg, speedBps = 0)
+                    }
+                    Result.failure(workDataOf("error" to msg))
+                }
             }
         } catch (e: CancellationException) {
             // Paused/cancelled: partial + block map stay on disk for resume.
             throw e
         } catch (e: Exception) {
-            DownloadController.update(
-                DownloadController.state(model).copy(
-                    status = DlStatus.FAILED,
-                    error = e.message ?: "下载失败",
-                    speedBps = 0
-                )
-            )
-            Result.failure()
+            if (isTransient(e) && runAttemptCount < 3) {
+                Result.retry()
+            } else {
+                DownloadController.updateState(model) {
+                    it.copy(
+                        status = DlStatus.FAILED,
+                        error = e.message ?: "下载失败",
+                        speedBps = 0
+                    )
+                }
+                Result.failure(workDataOf("error" to (e.message ?: "下载失败")))
+            }
         }
+    }
+
+    private fun isTransient(e: Throwable?): Boolean {
+        if (e == null) return false
+        if (e is TransientDlException || e is IOException) return true
+        if (e is PermanentDlException) return false
+        val msg = (e.message ?: "").lowercase()
+        return msg.contains("timeout") || msg.contains("timed out") ||
+            msg.contains("connection") || msg.contains("network") ||
+            msg.contains("http 429") || msg.contains("http 5") ||
+            msg.contains("下载中断") || msg.contains("无法连接")
     }
 
     private fun foregroundInfo(model: AsrModel, st: DlState): ForegroundInfo {
@@ -284,17 +447,28 @@ class ModelDownloadWorker(
  * Resumable parallel block downloader.
  *
  * The file is split into 8MB blocks. A JSON block map next to the .part
- * file records which blocks are complete, so pausing, process death, or
- * a network drop resumes from the block map instead of byte zero. Four
- * workers fetch blocks concurrently (single-stream when the server does
- * not honour Range). Each block retries with exponential backoff and
- * fails over to the next source (mirror) after repeated failures. The
- * finished file is verified by size + SHA-256 before it is installed.
+ * file records which blocks are complete (plus source URL + ETag), so
+ * pausing, process death, or a network drop resumes from the block map
+ * instead of byte zero. Four workers fetch blocks concurrently
+ * (single-stream with persisted progress when the server does not
+ * honour Range). Sources are probed up front; a source whose size
+ * disagrees with the known model size is skipped, a SHA-256 mismatch
+ * moves to the next source before any data is discarded, and switching
+ * sources invalidates the partial (bytes may differ between sources).
  */
 object BlockDownloader {
     private const val BLOCK_SIZE = 8L * 1024 * 1024
     private const val PARALLEL = 4
     private const val MAX_ATTEMPTS = 5
+
+    private class RangeIgnoredException : Exception("服务器忽略了 Range 请求")
+
+    private data class Candidate(
+        val url: String,
+        val total: Long,
+        val rangeSupported: Boolean,
+        val etag: String
+    )
 
     private fun partFile(context: Context, model: AsrModel) =
         File(ModelManager.modelDir(context), model.fileName + ".part")
@@ -312,11 +486,15 @@ object BlockDownloader {
         val meta = readMeta(context, model) ?: return null
         val total = meta.optLong("total", 0)
         if (total <= 0 || !partFile(context, model).exists()) return null
-        val done = meta.optJSONArray("done")?.length() ?: 0
+        if (meta.optLong("blockSize", BLOCK_SIZE) != BLOCK_SIZE) return null
         val blockCount = ((total + BLOCK_SIZE - 1) / BLOCK_SIZE).toInt()
-        val doneBytes = (0 until blockCount).sumOf { i ->
-            if (isDone(meta, i)) blockLength(total, i) else 0L
+        var doneBytes = 0L
+        for (i in 0 until blockCount) {
+            if (isDone(meta, i)) doneBytes += blockLength(total, i)
         }
+        // M8: single-stream progress persists as wholeBytes.
+        val whole = meta.optLong("wholeBytes", 0).coerceIn(0, total)
+        if (whole > doneBytes) doneBytes = whole
         return doneBytes to total
     }
 
@@ -338,14 +516,39 @@ object BlockDownloader {
         null
     }
 
-    private fun writeMeta(context: Context, model: AsrModel, total: Long, done: Set<Int>) {
+    /**
+     * L19: fsync + checked rename; meta records source URL, ETag and the
+     * expected SHA so a resume can validate it is continuing the same
+     * file from the same source.
+     */
+    private fun writeMeta(
+        context: Context,
+        model: AsrModel,
+        total: Long,
+        done: Set<Int>,
+        sourceUrl: String,
+        etag: String,
+        wholeBytes: Long = 0
+    ) {
+        val blockCount = ((total + BLOCK_SIZE - 1) / BLOCK_SIZE).toInt()
         val obj = JSONObject()
             .put("total", total)
             .put("blockSize", BLOCK_SIZE)
-            .put("done", JSONArray(done.sorted()))
-        val tmp = File(metaFile(context, model).absolutePath + ".tmp")
-        tmp.writeText(obj.toString())
-        tmp.renameTo(metaFile(context, model))
+            .put("done", JSONArray(done.filter { it in 0 until blockCount }.sorted()))
+            .put("source", sourceUrl)
+            .put("etag", etag)
+            .put("sha256", model.sha256)
+            .put("wholeBytes", wholeBytes.coerceIn(0, total))
+        val target = metaFile(context, model)
+        val tmp = File(target.absolutePath + ".tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(obj.toString().toByteArray())
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
     }
 
     private fun newClient() = OkHttpClient.Builder()
@@ -354,20 +557,33 @@ object BlockDownloader {
         .retryOnConnectionFailure(true)
         .build()
 
-    /** Returns (totalBytes, rangeSupported) or null when unreachable. */
-    private fun probe(http: OkHttpClient, url: String): Pair<Long, Boolean>? {
+    /**
+     * Probes one source. Returns a [Candidate] or null when unreachable.
+     * M8: chunked responses (no Content-Length) are accepted when the
+     * model size is known — single-stream download uses the known total.
+     * M6: a probed total that disagrees with the known size is rejected
+     * by the caller.
+     */
+    private fun probe(http: OkHttpClient, url: String, knownSize: Long): Candidate? {
         val req = Request.Builder().url(url).header("Range", "bytes=0-0").build()
         return try {
             http.newCall(req).execute().use { resp ->
+                val etag = resp.header("ETag") ?: ""
                 when {
                     resp.code == 206 -> {
-                        val range = resp.header("Content-Range") ?: return null
-                        val total = range.substringAfter('/').toLongOrNull() ?: return null
-                        total to true
+                        val range = resp.header("Content-Range")
+                        val total = range?.substringAfter('/')?.toLongOrNull()
+                            ?: knownSize.takeIf { it > 0 }
+                            ?: return null
+                        Candidate(url, total, true, etag)
                     }
                     resp.isSuccessful -> {
-                        val total = resp.body?.contentLength() ?: -1
-                        if (total > 0) total to false else null
+                        val len = resp.body?.contentLength() ?: -1
+                        when {
+                            len > 0 -> Candidate(url, len, false, etag)
+                            knownSize > 0 -> Candidate(url, knownSize, false, etag)
+                            else -> null
+                        }
                     }
                     else -> null
                 }
@@ -392,53 +608,143 @@ object BlockDownloader {
         onState: suspend (DlState) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val http = newClient()
-        // Probe sources in order (mirror first); first reachable wins.
-        var sourceIndex = -1
-        var total = -1L
-        var rangeSupported = false
-        for ((i, url) in model.urls.withIndex()) {
-            val p = probe(http, url) ?: continue
-            sourceIndex = i
-            total = p.first
-            rangeSupported = p.second
-            break
+        // Probe all sources up front (mirror first). M6: skip any source
+        // whose probed size disagrees with the known model size.
+        val candidates = mutableListOf<Candidate>()
+        for (url in model.urls) {
+            val c = probe(http, url, model.sizeBytes) ?: continue
+            if (model.sizeBytes > 0 && c.total != model.sizeBytes) continue
+            candidates.add(c)
         }
-        if (sourceIndex < 0 || total <= 0) {
-            return@withContext Result.failure(Exception("无法连接下载源，请检查网络后重试"))
+        if (candidates.isEmpty()) {
+            return@withContext Result.failure(
+                TransientDlException("无法连接下载源，请检查网络后重试")
+            )
         }
-        if (model.sizeBytes > 0 && total != model.sizeBytes) {
-            // Source disagrees with the known size: trust the probe for
-            // transfer, SHA-256 at the end is the arbiter.
-            total = model.sizeBytes.takeIf { rangeSupported } ?: total
+        val total = candidates.first().total
+
+        // L20: disk-space precheck (~2x model size: partial + install).
+        val part = partFile(context, model)
+        val existingPartLen = if (part.exists()) part.length() else 0L
+        val needed = total + (total - existingPartLen).coerceAtLeast(0)
+        val usable = (part.parentFile ?: context.filesDir).usableSpace
+        if (usable in 1 until needed) {
+            return@withContext Result.failure(
+                PermanentDlException(
+                    "存储空间不足：下载约需 ${needed / 1_048_576} MB，" +
+                        "剩余 ${usable / 1_048_576} MB，请清理后重试"
+                )
+            )
         }
 
+        var lastError: Exception? = null
+        var shaFailures = 0
+        for (candidate in candidates) {
+            try {
+                downloadFromSource(context, model, http, candidate, onState)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (e.message?.contains("校验失败") == true) {
+                    shaFailures++
+                    // M6: SHA mismatch on this source — data already
+                    // cleared inside; try the next source.
+                    continue
+                }
+                // M7: move forward to the next source. The partial is
+                // NOT blindly cleared: the meta source/ETag validation
+                // in downloadFromSource invalidates it when the source
+                // actually changes, while a transient failure keeps
+                // resumable progress for the WorkManager retry.
+                continue
+            }
+            // Success: install (staging + verify happens in ModelManager).
+            try {
+                ModelManager.installDownloaded(context, model, part)
+            } catch (e: Exception) {
+                return@withContext Result.failure(
+                    PermanentDlException("模型安装失败：${e.message}")
+                )
+            }
+            metaFile(context, model).delete()
+            onState(DlState(model.id, DlStatus.DONE, total, total))
+            return@withContext Result.success(Unit)
+        }
+        val msg = when {
+            shaFailures > 0 && shaFailures == candidates.size ->
+                "文件校验失败：所有下载源都未通过校验，请稍后重试"
+            else -> lastError?.message ?: "下载失败，请重试"
+        }
+        val failure = if (shaFailures > 0) {
+            PermanentDlException(msg)
+        } else {
+            TransientDlException(msg)
+        }
+        Result.failure(failure)
+    }
+
+    /**
+     * Downloads the whole file from one [candidate]. On SHA mismatch the
+     * partial is cleared and an exception with "校验失败" is thrown so
+     * the caller can move to the next source.
+     */
+    private suspend fun downloadFromSource(
+        context: Context,
+        model: AsrModel,
+        http: OkHttpClient,
+        candidate: Candidate,
+        onState: suspend (DlState) -> Unit
+    ) {
+        val total = candidate.total
         val part = partFile(context, model)
         val blockCount = ((total + BLOCK_SIZE - 1) / BLOCK_SIZE).toInt().coerceAtLeast(1)
         val doneBlocks = mutableSetOf<Int>()
+        var resumeWholeBytes = 0L
         readMeta(context, model)?.let { meta ->
-            if (meta.optLong("total", -1) == total && part.exists() && part.length() == total) {
+            val metaOk = meta.optLong("total", -1) == total &&
+                meta.optLong("blockSize", BLOCK_SIZE) == BLOCK_SIZE &&
+                part.exists() && part.length() == total &&
+                (meta.optString("source").isEmpty() ||
+                    meta.optString("source") == candidate.url) &&
+                (meta.optString("etag").isEmpty() || candidate.etag.isEmpty() ||
+                    meta.optString("etag") == candidate.etag) &&
+                (meta.optString("sha256").isEmpty() ||
+                    meta.optString("sha256").equals(model.sha256, ignoreCase = true))
+            if (metaOk) {
                 val arr = meta.optJSONArray("done")
-                if (arr != null) for (i in 0 until arr.length()) doneBlocks.add(arr.optInt(i))
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val idx = arr.optInt(i)
+                        // L19: range-check persisted indices.
+                        if (idx in 0 until blockCount) doneBlocks.add(idx)
+                    }
+                }
+                resumeWholeBytes = meta.optLong("wholeBytes", 0).coerceIn(0, total)
             }
         }
         if (!part.exists() || part.length() != total) {
             RandomAccessFile(part, "rw").use { it.setLength(total) }
             doneBlocks.clear()
-            writeMeta(context, model, total, doneBlocks)
+            resumeWholeBytes = 0
+            writeMeta(context, model, total, doneBlocks, candidate.url, candidate.etag)
         }
 
-        val doneBytes = AtomicLong(doneBlocks.sumOf { blockLength(total, it) })
+        val doneBytes = AtomicLong(
+            maxOf(doneBlocks.sumOf { blockLength(total, it) }, resumeWholeBytes)
+        )
         val cursor = AtomicInteger(0)
         val metaLock = Any()
-        val currentSource = AtomicInteger(sourceIndex)
+        val rangeSupported = candidate.rangeSupported
 
         suspend fun emit(speedBps: Long) {
-            val done = doneBytes.get()
-            val eta = if (speedBps > 0) (total - done) / speedBps else -1
+            val done = doneBytes.get().coerceIn(0, total)
+            val speed = speedBps.coerceAtLeast(0) // M23: never negative
+            val eta = if (speed > 0) (total - done) / speed else -1
             onState(
                 DlState(
-                    model.id, DlStatus.RUNNING, done, total, speedBps, eta,
-                    sourceLabel(model.urls[currentSource.get()])
+                    model.id, DlStatus.RUNNING, done, total, speed, eta,
+                    sourceLabel(candidate.url)
                 )
             )
         }
@@ -447,14 +753,17 @@ object BlockDownloader {
             val start = index * BLOCK_SIZE
             val end = start + blockLength(total, index) - 1
             var attempt = 0
-            var src = currentSource.get()
             while (attempt < MAX_ATTEMPTS) {
                 coroutineContext.ensureActive()
                 var written = 0L
                 try {
-                    val req = Request.Builder().url(model.urls[src])
+                    val req = Request.Builder().url(candidate.url)
                         .header("Range", "bytes=$start-$end").build()
                     http.newCall(req).execute().use { resp ->
+                        // M7: a 200 answer to a Range request means this
+                        // source will not honour ranges — signal the
+                        // source-level fallback instead of hard-failing.
+                        if (resp.code == 200) throw RangeIgnoredException()
                         if (resp.code != 206) throw Exception("HTTP ${resp.code}")
                         val body = resp.body ?: throw Exception("空响应")
                         RandomAccessFile(part, "rw").use { raf ->
@@ -475,18 +784,14 @@ object BlockDownloader {
                         }
                     }
                     return true
+                } catch (e: RangeIgnoredException) {
+                    if (written > 0) doneBytes.addAndGet(-written)
+                    throw e
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    // Roll back this attempt's byte count; the block will
-                    // be rewritten from its start on retry.
                     if (written > 0) doneBytes.addAndGet(-written)
                     attempt++
-                    if (attempt == 2 && model.urls.size > 1) {
-                        // Fail over to the next source for remaining blocks.
-                        src = (src + 1) % model.urls.size
-                        currentSource.set(src)
-                    }
                     if (attempt < MAX_ATTEMPTS) {
                         delay(1000L shl (attempt - 1))
                     }
@@ -495,129 +800,188 @@ object BlockDownloader {
             return false
         }
 
-        try {
-            coroutineScope {
-                // Speed sampler: 3s sliding window over doneBytes.
-                val samples = ArrayDeque<Pair<Long, Long>>()
-                val sampler = launch {
-                    while (true) {
-                        val now = System.currentTimeMillis()
-                        val bytes = doneBytes.get()
-                        synchronized(samples) {
-                            samples.addLast(now to bytes)
-                            while (samples.size > 1 && now - samples.first().first > 3000) {
-                                samples.removeFirst()
-                            }
-                        }
-                        val (t0, b0) = synchronized(samples) { samples.first() }
-                        val speed = if (now > t0) (bytes - b0) * 1000 / (now - t0) else 0
-                        emit(speed)
-                        delay(500)
-                    }
-                }
-                val workers = if (rangeSupported) PARALLEL else 1
-                val jobs = (0 until workers).map {
-                    async {
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val idx = synchronized(metaLock) {
-                                var next = cursor.get()
-                                while (next < blockCount && next in doneBlocks) next++
-                                cursor.set(next + 1)
-                                if (next >= blockCount) -1 else next
-                            }
-                            if (idx < 0) break
-                            if (!rangeSupported && idx > 0) {
-                                // No Range support: single-stream handled by
-                                // block 0 covering the whole file below.
-                                break
-                            }
-                            val ok = if (rangeSupported) fetchBlock(idx)
-                            else fetchWhole(http, model.urls[currentSource.get()], part, total, doneBytes)
-                            if (!ok) throw Exception("下载中断，请重试（进度已保存）")
-                            synchronized(metaLock) {
-                                if (rangeSupported) {
-                                    doneBlocks.add(idx)
-                                    writeMeta(context, model, total, doneBlocks)
-                                }
-                            }
-                            if (!rangeSupported) break
+        // supervisorScope: one block hitting RangeIgnored must not
+        // cancel the scope before the single-stream fallback runs.
+        supervisorScope {
+            // Speed sampler: 3s sliding window over doneBytes.
+            val samples = ArrayDeque<Pair<Long, Long>>()
+            val sampler = launch {
+                while (true) {
+                    val now = System.currentTimeMillis()
+                    val bytes = doneBytes.get()
+                    synchronized(samples) {
+                        samples.addLast(now to bytes)
+                        while (samples.size > 1 && now - samples.first().first > 3000) {
+                            samples.removeFirst()
                         }
                     }
-                }
-                try {
-                    jobs.awaitAll()
-                } finally {
-                    sampler.cancel()
+                    val (t0, b0) = synchronized(samples) { samples.first() }
+                    val speed = if (now > t0) (bytes - b0) * 1000 / (now - t0) else 0
+                    emit(speed)
+                    delay(500)
                 }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            return@withContext Result.failure(e)
+            try {
+                if (rangeSupported) {
+                    val jobs = (0 until PARALLEL).map {
+                        async {
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val idx = synchronized(metaLock) {
+                                    var next = cursor.get()
+                                    while (next < blockCount && next in doneBlocks) next++
+                                    cursor.set(next + 1)
+                                    if (next >= blockCount) -1 else next
+                                }
+                                if (idx < 0) break
+                                if (!fetchBlock(idx)) {
+                                    throw TransientDlException(
+                                        "下载中断，请重试（进度已保存）"
+                                    )
+                                }
+                                synchronized(metaLock) {
+                                    doneBlocks.add(idx)
+                                    writeMeta(
+                                        context, model, total, doneBlocks,
+                                        candidate.url, candidate.etag
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    try {
+                        jobs.awaitAll()
+                    } catch (e: RangeIgnoredException) {
+                        // M7: stop the block workers, then fall back to
+                        // single-stream on this same source (persisted
+                        // progress) before giving up on it.
+                        jobs.forEach { it.cancel() }
+                        jobs.joinAll()
+                        doneBlocks.clear()
+                        doneBytes.set(0)
+                        writeMeta(
+                            context, model, total, doneBlocks,
+                            candidate.url, candidate.etag
+                        )
+                        val ok = fetchWhole(
+                            context, model, http, candidate, part, total, doneBytes, 0
+                        )
+                        if (!ok) throw TransientDlException("下载中断，请重试")
+                    }
+                } else {
+                    val ok = fetchWhole(
+                        context, model, http, candidate, part, total,
+                        doneBytes, resumeWholeBytes
+                    )
+                    if (!ok) {
+                        val saved = doneBytes.get()
+                        throw TransientDlException(
+                            if (saved > 0) {
+                                "下载中断，已保存 ${saved / 1_048_576} MB，下次会尝试续传"
+                            } else {
+                                "下载中断，请重试"
+                            }
+                        )
+                    }
+                }
+            } finally {
+                sampler.cancel()
+            }
         }
 
         // Verify size + SHA-256 before installing.
         if (part.length() != total) {
-            return@withContext Result.failure(Exception("下载不完整，请重试（进度已保存）"))
+            throw TransientDlException("下载不完整，请重试（进度已保存）")
         }
         if (model.sha256.isNotEmpty()) {
             val digest = sha256(part)
             if (!digest.equals(model.sha256, ignoreCase = true)) {
                 clearPartial(context, model)
-                return@withContext Result.failure(
-                    Exception("文件校验失败，已清除损坏数据，请重新下载")
-                )
+                throw PermanentDlException("文件校验失败（该源数据与预期不符）")
             }
         }
-
-        // Install.
-        try {
-            ModelManager.installDownloaded(context, model, part)
-        } catch (e: Exception) {
-            return@withContext Result.failure(Exception("模型安装失败：${e.message}"))
-        }
-        metaFile(context, model).delete()
-        onState(DlState(model.id, DlStatus.DONE, total, total))
-        Result.success(Unit)
     }
 
-    /** Single-stream fallback for servers without Range support. */
+    /**
+     * Single-stream fallback for servers without Range support.
+     * M8: received bytes are persisted (meta wholeBytes, updated as data
+     * arrives) and retries attempt a Range resume from the saved offset;
+     * a 200 answer restarts the stream from byte zero.
+     */
     private suspend fun fetchWhole(
+        context: Context,
+        model: AsrModel,
         http: OkHttpClient,
-        url: String,
+        candidate: Candidate,
         part: File,
         total: Long,
-        doneBytes: AtomicLong
+        doneBytes: AtomicLong,
+        resumeFrom: Long
     ): Boolean {
+        var written = resumeFrom.coerceIn(0, total)
+        doneBytes.set(written)
         var attempt = 0
         while (attempt < MAX_ATTEMPTS) {
             coroutineContext.ensureActive()
             try {
-                val req = Request.Builder().url(url).build()
-                http.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                val builder = Request.Builder().url(candidate.url)
+                if (written > 0) builder.header("Range", "bytes=$written-")
+                http.newCall(builder.build()).execute().use { resp ->
+                    val appending = written > 0 && resp.code == 206
+                    if (!appending && written > 0 && resp.code == 200) {
+                        written = 0
+                        doneBytes.set(0)
+                    }
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw Exception("HTTP ${resp.code}")
+                    }
                     val body = resp.body ?: throw Exception("空响应")
                     RandomAccessFile(part, "rw").use { raf ->
-                        raf.seek(0)
+                        raf.seek(written)
                         val buf = ByteArray(64 * 1024)
                         val input = body.byteStream()
-                        var written = 0L
+                        var sincePersist = 0L
                         while (true) {
                             coroutineContext.ensureActive()
                             val r = input.read(buf)
                             if (r < 0) break
                             raf.write(buf, 0, r)
                             written += r
+                            sincePersist += r
                             doneBytes.set(written)
+                            if (sincePersist >= 4L * 1024 * 1024) {
+                                sincePersist = 0
+                                writeMeta(
+                                    context, model, total, emptySet(),
+                                    candidate.url, candidate.etag, written
+                                )
+                            }
                         }
-                        if (written != total) throw Exception("下载不完整")
+                        raf.fd.sync()
                     }
+                    writeMeta(
+                        context, model, total, emptySet(),
+                        candidate.url, candidate.etag, written
+                    )
+                    if (written != total) throw Exception("下载不完整")
                 }
                 return true
             } catch (e: CancellationException) {
+                // Persist what we have so resume can continue (M8).
+                runCatching {
+                    writeMeta(
+                        context, model, total, emptySet(),
+                        candidate.url, candidate.etag, written
+                    )
+                }
                 throw e
             } catch (e: Exception) {
+                runCatching {
+                    writeMeta(
+                        context, model, total, emptySet(),
+                        candidate.url, candidate.etag, written
+                    )
+                }
                 attempt++
                 if (attempt < MAX_ATTEMPTS) delay(1000L shl (attempt - 1))
             }

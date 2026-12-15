@@ -79,6 +79,7 @@ import com.cjy.gallery.data.DriveAuth
 import com.cjy.gallery.data.DriveBackup
 import com.cjy.gallery.data.DriveClient
 import com.google.android.gms.auth.api.identity.Identity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -251,6 +252,9 @@ private fun DriveConnectCard(
         mutableStateOf(CloudStore.driveBackupChargingOnly(context))
     }
     var cacheBytes by remember { mutableLongStateOf(cloudCacheBytes(context)) }
+    // H17: token present but unrefreshable — show a reconnect prompt
+    // instead of a dead "已连接".
+    var authExpired by remember { mutableStateOf(CloudStore.driveAuthExpired(context)) }
     val backupState by DriveBackup.state.collectAsState()
 
     val authLauncher = rememberLauncherForActivityResult(
@@ -261,11 +265,18 @@ private fun DriveConnectCard(
             val authResult = Identity.getAuthorizationClient(context)
                 .getAuthorizationResultFromIntent(result.data)
             val token = authResult.accessToken
-            if (!token.isNullOrEmpty()) {
-                CloudStore.saveDriveToken(context, token)
+            if (!token.isNullOrEmpty() && DriveAuth.hasRequiredScopes(authResult)) {
+                CloudStore.saveDriveToken(context, token, expiresInSec = 3300)
+                authExpired = false
                 onConnectedChange(true)
                 DriveBackup.scheduleAutoBackup(context)
                 Toast.makeText(context, "Google Drive 已连接", Toast.LENGTH_SHORT).show()
+            } else if (!token.isNullOrEmpty()) {
+                // M22: granular consent granted only part of the scopes.
+                authExpired = true
+                Toast.makeText(
+                    context, "授权不完整，请重新连接并允许全部权限", Toast.LENGTH_LONG
+                ).show()
             } else {
                 Toast.makeText(context, "没有拿到授权", Toast.LENGTH_SHORT).show()
             }
@@ -291,10 +302,16 @@ private fun DriveConnectCard(
                 } else {
                     busy = false
                     val token = authResult.accessToken
-                    if (!token.isNullOrEmpty()) {
-                        CloudStore.saveDriveToken(context, token)
+                    if (!token.isNullOrEmpty() && DriveAuth.hasRequiredScopes(authResult)) {
+                        CloudStore.saveDriveToken(context, token, expiresInSec = 3300)
+                        authExpired = false
                         onConnectedChange(true)
                         DriveBackup.scheduleAutoBackup(context)
+                    } else if (!token.isNullOrEmpty()) {
+                        authExpired = true
+                        Toast.makeText(
+                            context, "授权不完整，请重新连接并允许全部权限", Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }
@@ -308,7 +325,18 @@ private fun DriveConnectCard(
 
     LaunchedEffect(connected) {
         if (connected) {
-            quota = DriveClient.quota(context).getOrNull()
+            // H17: do not swallow quota failures into a fake "connected"
+            // state — an auth failure flips the card to expired.
+            DriveClient.quota(context).fold(
+                onSuccess = {
+                    quota = it
+                    authExpired = false
+                },
+                onFailure = {
+                    authExpired = CloudStore.driveAuthExpired(context) ||
+                        (it.message?.contains("登录已过期") == true)
+                }
+            )
         }
     }
 
@@ -323,10 +351,27 @@ private fun DriveConnectCard(
                 Text("Google Drive", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    if (connected) "已连接" else "未连接",
-                    color = if (connected) Color(0xFF69F0AE) else Color.Gray,
+                    when {
+                        authExpired -> "登录已过期"
+                        connected -> "已连接"
+                        else -> "未连接"
+                    },
+                    color = when {
+                        authExpired -> Color(0xFFFFD54F)
+                        connected -> Color(0xFF69F0AE)
+                        else -> Color.Gray
+                    },
                     fontSize = 13.sp
                 )
+            }
+            if (authExpired && connected) {
+                Text(
+                    "Google 登录已过期或授权被撤销，云盘功能暂时不可用。",
+                    color = Color(0xFFFFD54F), fontSize = 12.sp
+                )
+                Button(onClick = { startAuthorize() }, enabled = !busy) {
+                    Text("点此重新连接")
+                }
             }
             if (connected) {
                 val email = quota?.accountEmail?.takeIf { it.isNotEmpty() }
@@ -358,8 +403,15 @@ private fun DriveConnectCard(
                     }) { Text("断开") }
                     OutlinedButton(
                         onClick = {
-                            CloudStore.clearDriveToken(context)
-                            startAuthorize()
+                            // H17: revoke the GMS grant first, otherwise
+                            // authorize() silently signs back into the
+                            // same account and "switch" does nothing.
+                            busy = true
+                            scope.launch {
+                                DriveAuth.revokeAccess(context)
+                                onConnectedChange(false)
+                                startAuthorize()
+                            }
                         },
                         enabled = !busy
                     ) { Text("切换账号") }
@@ -425,8 +477,18 @@ private fun DriveConnectCard(
                     )
                 } else {
                     Button(
-                        onClick = { DriveBackup.enqueueManualBackup(context) }
+                        onClick = {
+                            DriveBackup.enqueueManualBackup(context)
+                            Toast.makeText(
+                                context,
+                                "备份已开始（手动备份不受 WiFi 限制）",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     ) { Text("立即备份全部照片视频") }
+                    backupState.message?.let {
+                        Text(it, color = Color.Gray, fontSize = 12.sp)
+                    }
                     backupState.error?.let {
                         Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp)
                     }
@@ -495,7 +557,13 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
     var items by remember { mutableStateOf<List<CloudItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var loadingMore by remember { mutableStateOf(false) }
+    // M24: first-page errors replace the screen; page-load errors only
+    // show a footer retry and never wipe already-loaded items.
     var error by remember { mutableStateOf<String?>(null) }
+    var pageError by remember { mutableStateOf<String?>(null) }
+    // M24: generation counter — results from a stale folder/search are
+    // discarded instead of being spliced into the current list.
+    var loadGen by remember { mutableIntStateOf(0) }
     var viewerIndex by remember { mutableIntStateOf(-1) }
     var sort by remember { mutableStateOf(DriveClient.SortOrder.RECENT) }
     var searchQuery by remember { mutableStateOf("") }
@@ -504,32 +572,60 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
     var reloadTick by remember { mutableIntStateOf(0) }
 
     suspend fun load(firstPage: Boolean) {
+        val gen = if (firstPage) ++loadGen else loadGen
         if (firstPage) {
             loading = true
             nextPageToken = null
+            error = null
+            pageError = null
         } else {
+            if (loadingMore) return
             loadingMore = true
+            pageError = null
         }
-        error = null
-        val pageToken = if (firstPage) null else nextPageToken
-        val result: Result<DriveClient.FolderPage> = when (provider) {
-            CloudProvider.BAIDU -> BaiduClient.listDir(context, baiduPath)
-                .map { DriveClient.FolderPage(it, null) }
-            CloudProvider.DRIVE -> if (searching && searchQuery.isNotBlank()) {
-                DriveClient.search(context, searchQuery, sort, pageToken)
-            } else {
-                DriveClient.listFolderPage(
-                    context, driveStack.last().first, sort, pageToken
-                )
+        var pageToken = if (firstPage) null else nextPageToken
+        // H11 safety net at the UI layer too: an empty page with a
+        // nextPageToken keeps paging instead of showing "no media".
+        var accumulated: List<CloudItem> = if (firstPage) emptyList() else items
+        var pages = 0
+        var failure: Throwable? = null
+        do {
+            val result: Result<DriveClient.FolderPage> = when (provider) {
+                CloudProvider.BAIDU -> BaiduClient.listDir(context, baiduPath)
+                    .map { DriveClient.FolderPage(it, null) }
+                CloudProvider.DRIVE -> if (searching && searchQuery.isNotBlank()) {
+                    DriveClient.search(context, searchQuery, sort, pageToken)
+                } else {
+                    DriveClient.listFolderPage(
+                        context, driveStack.last().first, sort, pageToken
+                    )
+                }
             }
+            if (gen != loadGen) return // stale load: discard (M24)
+            result.fold(
+                onSuccess = { page ->
+                    accumulated = accumulated + page.items
+                    pageToken = page.nextPageToken
+                },
+                onFailure = { failure = it }
+            )
+            pages++
+        } while (failure == null && accumulated.isEmpty() &&
+            pageToken != null && pages < 10)
+        if (gen != loadGen) return
+        if (failure != null) {
+            if (firstPage && accumulated.isEmpty()) {
+                error = failure!!.message
+                items = emptyList()
+                nextPageToken = null
+            } else {
+                pageError = failure!!.message
+                items = accumulated
+            }
+        } else {
+            items = accumulated
+            nextPageToken = pageToken
         }
-        result.fold(
-            onSuccess = { page ->
-                items = if (firstPage) page.items else items + page.items
-                nextPageToken = page.nextPageToken
-            },
-            onFailure = { error = it.message }
-        )
         loading = false
         loadingMore = false
     }
@@ -654,7 +750,11 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                 }
             }
             items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("这个文件夹里没有照片视频", color = Color.Gray)
+                if (nextPageToken != null) {
+                    LoadingIndicator()
+                } else {
+                    Text("这个文件夹里没有照片视频", color = Color.Gray)
+                }
             }
             else -> {
                 val gridState = androidx.compose.foundation.lazy.grid
@@ -663,7 +763,7 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                     androidx.compose.runtime.snapshotFlow {
                         gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
                     }.collect { lastVisible ->
-                        if (nextPageToken != null && !loadingMore &&
+                        if (nextPageToken != null && !loadingMore && pageError == null &&
                             lastVisible >= items.size - 12
                         ) {
                             load(false)
@@ -698,6 +798,37 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                                 Modifier.fillMaxWidth().padding(16.dp),
                                 contentAlignment = Alignment.Center
                             ) { LoadingIndicator() }
+                        }
+                    }
+                    // M24: page-load failure keeps the grid and offers a
+                    // footer retry; a manual load-more covers lists too
+                    // short to trigger the scroll threshold.
+                    if (pageError != null) {
+                        item {
+                            Column(
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    "加载下一页失败：$pageError",
+                                    color = Color(0xFFFF8A80), fontSize = 12.sp
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Button(onClick = { scope.launch { load(false) } }) {
+                                    Text("重试加载")
+                                }
+                            }
+                        }
+                    } else if (nextPageToken != null && !loadingMore) {
+                        item {
+                            Box(
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                OutlinedButton(onClick = { scope.launch { load(false) } }) {
+                                    Text("加载更多")
+                                }
+                            }
                         }
                     }
                 }
@@ -860,13 +991,14 @@ private fun CloudPhotoPage(provider: CloudProvider, item: CloudItem) {
             CloudProvider.DRIVE -> {
                 // Full-resolution original via alt=media; Coil disk-caches it
                 // (cache size/clear in the Drive card).
-                DriveAuth.ensureFreshToken(context)
+                val fresh = DriveAuth.ensureFreshToken(context)
                 driveToken = CloudStore.driveAccessToken(context)
+                if (!fresh) url = item.thumbUrl
             }
         }
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        if (provider == CloudProvider.DRIVE) {
+        if (provider == CloudProvider.DRIVE && driveToken.isNotEmpty()) {
             AsyncImage(
                 model = coil.request.ImageRequest.Builder(context)
                     .data(DriveClient.mediaUrl(item.id))
@@ -900,12 +1032,14 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
     var downloadProgress by remember(item.id) { mutableStateOf(0f) }
 
     LaunchedEffect(item.id) {
-        // Reuse an already-downloaded copy when present.
+        // H16: reuse a cached copy only when its size matches the cloud
+        // item exactly; a truncated leftover is deleted, never played.
         val cached = File(context.cacheDir, "cloud_videos/${item.id}_${item.sizeBytes}")
-        if (cached.exists() && cached.length() > 0) {
+        if (DriveClient.isCacheValid(cached, item.sizeBytes)) {
             localFile = cached
             return@LaunchedEffect
         }
+        if (cached.exists()) cached.delete()
         when (provider) {
             CloudProvider.BAIDU -> {
                 playUrl = BaiduClient.downloadLink(context, item.id).getOrNull()
@@ -931,7 +1065,15 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                 modifier = Modifier.fillMaxSize(),
                 autoPlay = active,
                 cacheKey = "cloud-local-${item.id}",
-                displayName = item.name
+                displayName = item.name,
+                onPlaybackError = {
+                    // H16: a bad cache file deletes itself and falls
+                    // back to streaming instead of black-screening
+                    // on every open.
+                    localFile?.delete()
+                    localFile = null
+                    streamFailed = true
+                }
             )
             playUrl != null && !streamFailed -> VideoPlayer(
                 uri = Uri.parse(playUrl),
@@ -970,7 +1112,8 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                             )
                             val r = when (provider) {
                                 CloudProvider.DRIVE -> DriveClient.downloadToFile(
-                                    context, item.id, dest
+                                    context, item.id, dest,
+                                    expectedSize = item.sizeBytes
                                 ) { downloadProgress = it }
                                 CloudProvider.BAIDU -> {
                                     val link = BaiduClient.downloadLink(context, item.id)
@@ -978,7 +1121,7 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                                     if (link == null) {
                                         Result.failure(Exception("获取下载链接失败"))
                                     } else {
-                                        downloadUrlToFile(link, dest) {
+                                        downloadUrlToFile(link, dest, item.sizeBytes) {
                                             downloadProgress = it
                                         }
                                     }
@@ -1000,9 +1143,21 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                         streamFailed = false
                         playUrl = null
                         scope.launch {
-                            DriveAuth.refreshToken(context)
-                            playUrl = DriveClient.mediaUrl(item.id)
-                            headers = DriveClient.authHeaders(context)
+                            // L14: retry must branch by provider — Baidu
+                            // items re-fetch a Baidu link, not a Drive URL.
+                            when (provider) {
+                                CloudProvider.BAIDU -> {
+                                    playUrl = BaiduClient.downloadLink(context, item.id)
+                                        .getOrNull()
+                                    headers = mapOf("User-Agent" to "pan.baidu.com")
+                                    if (playUrl == null) streamFailed = true
+                                }
+                                CloudProvider.DRIVE -> {
+                                    DriveAuth.refreshToken(context)
+                                    playUrl = DriveClient.mediaUrl(item.id)
+                                    headers = DriveClient.authHeaders(context)
+                                }
+                            }
                         }
                     }) { Text("重新在线播放") }
                 }
@@ -1015,8 +1170,11 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
 private suspend fun downloadUrlToFile(
     url: String,
     dest: File,
+    expectedSize: Long = -1,
     onProgress: (Float) -> Unit
 ): Result<File> = withContext(Dispatchers.IO) {
+    // H16: download to .tmp, verify length, then rename.
+    val tmp = File(dest.absolutePath + ".tmp")
     try {
         val http = OkHttpClient.Builder()
             .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
@@ -1027,10 +1185,14 @@ private suspend fun downloadUrlToFile(
         ).execute().use { resp ->
             if (!resp.isSuccessful) throw Exception("下载失败 ${resp.code}")
             val body = resp.body ?: throw Exception("返回空内容")
-            val total = body.contentLength().coerceAtLeast(1)
+            val total = when {
+                expectedSize > 0 -> expectedSize
+                body.contentLength() > 0 -> body.contentLength()
+                else -> -1L
+            }
             var done = 0L
             dest.parentFile?.mkdirs()
-            dest.outputStream().use { out ->
+            java.io.FileOutputStream(tmp).use { out ->
                 body.byteStream().use { input ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
@@ -1038,13 +1200,26 @@ private suspend fun downloadUrlToFile(
                         if (r < 0) break
                         out.write(buf, 0, r)
                         done += r
-                        onProgress(done.toFloat() / total)
+                        if (total > 0) onProgress(done.toFloat() / total)
                     }
                 }
+                out.fd.sync()
+            }
+            if (total > 0 && done != total) {
+                throw Exception("下载不完整（$done/$total 字节）")
             }
         }
+        if (dest.exists()) dest.delete()
+        if (!tmp.renameTo(dest)) {
+            tmp.copyTo(dest, overwrite = true)
+            tmp.delete()
+        }
         Result.success(dest)
+    } catch (e: CancellationException) {
+        tmp.delete()
+        throw e
     } catch (e: Exception) {
+        tmp.delete()
         Result.failure(e)
     }
 }
@@ -1055,76 +1230,112 @@ suspend fun downloadCloudItem(
     provider: CloudProvider,
     item: CloudItem
 ): Boolean = withContext(Dispatchers.IO) {
+    // H15: download to a verified temp file first (Drive goes through
+    // executeAuthed with 401 refresh+retry), then copy into MediaStore.
+    // The pending MediaStore row is deleted on any failure so no orphan
+    // rows accumulate.
+    val tempDir = File(context.cacheDir, "cloud_download_tmp/${System.nanoTime()}")
+    tempDir.mkdirs()
+    val temp = File(tempDir, item.name.replace('/', '_').ifEmpty { "download" })
+    var insertedUri: Uri? = null
+    var success = false
     try {
-        val url: String
-        val headers: Map<String, String>
-        when (provider) {
+        val downloaded = when (provider) {
             CloudProvider.BAIDU -> {
-                url = BaiduClient.downloadLink(context, item.id).getOrNull() ?: return@withContext false
-                headers = mapOf("User-Agent" to "pan.baidu.com")
+                val link = BaiduClient.downloadLink(context, item.id).getOrNull()
+                    ?: return@withContext false
+                downloadUrlToFile(link, temp, item.sizeBytes) {}
             }
-            CloudProvider.DRIVE -> {
-                url = DriveClient.mediaUrl(item.id)
-                headers = DriveClient.authHeaders(context)
-            }
+            CloudProvider.DRIVE -> DriveClient.downloadToFile(
+                context, item.id, temp, expectedSize = item.sizeBytes
+            )
         }
-        val http = OkHttpClient.Builder()
-            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
-            .build()
-        val reqBuilder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        http.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return@withContext false
-            val body = resp.body ?: return@withContext false
-            val mime = item.mimeType.ifEmpty {
-                if (item.isVideo) "video/mp4" else "image/jpeg"
-            }
-            val collection = if (item.isVideo) {
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            } else {
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            }
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, item.name)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                if (Build.VERSION.SDK_INT >= 29) {
-                    put(
-                        MediaStore.MediaColumns.RELATIVE_PATH,
-                        if (item.isVideo) "Movies/拉画相册" else "Pictures/拉画相册"
-                    )
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-            }
-            val uri = context.contentResolver.insert(collection, values)
-                ?: return@withContext false
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                body.byteStream().copyTo(out)
-            } ?: return@withContext false
+        if (downloaded.isFailure) return@withContext false
+
+        val mime = item.mimeType.ifEmpty {
+            if (item.isVideo) "video/mp4" else "image/jpeg"
+        }
+        val collection = if (item.isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, item.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
             if (Build.VERSION.SDK_INT >= 29) {
-                val done = ContentValues().apply {
-                    put(MediaStore.MediaColumns.IS_PENDING, 0)
-                }
-                context.contentResolver.update(uri, done, null, null)
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    if (item.isVideo) "Movies/拉画相册" else "Pictures/拉画相册"
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            true
         }
+        val uri = context.contentResolver.insert(collection, values)
+            ?: return@withContext false
+        insertedUri = uri
+        val copied = context.contentResolver.openOutputStream(uri)?.use { out ->
+            temp.inputStream().use { it.copyTo(out) }
+        } ?: return@withContext false
+        if (item.sizeBytes > 0 && copied != item.sizeBytes) {
+            return@withContext false
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            val done = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            context.contentResolver.update(uri, done, null, null)
+        }
+        success = true
+        true
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         false
+    } finally {
+        if (!success) {
+            insertedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        }
+        tempDir.deleteRecursively()
     }
 }
 
 /** Copies a local MediaStore item to a temp file for upload. */
 fun copyToTempFile(context: android.content.Context, uri: Uri, name: String): File? {
+    // M12: unique subdirectory per copy (original name preserved inside)
+    // so concurrent uploads never share a temp path.
+    val safeName = name.replace('/', '_').replace('\\', '_').ifEmpty { "media" }
+    val dir = File(context.cacheDir, "backup_tmp/${System.nanoTime()}")
     return try {
-        val file = File(context.cacheDir, name)
+        dir.mkdirs()
+        val file = File(dir, safeName)
         context.contentResolver.openInputStream(uri)?.use { input ->
             file.outputStream().use { input.copyTo(it) }
-        } ?: return null
+        } ?: run {
+            dir.deleteRecursively()
+            return null
+        }
         file
+    } catch (e: CancellationException) {
+        dir.deleteRecursively()
+        throw e
     } catch (e: Exception) {
+        dir.deleteRecursively()
         null
     }
+}
+
+private fun md5Of(file: File): String {
+    val digest = java.security.MessageDigest.getInstance("MD5")
+    file.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val r = input.read(buf)
+            if (r < 0) break
+            digest.update(buf, 0, r)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
 /** Backup a local item to the chosen cloud. Returns error message or null on success. */
@@ -1148,19 +1359,32 @@ suspend fun backupToCloud(
                 val folderId = folder.getOrNull()
                     ?: return@withContext folder.exceptionOrNull()?.message ?: "创建备份文件夹失败"
                 val index = DriveClient.backupIndex(context, folderId).getOrNull()
-                val existing = index?.get(item.name)
-                if (existing != null && existing.sizeBytes == item.sizeBytes) {
-                    return@withContext null // already backed up
+                // H12/M12: dedupe by name+size+MD5 across all entries
+                // with this name (plus legacy "backup_$name" leftovers).
+                val candidates = index?.get(item.name).orEmpty() +
+                    index?.get("backup_${item.name}").orEmpty()
+                val sizeMatches = candidates.filter { it.sizeBytes == temp.length() }
+                if (sizeMatches.isNotEmpty()) {
+                    val md5 = md5Of(temp)
+                    if (sizeMatches.any {
+                            it.md5.isEmpty() || it.md5.equals(md5, ignoreCase = true)
+                        }
+                    ) {
+                        return@withContext null // already backed up
+                    }
                 }
                 val mime = android.webkit.MimeTypeMap.getSingleton()
                     .getMimeTypeFromExtension(
                         item.name.substringAfterLast('.', "").lowercase()
                     ) ?: if (item.isVideo) "video/mp4" else "image/jpeg"
-                val r = DriveClient.uploadFile(context, temp, folderId, mime, onProgress)
+                val r = DriveClient.uploadFile(
+                    context, temp, folderId, mime,
+                    displayName = item.name, onProgress = onProgress
+                )
                 r.exceptionOrNull()?.message
             }
         }
     } finally {
-        temp.delete()
+        temp.parentFile?.deleteRecursively() ?: temp.delete()
     }
 }

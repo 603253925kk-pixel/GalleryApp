@@ -91,17 +91,26 @@ fun OrganizeMode(
     onMove: (MediaItem, String) -> Unit,
     onBackup: (MediaItem) -> Unit = {},
     onUndo: (LastAction) -> Unit,
-    onExit: () -> Unit
+    onExit: () -> Unit,
+    // H8: changes only when the user picks a different organize filter —
+    // a fresh snapshot is taken then, never when trash/move shrinks items.
+    sessionKey: Any = Unit
 ) {
-    var index by remember { mutableIntStateOf(0) }
+    // H8: snapshot the queue on entry. Trash/move reloads shrink `items`,
+    // so advancing an index into the live list would skip the next unseen
+    // item (double advance). Progress counts against the snapshot; the
+    // current card resolves live by id so favorite state stays fresh.
+    val snapshot = remember(sessionKey) { items }
+    val liveById = remember(items) { items.associateBy { it.id } }
+    var index by remember(sessionKey) { mutableIntStateOf(0) }
     var lastAction by remember { mutableStateOf<LastAction?>(null) }
     var showAlbumPicker by remember { mutableStateOf(false) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var offsetY by remember { mutableFloatStateOf(0f) }
 
-    val total = items.size
-    val current = items.getOrNull(index)
+    val total = snapshot.size
+    val current = snapshot.getOrNull(index)?.let { liveById[it.id] ?: it }
 
     fun advance(action: OrganizeAction, toPath: String = "") {
         val item = current ?: return
@@ -235,7 +244,10 @@ fun OrganizeMode(
                     VideoThumb(current)
                 } else {
                     AsyncImage(
-                        model = current.uri,
+                        model = coil.request.ImageRequest.Builder(LocalContext.current)
+                            .data(current.uri)
+                            .size(1080)
+                            .build(),
                         contentDescription = current.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()

@@ -5,11 +5,13 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
 
@@ -64,13 +66,38 @@ object ModelManager {
     fun modelFile(context: Context, model: AsrModel): File =
         File(modelDir(context), model.fileName)
 
+    /**
+     * M10: integrity-aware check, not mere existence. Sherpa installs
+     * carry a ".install-ok" marker written after staged verification;
+     * legacy installs are accepted only with plausible file sizes.
+     * Whisper files must match the known exact size.
+     */
     fun isDownloaded(context: Context, model: AsrModel): Boolean {
         val f = modelFile(context, model)
         return if (model.isSherpa) {
-            File(f, "model.int8.onnx").exists() && File(f, "tokens.txt").exists()
+            val onnx = File(f, "model.int8.onnx")
+            val tokens = File(f, "tokens.txt")
+            val marker = File(f, ".install-ok")
+            val plausible = onnx.exists() && onnx.length() > 10_000_000 &&
+                tokens.exists() && tokens.length() > 0
+            plausible && (!marker.exists() ||
+                runCatching { marker.readText() }.getOrDefault("")
+                    .trim().equals(model.sha256, ignoreCase = true))
         } else {
-            f.exists() && f.length() > 1_000_000
+            f.exists() && (if (model.sizeBytes > 0) {
+                f.length() == model.sizeBytes
+            } else {
+                f.length() > 1_000_000
+            })
         }
+    }
+
+    /** Verifies a staged sherpa model dir before it replaces the live one. */
+    private fun verifySherpaDir(dir: File): Boolean {
+        val onnx = File(dir, "model.int8.onnx")
+        val tokens = File(dir, "tokens.txt")
+        return onnx.exists() && onnx.length() > 10_000_000 &&
+            tokens.exists() && tokens.length() > 0
     }
 
     fun selectedModel(context: Context): AsrModel {
@@ -104,17 +131,53 @@ object ModelManager {
         onProgress(st.fraction)
     }
 
-    /** Installs a verified download: extract (sherpa) or rename into place. */
+    /**
+     * Installs a verified download. M10: sherpa archives extract into a
+     * staging dir, are verified there, and only then atomically replace
+     * the live dir; the archive is deleted only after a successful
+     * replace, so a mid-extract failure never destroys a working model.
+     */
     fun installDownloaded(context: Context, model: AsrModel, downloaded: File) {
         val target = modelFile(context, model)
         if (model.isSherpa) {
-            target.mkdirs()
-            extractTarBz2(downloaded, target)
-            downloaded.delete()
-            check(isDownloaded(context, model)) { "解压后模型文件不完整" }
+            val staging = File(modelDir(context), model.fileName + ".staging")
+            val backup = File(modelDir(context), model.fileName + ".backup")
+            staging.deleteRecursively()
+            staging.mkdirs()
+            try {
+                extractTarBz2(downloaded, staging)
+                check(verifySherpaDir(staging)) { "解压后模型文件不完整" }
+                File(staging, ".install-ok").writeText(model.sha256)
+                backup.deleteRecursively()
+                val hadTarget = target.exists()
+                if (hadTarget) {
+                    check(target.renameTo(backup)) { "旧模型移出失败" }
+                }
+                if (!staging.renameTo(target)) {
+                    // Restore the previous model before failing.
+                    if (hadTarget) backup.renameTo(target)
+                    error("新模型替换失败")
+                }
+                backup.deleteRecursively()
+                downloaded.delete()
+            } catch (e: Exception) {
+                staging.deleteRecursively()
+                if (!target.exists() && backup.exists()) backup.renameTo(target)
+                throw e
+            }
+            check(isDownloaded(context, model)) { "模型安装后校验失败" }
         } else {
+            val tmpTarget = File(modelDir(context), model.fileName + ".installing")
+            tmpTarget.delete()
+            check(downloaded.renameTo(tmpTarget) || run {
+                downloaded.copyTo(tmpTarget, overwrite = true); true
+            }) { "模型文件移动失败" }
+            if (model.sizeBytes > 0) {
+                check(tmpTarget.length() == model.sizeBytes) { "模型文件大小不符" }
+            }
             if (target.exists()) target.delete()
-            check(downloaded.renameTo(target)) { "模型文件移动失败" }
+            check(tmpTarget.renameTo(target)) { "模型文件移动失败" }
+            downloaded.delete() // no-op after rename; clears the copy case
         }
     }
 
@@ -134,6 +197,8 @@ object ModelManager {
                 val name = entry.name.substringAfter('/', entry.name)
                 if (!entry.isDirectory && name.isNotEmpty()) {
                     val out = File(destDir, name)
+                    // Guard against path traversal in archive entries.
+                    if (!out.canonicalPath.startsWith(destDir.canonicalPath)) continue
                     out.parentFile?.mkdirs()
                     out.outputStream().use { tar.copyTo(it) }
                 }
@@ -163,29 +228,36 @@ object Transcriber {
         val model = ModelManager.selectedModel(context)
         val cache = cacheFile(context, cacheKey, model)
         if (cache.exists()) {
-            return try {
-                Result.success(SubtitleParser.cuesFromJson(cache.readText()))
+            try {
+                return Result.success(SubtitleParser.cuesFromJson(cache.readText()))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Result.failure(e)
+                // M9: a corrupt cache must not poison this video forever —
+                // delete it and regenerate below.
+                cache.delete()
             }
         }
         if (!ModelManager.isDownloaded(context, model)) {
             return Result.failure(Exception("模型未下载，请先在设置里下载字幕模型"))
         }
         return withContext(Dispatchers.Default) {
+            var wav: File? = null
+            var senseRecognizer: OfflineRecognizer? = null
             try {
                 onProgress("提取音频", 0f)
-                val wav = AudioExtractor.extractToWav(context, uri, headers) { f ->
+                wav = AudioExtractor.extractToWav(context, uri, headers) { f ->
                     onProgress("提取音频", f * 0.3f)
                 } ?: return@withContext Result.failure(Exception("音频提取失败（可能没有音轨）"))
+                val wavFile = wav!!
 
-                val durationMs = AudioExtractor.wavDurationMs(wav)
+                val durationMs = AudioExtractor.wavDurationMs(wavFile)
                 val chunkMs = 10 * 60 * 1000L
                 val cues = mutableListOf<SubtitleCue>()
                 var offset = 0L
                 val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
 
-                val senseRecognizer: OfflineRecognizer? = if (model.isSherpa) {
+                senseRecognizer = if (model.isSherpa) {
                     val dir = ModelManager.modelFile(context, model)
                     val config = OfflineRecognizerConfig(
                         modelConfig = OfflineModelConfig(
@@ -204,19 +276,27 @@ object Transcriber {
 
                 while (offset < durationMs) {
                     coroutineContext.ensureActive()
-                    val slice = AudioExtractor.readWavSlice(wav, offset, chunkMs)
+                    val slice = AudioExtractor.readWavSlice(wavFile, offset, chunkMs)
                     if (slice.isEmpty()) break
                     onProgress(
                         "识别字幕",
                         0.3f + 0.7f * (offset.toFloat() / durationMs.coerceAtLeast(1))
                     )
                     if (model.isSherpa) {
-                        val stream = senseRecognizer!!.createStream()
-                        stream.acceptWaveform(slice, 16000)
-                        senseRecognizer.decode(stream)
-                        val result = senseRecognizer.getResult(stream)
-                        cues.addAll(senseVoiceToCues(result.text, result.tokens, result.timestamps, offset))
-                        stream.release()
+                        val recognizer = senseRecognizer!!
+                        val stream = recognizer.createStream()
+                        try {
+                            stream.acceptWaveform(slice, 16000)
+                            recognizer.decode(stream)
+                            val result = recognizer.getResult(stream)
+                            cues.addAll(
+                                senseVoiceToCues(
+                                    result.text, result.tokens, result.timestamps, offset
+                                )
+                            )
+                        } finally {
+                            runCatching { stream.release() }
+                        }
                     } else {
                         val modelPath = ModelManager.modelFile(context, model).absolutePath
                         val json = WhisperJni.transcribe(modelPath, slice, threads, "auto")
@@ -236,14 +316,33 @@ object Transcriber {
                     }
                     offset += chunkMs
                 }
-                senseRecognizer?.release()
-                wav.delete()
-                cache.writeText(SubtitleParser.cuesToJson(cues))
+                // M9: atomic cache write (tmp + fsync + rename) so a
+                // process death mid-write cannot create a corrupt cache.
+                runCatching { writeCacheAtomic(cache, SubtitleParser.cuesToJson(cues)) }
                 onProgress("完成", 1f)
                 Result.success(cues)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Result.failure(e)
+            } finally {
+                // M9: native resources and the temp wav are released on
+                // every path, not just success.
+                runCatching { senseRecognizer?.release() }
+                runCatching { wav?.delete() }
             }
+        }
+    }
+
+    private fun writeCacheAtomic(cache: File, text: String) {
+        val tmp = File(cache.absolutePath + ".tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(text.toByteArray())
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(cache)) {
+            tmp.copyTo(cache, overwrite = true)
+            tmp.delete()
         }
     }
 

@@ -162,6 +162,7 @@ dependencies {
 
     // Coil image loading
     implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("io.coil-kt:coil-video:2.7.0")
 
     // Cloud: HTTP + encrypted token storage + Google authorization
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

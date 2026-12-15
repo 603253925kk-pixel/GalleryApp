@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Public external storage root: covers Download/, Xunlei/, BaiduNetdisk/
+         and every other folder FileScanner walks. -->
+    <external-path name="external_root" path="." />
+    <!-- App-specific external dirs (trash staging, exports) -->
+    <external-files-path name="external_files" path="." />
+    <external-cache-path name="external_cache" path="." />
+    <!-- Internal storage: hidden album copies, motion-photo cache -->
+    <files-path name="internal_files" path="." />
+    <cache-path name="internal_cache" path="." />
+</paths>

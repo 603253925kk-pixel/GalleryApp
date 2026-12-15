@@ -92,9 +92,25 @@ fun DetailsSheet(item: MediaItem, onDismiss: () -> Unit) {
     val context = LocalContext.current
     var exif by remember { mutableStateOf<MediaOps.ExifInfo?>(null) }
     var vinfo by remember { mutableStateOf<MediaOps.VideoInfo?>(null) }
-    LaunchedEffect(item.id) {
-        if (item.isVideo) vinfo = MediaOps.readVideoInfo(context, item)
-        else exif = MediaOps.readExif(context, item)
+    var exifReload by remember { mutableStateOf(0) }
+    // L13: request ACCESS_MEDIA_LOCATION only when EXIF details open, so
+    // the shooting location can be un-redacted; re-read EXIF after grant.
+    val locationLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { exifReload++ }
+    LaunchedEffect(item.id, exifReload) {
+        if (item.isVideo) {
+            vinfo = MediaOps.readVideoInfo(context, item)
+        } else {
+            if (exifReload == 0 &&
+                ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.ACCESS_MEDIA_LOCATION
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                locationLauncher.launch(android.Manifest.permission.ACCESS_MEDIA_LOCATION)
+            }
+            exif = MediaOps.readExif(context, item)
+        }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Color(0xFF1C1C1E)) {
         Column(
@@ -261,17 +277,23 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
         )
     }
 
+    // L10: with neither a PIN nor usable biometrics the album must not
+    // open on a tap — first entry requires setting a PIN.
+    val biometricAvailable = remember {
+        BiometricManager.from(context)
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+    }
+    var pinSet by remember { mutableStateOf(GalleryPrefs.hiddenPin(context) != null) }
+    val needsPinSetup = !pinSet && !biometricAvailable
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+
     LaunchedEffect(Unit) {
         if (!authTried) {
             authTried = true
-            if (GalleryPrefs.hiddenPin(context) == null) {
-                // No PIN set yet: biometric if available, else open directly
-                val can = BiometricManager.from(context)
-                    .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
-                if (can == BiometricManager.BIOMETRIC_SUCCESS) tryBiometric() else unlocked = true
-            } else {
-                tryBiometric()
-            }
+            if (biometricAvailable) tryBiometric()
+            // else: PIN entry (or PIN setup when needsPinSetup) below
         }
     }
 
@@ -290,7 +312,42 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
             ) {
                 Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
                 Spacer(Modifier.height(16.dp))
-                if (GalleryPrefs.hiddenPin(context) != null) {
+                if (needsPinSetup) {
+                    Text(
+                        "首次使用隐藏相册，请先设置一个 PIN",
+                        color = Color.White, fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { newPin = it.filter { c -> c.isDigit() }.take(8) },
+                        label = { Text("设置 PIN（4-8 位数字）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = confirmPin,
+                        onValueChange = { confirmPin = it.filter { c -> c.isDigit() }.take(8) },
+                        label = { Text("再次输入 PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = {
+                        when {
+                            newPin.length < 4 ->
+                                Toast.makeText(context, "PIN 至少 4 位", Toast.LENGTH_SHORT).show()
+                            newPin != confirmPin ->
+                                Toast.makeText(context, "两次输入不一致", Toast.LENGTH_SHORT).show()
+                            else -> {
+                                GalleryPrefs.setHiddenPin(context, newPin)
+                                pinSet = true
+                                unlocked = true
+                            }
+                        }
+                    }) { Text("设置并进入") }
+                } else if (pinSet) {
                     OutlinedTextField(
                         value = pinInput,
                         onValueChange = { pinInput = it.filter { c -> c.isDigit() }.take(8) },

@@ -70,6 +70,10 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items as rowItems
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items as lazyItems
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -123,13 +127,19 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -138,8 +148,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -148,7 +162,13 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.compose.LocalImageLoader
+import coil.request.ImageRequest
 import com.cjy.gallery.data.GalleryPrefs
 import com.cjy.gallery.data.GroupMode
 import com.cjy.gallery.data.MediaItem
@@ -168,11 +188,61 @@ import kotlin.math.roundToInt
 
 private enum class Tab { PHOTOS, ALBUMS, ORGANIZE, CLOUD, TRASH }
 
-private enum class TypeFilter { ALL, PHOTOS, VIDEOS, GIF, SCREENSHOTS, FAVORITES }
+private enum class TypeFilter {
+    ALL, PHOTOS, VIDEOS, GIF, SCREENSHOTS, FAVORITES
+}
 
 private enum class CollectionKind { FAVORITES, SCREENSHOTS, DOWNLOADS, VIDEOS, GIF, LARGE }
 
 private enum class OrganizeFilter { ALL, SCREENSHOTS, VIDEOS, PHOTOS }
+
+// H5: savers so key UI state survives fold/unfold recreation and process death.
+private fun <T : Enum<T>> enumSaver(values: Array<T>): Saver<T, String> = Saver(
+    save = { it.name },
+    restore = { name -> values.firstOrNull { it.name == name } ?: values.first() }
+)
+
+private fun <T : Enum<T>> nullableEnumSaver(values: Array<T>): Saver<T?, String> = Saver(
+    save = { it?.name ?: "" },
+    restore = { name -> values.firstOrNull { it.name == name } }
+)
+
+private val longSetSaver: Saver<Set<Long>, Any> = listSaver(
+    save = { it.toList() },
+    restore = { it.toSet() }
+)
+
+private val longListSaver: Saver<List<Long>, Any> = listSaver(
+    save = { it },
+    restore = { it }
+)
+
+// L15: shared formatters (main-thread use only) instead of one per item.
+private val searchDateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+private val monthFmt = SimpleDateFormat("yyyy年M月", Locale.CHINA)
+
+/** H18: image/video/partial media access, tracked separately. */
+private data class MediaAccess(
+    val images: Boolean,
+    val videos: Boolean,
+    val partial: Boolean
+) {
+    val any: Boolean get() = images || videos || partial
+    val full: Boolean get() = images && videos
+}
+
+private fun checkMediaAccess(context: android.content.Context): MediaAccess {
+    fun granted(p: String) = ContextCompat.checkSelfPermission(
+        context, p
+    ) == PackageManager.PERMISSION_GRANTED
+    val partial = Build.VERSION.SDK_INT >= 34 &&
+        granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+    return MediaAccess(
+        images = granted(Manifest.permission.READ_MEDIA_IMAGES),
+        videos = granted(Manifest.permission.READ_MEDIA_VIDEO),
+        partial = partial
+    )
+}
 
 @OptIn(
     ExperimentalMaterial3Api::class,
@@ -184,66 +254,158 @@ fun GalleryApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var hasPermission by remember { mutableStateOf(checkMediaPermission(context)) }
+    // H18: partial ("select photos") access is a usable state, not a dead end.
+    var mediaAccess by remember { mutableStateOf(checkMediaAccess(context)) }
+    val hasPermission = mediaAccess.any
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        hasPermission = result.values.any { it } || checkMediaPermission(context)
+    ) {
+        mediaAccess = checkMediaAccess(context)
+    }
+    fun requestMediaPermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
+        if (Build.VERSION.SDK_INT >= 34) {
+            perms += Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        }
+        permissionLauncher.launch(perms.toTypedArray())
     }
 
     var items by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var trashed by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     var scanning by remember { mutableStateOf(false) }
     var scannedCount by remember { mutableIntStateOf(0) }
-    var showSettings by remember { mutableStateOf(false) }
-    var showDuplicates by remember { mutableStateOf(false) }
-    var showHidden by remember { mutableStateOf(false) }
+    var hasAllFiles by remember {
+        mutableStateOf(com.cjy.gallery.data.FileScanner.hasAllFilesAccess())
+    }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showDuplicates by rememberSaveable { mutableStateOf(false) }
+    var showHidden by rememberSaveable { mutableStateOf(false) }
     var networkItem by remember { mutableStateOf<MediaItem?>(null) }
-    var tab by remember { mutableStateOf(Tab.PHOTOS) }
-    var viewerIndex by remember { mutableIntStateOf(-1) }
-    var viewerItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var albumFilter by remember { mutableStateOf<Long?>(null) }
-    var albumPathFilter by remember { mutableStateOf<String?>(null) }
-    var collectionFilter by remember { mutableStateOf<CollectionKind?>(null) }
+    var externalItem by remember { mutableStateOf<MediaItem?>(null) }
+    var tab by rememberSaveable(stateSaver = enumSaver(Tab.values())) {
+        mutableStateOf(Tab.PHOTOS)
+    }
+    // H5+H7: the viewer stores ids (saveable) and resolves items live, so
+    // deletions shrink the visible pager immediately.
+    var viewerIds by rememberSaveable(stateSaver = longListSaver) {
+        mutableStateOf<List<Long>>(emptyList())
+    }
+    var viewerStartId by rememberSaveable { mutableStateOf(Long.MIN_VALUE) }
+    var albumFilter by rememberSaveable { mutableStateOf<Long?>(null) }
+    var albumPathFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    var collectionFilter by rememberSaveable(
+        stateSaver = nullableEnumSaver(CollectionKind.values())
+    ) { mutableStateOf<CollectionKind?>(null) }
     // Grid / search / selection
     var gridColumns by remember { mutableIntStateOf(GalleryPrefs.gridColumns(context)) }
     var sortMode by remember { mutableStateOf(GalleryPrefs.sortMode(context)) }
     var groupMode by remember { mutableStateOf(GalleryPrefs.groupMode(context)) }
-    var searchOpen by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
-    var typeFilter by remember { mutableStateOf(TypeFilter.ALL) }
-    var selection by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var typeFilter by rememberSaveable(stateSaver = enumSaver(TypeFilter.values())) {
+        mutableStateOf(TypeFilter.ALL)
+    }
+    var selection by rememberSaveable(stateSaver = longSetSaver) {
+        mutableStateOf<Set<Long>>(emptySet())
+    }
     val selectionMode = selection.isNotEmpty()
+    // M19: grid scroll states live in the shell (saveable), so overlays and
+    // tab switches never reset scroll position.
+    val photosGridState = rememberLazyGridState()
+    val albumsGridState = rememberLazyGridState()
+    val trashGridState = rememberLazyGridState()
     var themeMode by remember { mutableStateOf(GalleryPrefs.themeMode(context)) }
     var dynamicColor by remember { mutableStateOf(GalleryPrefs.dynamicColor(context)) }
     var showCreateAlbum by remember { mutableStateOf(false) }
     var sortMenuOpen by remember { mutableStateOf(false) }
     var albumMenuTarget by remember { mutableStateOf<com.cjy.gallery.data.Album?>(null) }
-    var organizeFilter by remember { mutableStateOf(OrganizeFilter.ALL) }
-    var organizeAlbum by remember { mutableStateOf<Long?>(null) }
-    var organizeMonth by remember { mutableStateOf<String?>(null) }
+    var organizeFilter by rememberSaveable(
+        stateSaver = enumSaver(OrganizeFilter.values())
+    ) { mutableStateOf(OrganizeFilter.ALL) }
+    var organizeAlbum by rememberSaveable { mutableStateOf<Long?>(null) }
+    var organizeMonth by rememberSaveable { mutableStateOf<String?>(null) }
     var showManageMediaTip by remember { mutableStateOf(false) }
 
-    // PendingIntent (consent) launcher for trash/favorite/delete/write requests
+    // M15: guarded reload with error state; trash loads lazily.
+    var reloading by remember { mutableStateOf(false) }
+    var trashStale by remember { mutableStateOf(true) }
+    suspend fun reloadTrash() {
+        MediaRepository.loadMediaResult(context, trashedOnly = true)
+            .onSuccess { trashed = it; trashStale = false }
+    }
+    suspend fun reload() {
+        if (reloading) return
+        reloading = true
+        try {
+            MediaRepository.loadMediaResult(context, trashedOnly = false)
+                .onSuccess { loaded ->
+                    items = loaded
+                    loadError = null
+                    // H9: prune selection to ids that still exist.
+                    val ids = loaded.mapTo(HashSet()) { it.id }
+                    selection = selection intersect ids
+                }
+                .onFailure { loadError = it.message ?: "加载失败" }
+            trashStale = true
+            if (tab == Tab.TRASH) reloadTrash()
+        } finally {
+            reloading = false
+            loading = false
+        }
+    }
+
+    // PendingIntent (consent) launcher for trash/favorite/delete/write requests.
+    // L8/L9: callbacks are tied to the specific request that staged them;
+    // a cancelled consent runs the cancel path (rollback, clear staged ops)
+    // instead of silently firing on the next unrelated grant.
     var afterConsent by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var afterConsentCancelled by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var consentMoveId by remember { mutableLongStateOf(-1L) }
+    var consentRenameId by remember { mutableLongStateOf(-1L) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        val moveId = consentMoveId
+        val renameId = consentRenameId
+        consentMoveId = -1L
+        consentRenameId = -1L
         if (result.resultCode == Activity.RESULT_OK) {
-            MediaRepository.retryPendingMove(context)
-            afterConsent?.invoke()
+            scope.launch {
+                if (moveId >= 0) MediaRepository.retryPendingMove(context, moveId)
+                if (renameId >= 0) MediaOps.retryPendingRename(context, renameId)
+                afterConsent?.invoke()
+                afterConsent = null
+                afterConsentCancelled = null
+                reload()
+            }
+        } else {
+            if (moveId >= 0) MediaRepository.clearPendingMove(moveId)
+            if (renameId >= 0) MediaOps.clearPendingRename(renameId)
+            afterConsentCancelled?.invoke()
+            afterConsent = null
+            afterConsentCancelled = null
+            scope.launch { reload() }
         }
-        afterConsent = null
-        scope.launch { reloadAll(context, { items = it }, { trashed = it }) }
     }
 
-    fun launchConsent(pending: android.app.PendingIntent?, after: (() -> Unit)? = null) {
+    fun launchConsent(
+        pending: android.app.PendingIntent?,
+        after: (() -> Unit)? = null,
+        onCancelled: (() -> Unit)? = null
+    ) {
         if (pending == null) {
             after?.invoke()
-            scope.launch { reloadAll(context, { items = it }, { trashed = it }) }
+            scope.launch { reload() }
         } else {
             afterConsent = after
+            afterConsentCancelled = onCancelled
+            consentMoveId = MediaRepository.pendingMove?.requestId ?: -1L
+            consentRenameId = MediaOps.pendingRename?.requestId ?: -1L
             consentLauncher.launch(
                 IntentSenderRequest.Builder(pending.intentSender).build()
             )
@@ -251,16 +413,18 @@ fun GalleryApp() {
     }
 
     fun runFolderScan() {
+        if (scanning) return // M15 re-entrancy guard
         scope.launch {
             scanning = true
             scannedCount = 0
+            val index = com.cjy.gallery.data.IndexDb(context)
             try {
-                val index = com.cjy.gallery.data.IndexDb(context)
-                val collected = mutableListOf<com.cjy.gallery.data.ScannedFile>()
+                var found = 0
                 suspend fun absorb(batch: List<com.cjy.gallery.data.ScannedFile>) {
-                    collected += batch
-                    scannedCount = collected.size
-                    items = MediaRepository.mergeScanned(items, collected)
+                    found += batch.size
+                    scannedCount = found
+                    // M15: incremental merge of just this batch.
+                    items = MediaRepository.mergeScannedBatch(items, batch)
                 }
                 if (GallerySettings.scanDownloads(context)) {
                     com.cjy.gallery.data.FileScanner.scanFileDirs(
@@ -274,16 +438,58 @@ fun GalleryApp() {
                 }
             } catch (e: Exception) {
                 // scan is best-effort; MediaStore library remains usable
+            } finally {
+                runCatching { index.close() }
+                scanning = false
             }
-            scanning = false
         }
+    }
+
+    // H9: changing tab/filter/search clears the selection so a stale
+    // selection can never act on photos the user is not looking at. The
+    // first run is skipped so a saveable-restored selection survives.
+    var selectionClearPrimed by remember { mutableStateOf(false) }
+    LaunchedEffect(
+        tab, albumFilter, albumPathFilter, collectionFilter, typeFilter, searchQuery
+    ) {
+        if (!selectionClearPrimed) {
+            selectionClearPrimed = true
+            return@LaunchedEffect
+        }
+        selection = emptySet()
+    }
+
+    // M15: trash list loads on first entry to the trash tab, not at startup.
+    LaunchedEffect(tab) {
+        if (tab == Tab.TRASH && trashStale && hasPermission) reloadTrash()
+    }
+
+    // M16/H18: refresh permission + all-files state when returning from
+    // system settings screens.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                mediaAccess = checkMediaAccess(context)
+                hasAllFiles = com.cjy.gallery.data.FileScanner.hasAllFilesAccess()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // L13: opened via ACTION_VIEW from another app → show that item.
+    LaunchedEffect(Unit) {
+        val intent = (context as? Activity)?.intent ?: return@LaunchedEffect
+        if (intent.action != Intent.ACTION_VIEW) return@LaunchedEffect
+        val data = intent.data ?: return@LaunchedEffect
+        externalItem = externalViewItem(context, data, intent.type)
     }
 
     LaunchedEffect(hasPermission) {
         if (hasPermission) {
             loading = true
-            reloadAll(context, { items = it }, { trashed = it })
-            loading = false
+            reload()
             // Purge app file-trash older than retention; warm thumbnail cache
             withContext(Dispatchers.IO) {
                 val retentionMs = GalleryPrefs.trashRetentionDays(context) * 86_400_000L
@@ -293,6 +499,7 @@ fun GalleryApp() {
                 }
             }
             ThumbLoader.prefetch(context, items)
+            com.cjy.gallery.data.DriveBackup.scheduleAutoBackup(context)
             if (!MediaRepository.canManageMedia(context)) showManageMediaTip = true
             if (GallerySettings.autoScan(context)) runFolderScan()
         }
@@ -312,98 +519,54 @@ fun GalleryApp() {
         darkTheme -> androidx.compose.material3.darkColorScheme()
         else -> androidx.compose.material3.lightColorScheme()
     }
+    // M17: explicit Coil loader with bounded caches + video frame decoder
+    // so video covers/thumbnails decode through Coil too.
+    val imageLoader = remember(context) {
+        ImageLoader.Builder(context)
+            .components {
+                add(coil.decode.VideoFrameDecoder.Factory())
+            }
+            .memoryCache {
+                coil.memory.MemoryCache.Builder(context)
+                    .maxSizePercent(0.2)
+                    .build()
+            }
+            .crossfade(true)
+            .build()
+    }
     MaterialTheme(colorScheme = colorScheme) {
+      CompositionLocalProvider(LocalImageLoader provides imageLoader) {
         if (!hasPermission) {
-            PermissionScreen(onRequest = {
-                permissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.READ_MEDIA_IMAGES,
-                        Manifest.permission.READ_MEDIA_VIDEO
-                    )
-                )
-            })
-            return@MaterialTheme
+            PermissionScreen(onRequest = { requestMediaPermissions() })
+            return@CompositionLocalProvider
         }
 
-        if (showSettings) {
-            BackHandler { showSettings = false }
-            SettingsScreen(
-                onClose = { showSettings = false },
-                onThemeChanged = {
-                    themeMode = GalleryPrefs.themeMode(context)
-                    dynamicColor = GalleryPrefs.dynamicColor(context)
-                    gridColumns = GalleryPrefs.gridColumns(context)
-                },
-                onRescan = {
-                    showSettings = false
-                    scope.launch {
-                        reloadAll(context, { items = it }, { trashed = it })
-                        runFolderScan()
-                    }
-                },
-                onOpenDuplicates = {
-                    showSettings = false
-                    showDuplicates = true
-                },
-                onOpenNetworkVideo = { url ->
-                    showSettings = false
-                    networkItem = networkVideoItem(url)
-                }
+        // M20: albums computed once per items change, reused everywhere.
+        val albums = remember(items) { MediaRepository.albumsOf(items) }
+        // H7: viewer items resolved live by id from the current library.
+        val itemsById = remember(items) { items.associateBy { it.id } }
+        val liveViewerItems = remember(viewerIds, itemsById) {
+            viewerIds.mapNotNull { itemsById[it] }
+        }
+        // H9: the shown (filtered) list is computed once at shell level so
+        // select-all and the grid always agree on the same set.
+        val shown = remember(
+            items, albumFilter, albumPathFilter, collectionFilter,
+            searchQuery, typeFilter, sortMode
+        ) {
+            applyFilters(
+                items, albumFilter, albumPathFilter, collectionFilter,
+                searchQuery, typeFilter, sortMode
             )
-            return@MaterialTheme
         }
 
-        if (showDuplicates) {
-            BackHandler { showDuplicates = false }
-            DuplicatesScreen(
-                items = items,
-                onClose = { showDuplicates = false },
-                onTrashItems = { toTrash ->
-                    val mediaStoreUris = toTrash
-                        .filter { it.uri.scheme == "content" }
-                        .map { it.uri }
-                    if (mediaStoreUris.isNotEmpty()) {
-                        launchConsent(
-                            MediaRepository.trashRequest(context, mediaStoreUris, true)
-                        )
-                    }
-                    // File-based items: move into app trash dir (recoverable by file)
-                    scope.launch(Dispatchers.IO) {
-                        val trashDir = java.io.File(
-                            context.getExternalFilesDir(null), "trash"
-                        ).apply { mkdirs() }
-                        toTrash.filter { it.filePath != null && it.uri.scheme != "content" }
-                            .forEach { item ->
-                                runCatching {
-                                    val src = java.io.File(item.filePath!!)
-                                    src.renameTo(
-                                        java.io.File(
-                                            trashDir,
-                                            "${System.currentTimeMillis()}_${src.name}"
-                                        )
-                                    )
-                                }
-                            }
-                        reloadAll(context, { items = it }, { trashed = it })
-                    }
-                }
-            )
-            return@MaterialTheme
-        }
-
-        if (showHidden) {
-            BackHandler { showHidden = false }
-            HiddenAlbumScreen(
-                onClose = { showHidden = false },
-                onRestored = {
-                    scope.launch { reloadAll(context, { items = it }, { trashed = it }) }
-                }
-            )
-            return@MaterialTheme
-        }
+        Box(Modifier.fillMaxSize()) {
 
         // Back from a non-home tab returns to Photos instead of exiting
-        BackHandler(enabled = tab != Tab.PHOTOS && viewerIndex < 0 && networkItem == null) {
+        BackHandler(
+            enabled = tab != Tab.PHOTOS && viewerIds.isEmpty() &&
+                networkItem == null && externalItem == null
+        ) {
             tab = Tab.PHOTOS
             albumFilter = null
             albumPathFilter = null
@@ -412,7 +575,11 @@ fun GalleryApp() {
         BackHandler(enabled = selectionMode) { selection = emptySet() }
 
         SharedTransitionLayout {
-            val viewerOpen = viewerIndex >= 0 || networkItem != null
+            val singleItem = externalItem ?: networkItem
+            // Require resolved items so a restored viewer (process death)
+            // waits for the library load instead of closing on empty.
+            val viewerOpen = (viewerIds.isNotEmpty() && liveViewerItems.isNotEmpty()) ||
+                singleItem != null
             AnimatedContent(
                 targetState = viewerOpen,
                 transitionSpec = {
@@ -421,16 +588,21 @@ fun GalleryApp() {
                 label = "viewerTransition"
             ) { open ->
                 if (open) {
-                    val vItems = networkItem?.let { listOf(it) } ?: viewerItems
-                    val vStart = if (networkItem != null) 0 else viewerIndex
+                    val vItems = singleItem?.let { listOf(it) } ?: liveViewerItems
+                    val vStart = if (singleItem != null) 0 else {
+                        liveViewerItems.indexOfFirst { it.id == viewerStartId }
+                            .coerceAtLeast(0)
+                    }
                     ViewerScreen(
                         items = vItems,
                         startIndex = vStart,
                         sharedScope = this@SharedTransitionLayout,
                         animatedScope = this@AnimatedContent,
                         onClose = {
-                            viewerIndex = -1
+                            viewerIds = emptyList()
+                            viewerStartId = Long.MIN_VALUE
                             networkItem = null
+                            externalItem = null
                         },
                         onTrash = { item ->
                             if (item.uri.scheme == "content") {
@@ -448,9 +620,7 @@ fun GalleryApp() {
                                             src.renameTo(java.io.File(trashDir, src.name))
                                         }
                                     }
-                                    withContext(Dispatchers.Main) {
-                                        reloadAll(context, { items = it }, { trashed = it })
-                                    }
+                                    reload()
                                 }
                             }
                         },
@@ -471,9 +641,7 @@ fun GalleryApp() {
                                     if (src.exists()) {
                                         runCatching { src.renameTo(dst) }
                                     }
-                                    withContext(Dispatchers.Main) {
-                                        reloadAll(context, { items = it }, { trashed = it })
-                                    }
+                                    reload()
                                 }
                             }
                         },
@@ -485,27 +653,68 @@ fun GalleryApp() {
                             )
                         },
                         onMove = { item, path ->
-                            launchConsent(
-                                MediaRepository.moveToAlbum(context, listOf(item.uri), path)
-                            )
+                            scope.launch {
+                                launchConsent(
+                                    MediaRepository.moveToAlbum(context, listOf(item.uri), path)
+                                )
+                            }
                         },
                         onHide = { item ->
                             scope.launch {
-                                if (com.cjy.gallery.data.HiddenStore.hide(context, item)) {
+                                val entry = com.cjy.gallery.data.HiddenStore.hide(context, item)
+                                if (entry == null) {
+                                    Toast.makeText(context, "隐藏失败", Toast.LENGTH_SHORT).show()
+                                    return@launch
+                                }
+                                // L9: only close + report success once the
+                                // original is actually deleted; a cancelled
+                                // consent rolls the hidden copy back.
+                                val finishHide = {
+                                    viewerIds = emptyList()
+                                    viewerStartId = Long.MIN_VALUE
+                                    Toast.makeText(
+                                        context, "已移入隐藏相册", Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                if (item.uri.scheme == "content") {
                                     launchConsent(
-                                        MediaRepository.deleteRequest(context, listOf(item.uri))
+                                        MediaRepository.deleteRequest(
+                                            context, listOf(item.uri)
+                                        ),
+                                        after = finishHide,
+                                        onCancelled = {
+                                            scope.launch {
+                                                com.cjy.gallery.data.HiddenStore
+                                                    .rollbackHide(context, entry)
+                                                Toast.makeText(
+                                                    context, "已取消隐藏", Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
                                     )
-                                    viewerIndex = -1
-                                    Toast.makeText(context, "已移入隐藏相册", Toast.LENGTH_SHORT).show()
+                                } else if (item.filePath != null) {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching { java.io.File(item.filePath).delete() }
+                                    }
+                                    finishHide()
+                                    reload()
                                 } else {
+                                    com.cjy.gallery.data.HiddenStore.rollbackHide(context, entry)
                                     Toast.makeText(context, "隐藏失败", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         },
-                        onSaved = {
-                            scope.launch { reloadAll(context, { items = it }, { trashed = it }) }
+                        onRename = { item, newName ->
+                            scope.launch {
+                                launchConsent(
+                                    MediaOps.renameRequest(context, item, newName)
+                                )
+                            }
                         },
-                        albums = MediaRepository.albumsOf(items).map { it.name to it.relativePath } +
+                        onSaved = {
+                            scope.launch { reload() }
+                        },
+                        albums = albums.map { it.name to it.relativePath } +
                             GalleryPrefs.customAlbums(context).map { it.name to it.relativePath }
                     )
                 } else {
@@ -523,7 +732,8 @@ fun GalleryApp() {
                             actions = {
                                 val selectedItems = items.filter { it.id in selection }
                                 TextButton(onClick = {
-                                    selection = items.map { it.id }.toSet()
+                                    // H9: select-all covers only the shown list.
+                                    selection = shown.map { it.id }.toSet()
                                 }) { Text("全选") }
                                 IconButton(onClick = {
                                     context.startActivity(
@@ -565,8 +775,7 @@ fun GalleryApp() {
                                                 .firstOrNull { it.relativePath == albumPathFilter }?.name
                                                 ?: "相册"
                                         albumFilter != null ->
-                                            MediaRepository.albumsOf(items)
-                                                .firstOrNull { it.bucketId == albumFilter }?.name ?: "相册"
+                                            albums.firstOrNull { it.bucketId == albumFilter }?.name ?: "相册"
                                         else -> when (tab) {
                                             Tab.PHOTOS -> "照片"
                                             Tab.ALBUMS -> "相册"
@@ -739,54 +948,99 @@ fun GalleryApp() {
                     androidx.compose.material3.LoadingIndicator(
                         Modifier.align(Alignment.Center)
                     )
+                } else if (loadError != null && items.isEmpty()) {
+                    // M15: explicit error state with retry.
+                    Column(
+                        Modifier.align(Alignment.Center).padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text("照片加载失败", fontSize = 17.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            loadError ?: "", color = Color.Gray, fontSize = 13.sp
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Button(onClick = { scope.launch { loading = true; reload() } }) {
+                            Text("重试")
+                        }
+                    }
                 } else when (tab) {
                     Tab.PHOTOS -> {
-                        val shown = remember(
-                            items, albumFilter, albumPathFilter, collectionFilter,
-                            searchQuery, typeFilter, sortMode
-                        ) {
-                            applyFilters(
-                                items, albumFilter, albumPathFilter, collectionFilter,
-                                searchQuery, typeFilter, sortMode
-                            )
-                        }
-                        androidx.compose.material3.pulltorefresh.PullToRefreshBox(
-                            isRefreshing = scanning,
-                            onRefresh = {
-                                scope.launch {
-                                    reloadAll(context, { items = it }, { trashed = it })
-                                    runFolderScan()
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            PhotoGrid(
-                                items = shown,
-                                columns = gridColumns,
-                                groupMode = groupMode,
-                                selection = selection,
-                                sharedScope = this@SharedTransitionLayout,
-                                animatedScope = this@AnimatedContent,
-                                onColumnsChange = { c ->
-                                    gridColumns = c
-                                    GalleryPrefs.setGridColumns(context, c)
-                                },
-                                onOpen = { item ->
-                                    if (selectionMode) {
-                                        selection = toggleSelection(selection, item.id)
-                                    } else {
-                                        viewerItems = shown
-                                        viewerIndex = shown.indexOfFirst { it.id == item.id }
+                        Column(Modifier.fillMaxSize()) {
+                            // H18: partial-access banner with a way to manage
+                            // the selected subset.
+                            if (!mediaAccess.full) {
+                                AccessBanner(
+                                    text = when {
+                                        mediaAccess.partial ->
+                                            "你只授权了部分照片，这里显示的是所选照片"
+                                        !mediaAccess.images -> "未授权照片，仅显示视频"
+                                        else -> "未授权视频，仅显示照片"
+                                    },
+                                    actionLabel = "管理所选照片",
+                                    onAction = { requestMediaPermissions() }
+                                )
+                            }
+                            // M16: download scan needs all-files access.
+                            if (!hasAllFiles && GallerySettings.scanDownloads(context)) {
+                                AccessBanner(
+                                    text = "下载目录（迅雷/百度等）扫描需要「所有文件访问」权限",
+                                    actionLabel = "去授权",
+                                    onAction = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(
+                                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                    android.net.Uri.parse(
+                                                        "package:${context.packageName}"
+                                                    )
+                                                )
+                                            )
+                                        }
                                     }
-                                },
-                                onLongPress = { item ->
-                                    selection = toggleSelection(selection, item.id)
-                                }
-                            )
+                                )
+                            }
+                            androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+                                    isRefreshing = scanning,
+                                    onRefresh = {
+                                        scope.launch {
+                                            reload()
+                                            runFolderScan()
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    PhotoGrid(
+                                        items = shown,
+                                        gridState = photosGridState,
+                                        columns = gridColumns,
+                                        groupMode = groupMode,
+                                        selection = selection,
+                                        sharedScope = this@SharedTransitionLayout,
+                                        animatedScope = this@AnimatedContent,
+                                        onColumnsChange = { c ->
+                                            gridColumns = c
+                                            GalleryPrefs.setGridColumns(context, c)
+                                        },
+                                        onOpen = { item ->
+                                            if (selectionMode) {
+                                                selection = toggleSelection(selection, item.id)
+                                            } else {
+                                                viewerIds = shown.map { it.id }
+                                                viewerStartId = item.id
+                                            }
+                                        },
+                                        onLongPress = { item ->
+                                            selection = toggleSelection(selection, item.id)
+                                        }
+                                    )
+                            }
                         }
                     }
                     Tab.ALBUMS -> AlbumList(
                         items = items,
+                        albums = albums,
+                        gridState = albumsGridState,
                         onOpenAlbum = { bucketId ->
                             albumFilter = bucketId
                             albumPathFilter = null
@@ -816,7 +1070,7 @@ fun GalleryApp() {
                             OrganizeFilterBar(
                                 filter = organizeFilter,
                                 onFilter = { organizeFilter = it },
-                                albums = MediaRepository.albumsOf(items),
+                                albums = albums,
                                 selectedAlbum = organizeAlbum,
                                 onAlbum = { organizeAlbum = it },
                                 months = monthsOf(items),
@@ -825,8 +1079,10 @@ fun GalleryApp() {
                             )
                             OrganizeMode(
                                 items = filtered,
-                                albumPaths = MediaRepository.albumsOf(items)
-                                    .map { it.name to it.relativePath },
+                                sessionKey = listOf(
+                                    organizeFilter, organizeAlbum, organizeMonth
+                                ),
+                                albumPaths = albums.map { it.name to it.relativePath },
                                 onTrash = { item ->
                                     launchConsent(
                                         MediaRepository.trashRequest(
@@ -842,11 +1098,13 @@ fun GalleryApp() {
                                     )
                                 },
                                 onMove = { item, path ->
-                                    launchConsent(
-                                        MediaRepository.moveToAlbum(
-                                            context, listOf(item.uri), path
+                                    scope.launch {
+                                        launchConsent(
+                                            MediaRepository.moveToAlbum(
+                                                context, listOf(item.uri), path
+                                            )
                                         )
-                                    )
+                                    }
                                 },
                                 onBackup = { item ->
                                     val baidu =
@@ -891,11 +1149,13 @@ fun GalleryApp() {
                                                 context, listOf(last.item.uri), false
                                             )
                                         )
-                                        OrganizeAction.MOVE -> launchConsent(
-                                            MediaRepository.moveToAlbum(
-                                                context, listOf(last.item.uri), last.fromPath
+                                        OrganizeAction.MOVE -> scope.launch {
+                                            launchConsent(
+                                                MediaRepository.moveToAlbum(
+                                                    context, listOf(last.item.uri), last.fromPath
+                                                )
                                             )
-                                        )
+                                        }
                                         OrganizeAction.KEEP -> {}
                                     }
                                 },
@@ -906,6 +1166,7 @@ fun GalleryApp() {
                     Tab.CLOUD -> CloudTab()
                     Tab.TRASH -> TrashList(
                         items = trashed,
+                        gridState = trashGridState,
                         onRestore = { item ->
                             launchConsent(
                                 MediaRepository.trashRequest(context, listOf(item.uri), false)
@@ -993,11 +1254,13 @@ fun GalleryApp() {
                             val newPath = "Pictures/${renameText.trim()}/"
                             val albumItems = items.filter { it.bucketId == album.bucketId }
                             if (albumItems.isNotEmpty()) {
-                                launchConsent(
-                                    MediaRepository.moveToAlbum(
-                                        context, albumItems.map { it.uri }, newPath
+                                scope.launch {
+                                    launchConsent(
+                                        MediaRepository.moveToAlbum(
+                                            context, albumItems.map { it.uri }, newPath
+                                        )
                                     )
-                                )
+                                }
                             }
                             GalleryPrefs.renameCustomAlbum(context, album.relativePath, renameText)
                             showRename = false
@@ -1018,11 +1281,13 @@ fun GalleryApp() {
                         TextButton(onClick = {
                             val albumItems = items.filter { it.bucketId == album.bucketId }
                             if (albumItems.isNotEmpty()) {
-                                launchConsent(
-                                    MediaRepository.moveToAlbum(
-                                        context, albumItems.map { it.uri }, "Pictures/"
+                                scope.launch {
+                                    launchConsent(
+                                        MediaRepository.moveToAlbum(
+                                            context, albumItems.map { it.uri }, "Pictures/"
+                                        )
                                     )
-                                )
+                                }
                             }
                             GalleryPrefs.removeCustomAlbum(context, album.relativePath)
                             showDelete = false
@@ -1038,6 +1303,96 @@ fun GalleryApp() {
                 } // else (Scaffold)
             } // AnimatedContent
         } // SharedTransitionLayout
+
+        // M19: settings / duplicates / hidden render as overlays on top of
+        // the shell instead of replacing it, so grid scroll state and the
+        // viewer survive the round trip.
+        if (showSettings) {
+            BackHandler { showSettings = false }
+            Box(
+                Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                SettingsScreen(
+                    onClose = { showSettings = false },
+                    onThemeChanged = {
+                        themeMode = GalleryPrefs.themeMode(context)
+                        dynamicColor = GalleryPrefs.dynamicColor(context)
+                        gridColumns = GalleryPrefs.gridColumns(context)
+                    },
+                    onRescan = {
+                        showSettings = false
+                        scope.launch {
+                            reload()
+                            runFolderScan()
+                        }
+                    },
+                    onOpenDuplicates = {
+                        showSettings = false
+                        showDuplicates = true
+                    },
+                    onOpenNetworkVideo = { url ->
+                        showSettings = false
+                        networkItem = networkVideoItem(url)
+                    }
+                )
+            }
+        }
+
+        if (showDuplicates) {
+            BackHandler { showDuplicates = false }
+            Box(
+                Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                DuplicatesScreen(
+                    items = items,
+                    onClose = { showDuplicates = false },
+                    onTrashItems = { toTrash ->
+                        val mediaStoreUris = toTrash
+                            .filter { it.uri.scheme == "content" }
+                            .map { it.uri }
+                        if (mediaStoreUris.isNotEmpty()) {
+                            launchConsent(
+                                MediaRepository.trashRequest(context, mediaStoreUris, true)
+                            )
+                        }
+                        // File-based items: move into app trash dir (recoverable by file)
+                        scope.launch(Dispatchers.IO) {
+                            val trashDir = java.io.File(
+                                context.getExternalFilesDir(null), "trash"
+                            ).apply { mkdirs() }
+                            toTrash.filter { it.filePath != null && it.uri.scheme != "content" }
+                                .forEach { item ->
+                                    runCatching {
+                                        val src = java.io.File(item.filePath!!)
+                                        src.renameTo(
+                                            java.io.File(
+                                                trashDir,
+                                                "${System.currentTimeMillis()}_${src.name}"
+                                            )
+                                        )
+                                    }
+                                }
+                            reload()
+                        }
+                    }
+                )
+            }
+        }
+
+        if (showHidden) {
+            BackHandler { showHidden = false }
+            Box(Modifier.fillMaxSize().background(Color.Black)) {
+                HiddenAlbumScreen(
+                    onClose = { showHidden = false },
+                    onRestored = {
+                        scope.launch { reload() }
+                    }
+                )
+            }
+        }
+        } // Box (shell + overlays)
 
         if (showManageMediaTip) {
             AlertDialog(
@@ -1066,26 +1421,59 @@ fun GalleryApp() {
                 }
             )
         }
+      } // CompositionLocalProvider
     }
 }
 
-private suspend fun reloadAll(
-    context: android.content.Context,
-    setItems: (List<MediaItem>) -> Unit,
-    setTrashed: (List<MediaItem>) -> Unit
-) {
-    setItems(MediaRepository.loadMedia(context, trashedOnly = false))
-    setTrashed(MediaRepository.loadMedia(context, trashedOnly = true))
+/** H18/M16: in-grid guidance banner with a single action. */
+@Composable
+private fun AccessBanner(text: String, actionLabel: String, onAction: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onAction) { Text(actionLabel) }
+    }
 }
 
-private fun checkMediaPermission(context: android.content.Context): Boolean {
-    val img = ContextCompat.checkSelfPermission(
-        context, Manifest.permission.READ_MEDIA_IMAGES
-    ) == PackageManager.PERMISSION_GRANTED
-    val vid = ContextCompat.checkSelfPermission(
-        context, Manifest.permission.READ_MEDIA_VIDEO
-    ) == PackageManager.PERMISSION_GRANTED
-    return img || vid
+/** L13: build a viewable item from an ACTION_VIEW uri. */
+private fun externalViewItem(
+    context: android.content.Context,
+    uri: android.net.Uri,
+    intentType: String?
+): MediaItem? {
+    val mime = intentType ?: runCatching { context.contentResolver.getType(uri) }.getOrNull()
+    val name = runCatching {
+        context.contentResolver.query(
+            uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }.getOrNull() ?: uri.lastPathSegment ?: "外部媒体"
+    val isVideo = mime?.startsWith("video/") == true ||
+        com.cjy.gallery.data.FormatSupport.isVideoName(name)
+    return MediaItem(
+        id = -(uri.toString().hashCode().toLong() and 0x7fffffffL) - 500,
+        uri = uri,
+        name = name,
+        isVideo = isVideo,
+        dateTakenMs = System.currentTimeMillis(),
+        dateAddedSec = System.currentTimeMillis() / 1000,
+        bucketId = -998,
+        bucketName = "外部打开",
+        relativePath = "",
+        durationMs = 0,
+        sizeBytes = 0,
+        isFavorite = false,
+        isTrashed = false,
+        filePath = if (uri.scheme == "file") uri.path else null
+    )
 }
 
 @Composable
@@ -1103,6 +1491,7 @@ private fun PermissionScreen(onRequest: () -> Unit) {
 @Composable
 private fun PhotoGrid(
     items: List<MediaItem>,
+    gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     columns: Int,
     groupMode: GroupMode,
     selection: Set<Long>,
@@ -1129,7 +1518,7 @@ private fun PhotoGrid(
     var pinchAccum by remember { mutableFloatStateOf(1f) }
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
-        state = rememberLazyGridState(),
+        state = gridState,
         modifier = Modifier.fillMaxSize()
             .pointerInput(columns) {
                 detectTransformGestures { _, _, zoom, _ ->
@@ -1302,6 +1691,8 @@ private fun networkVideoItem(url: String): MediaItem {
 @Composable
 private fun AlbumList(
     items: List<MediaItem>,
+    albums: List<com.cjy.gallery.data.Album>,
+    gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     onOpenAlbum: (Long) -> Unit,
     onOpenPath: (String) -> Unit,
     onOpenCollection: (CollectionKind) -> Unit,
@@ -1309,8 +1700,9 @@ private fun AlbumList(
     onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit
 ) {
     val context = LocalContext.current
-    val albums = remember(items) { MediaRepository.albumsOf(items) }
-    val custom = remember { GalleryPrefs.customAlbums(context) }
+    // Re-read custom albums whenever items change so a just-created album
+    // appears without leaving the tab.
+    val custom = remember(items) { GalleryPrefs.customAlbums(context) }
     val collections = listOf(
         CollectionKind.FAVORITES to items.count { it.isFavorite },
         CollectionKind.SCREENSHOTS to items.count { isScreenshot(it) },
@@ -1321,6 +1713,7 @@ private fun AlbumList(
     )
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
+        state = gridState,
         modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1368,19 +1761,23 @@ private fun AlbumList(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
             )
         }
+        // M20: custom albums always render, with live count/cover — they
+        // used to vanish from "我的相册" as soon as photos moved in.
         items(custom, key = { "c_" + it.relativePath }) { c ->
             val albumItems = items.filter {
                 it.relativePath.startsWith(c.relativePath, ignoreCase = true)
             }
-            if (albumItems.isEmpty()) {
-                AlbumCard(
-                    name = c.name,
-                    subtitle = "0 项 · 把照片移进来",
-                    coverItem = null,
-                    onClick = { onOpenPath(c.relativePath) },
-                    onLongClick = {}
-                )
-            }
+            AlbumCard(
+                name = c.name,
+                subtitle = if (albumItems.isEmpty()) {
+                    "0 项 · 把照片移进来"
+                } else {
+                    "${albumItems.size} 项"
+                },
+                coverItem = albumItems.firstOrNull(),
+                onClick = { onOpenPath(c.relativePath) },
+                onLongClick = {}
+            )
         }
         items(albums, key = { it.bucketId }) { album ->
             val albumItems = items.filter { it.bucketId == album.bucketId }
@@ -1428,12 +1825,23 @@ private fun AlbumCard(
                     modifier = Modifier.size(40.dp)
                 )
             } else if (coverItem != null) {
-                AsyncImage(
-                    model = coverItem.uri,
-                    contentDescription = name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
+                // M17: covers go through ThumbLoader (grid-size decode,
+                // video frames included) instead of full-size Coil loads.
+                val coverContext = LocalContext.current
+                var coverBmp by remember(coverItem.id) {
+                    mutableStateOf(ThumbLoader.peek(coverItem))
+                }
+                LaunchedEffect(coverItem.id) {
+                    if (coverBmp == null) coverBmp = ThumbLoader.load(coverContext, coverItem)
+                }
+                coverBmp?.let { bmp ->
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
         Spacer(Modifier.height(4.dp))
@@ -1458,12 +1866,15 @@ private fun ViewerScreen(
     onFavorite: (MediaItem) -> Unit,
     onMove: (MediaItem, String) -> Unit,
     onHide: (MediaItem) -> Unit,
+    onRename: (MediaItem, String) -> Unit,
     onSaved: () -> Unit,
     albums: List<Pair<String, String>>
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val pagerState = rememberPagerState(initialPage = startIndex) { items.size }
+    // H7: never start (or stay) out of range.
+    val safeStart = if (items.isEmpty()) 0 else startIndex.coerceIn(0, items.size - 1)
+    val pagerState = rememberPagerState(initialPage = safeStart) { items.size }
     val current = items.getOrNull(pagerState.currentPage)
     var isFullscreen by remember { mutableStateOf(false) }
     var chromeVisible by remember { mutableStateOf(true) }
@@ -1479,6 +1890,9 @@ private fun ViewerScreen(
     var backProgress by remember { mutableFloatStateOf(0f) }
     var showMediaStrip by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+    // L12: measured height of whichever bottom chrome is showing, used to
+    // anchor the snackbar instead of hardcoded dp offsets.
+    var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
 
     // Screen adaptation: cover (compact portrait), inner (expanded),
     // landscape and split-screen all derive from the current window size.
@@ -1502,12 +1916,13 @@ private fun ViewerScreen(
         }
     }
 
-    // After a delete the list shrinks: keep the pager in range, close when
-    // nothing is left.
-    LaunchedEffect(items.size) {
+    // H7: the item list is live — after a delete it shrinks under the
+    // pager. Keep the page in range (the next photo slides into the
+    // deleted slot; deleting the last one steps back), close when empty.
+    LaunchedEffect(items.map { it.id }) {
         if (items.isEmpty()) {
             onClose()
-        } else if (pagerState.currentPage >= items.size) {
+        } else if (pagerState.currentPage > items.size - 1) {
             pagerState.scrollToPage(items.size - 1)
         }
     }
@@ -1578,7 +1993,12 @@ private fun ViewerScreen(
             }
     ) {
         HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
-            val item = items[page]
+            // H7: getOrNull + safe fallback instead of items[page].
+            val item = items.getOrNull(page)
+            if (item == null) {
+                Box(Modifier.fillMaxSize().background(Color.Black))
+                return@HorizontalPager
+            }
             with(sharedScope) {
                 Box(
                     Modifier.fillMaxSize().sharedElement(
@@ -1587,19 +2007,14 @@ private fun ViewerScreen(
                     )
                 ) {
                     if (item.isVideo) {
-                        VideoPlayer(
-                            uri = item.uri,
+                        VideoPlayerHost(
+                            item = item,
                             modifier = Modifier.fillMaxSize(),
                             autoPlay = page == pagerState.currentPage && !slideshow,
                             onFullscreen = { isFullscreen = !isFullscreen },
-                            cacheKey = item.cacheKey,
-                            filePath = item.filePath,
-                            displayName = item.name,
                             chromeVisible = chromeVisible,
                             onToggleChrome = { chromeVisible = !chromeVisible },
-                            mediaItem = item,
                             onMediaSaved = onSaved,
-                            isFavorite = item.isFavorite,
                             onFavorite = { onFavorite(item) },
                             onShare = {
                                 context.startActivity(
@@ -1608,7 +2023,7 @@ private fun ViewerScreen(
                             },
                             onDelete = { deleteWithUndo(item) },
                             onOpenMediaStrip = { showMediaStrip = true },
-                            onShowDetails = { showDetails = true }
+                            onShowDetails = { showDetails = true },
                         )
                     } else {
                         ZoomablePhoto(item, onTap = { chromeVisible = !chromeVisible })
@@ -1709,7 +2124,7 @@ private fun ViewerScreen(
                                 text = { Text("用其他应用打开") },
                                 onClick = {
                                     showOverflow = false
-                                    runCatching { context.startActivity(MediaOps.openWithIntent(current)) }
+                                    runCatching { context.startActivity(MediaOps.openWithIntent(context, current)) }
                                 }
                             )
                             DropdownMenuItem(
@@ -1742,7 +2157,8 @@ private fun ViewerScreen(
         ) {
             Box(
                 Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.55f))
-                    .windowInsetsPadding(WindowInsets.navigationBars),
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .onGloballyPositioned { bottomChromeHeightPx = it.size.height },
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -1811,7 +2227,8 @@ private fun ViewerScreen(
         ) {
             Box(
                 Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.9f))
-                    .windowInsetsPadding(WindowInsets.navigationBars),
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .onGloballyPositioned { bottomChromeHeightPx = it.size.height },
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -1851,14 +2268,19 @@ private fun ViewerScreen(
             }
         }
 
-        // Delete-undo snackbar, parked above whichever chrome is showing.
+        // L12: delete-undo snackbar anchored to the measured bottom chrome
+        // height (photo chrome / media strip). In video mode the player's
+        // own bar is not measurable from here, so a floor keeps the
+        // snackbar clear of it.
         val navBottom = WindowInsets.navigationBars.asPaddingValues()
             .calculateBottomPadding()
+        val density = LocalDensity.current
+        val measuredChrome = with(density) { bottomChromeHeightPx.toDp() }
         val snackBottom by animateDpAsState(
             targetValue = navBottom + when {
                 !chromeVisible -> 16.dp
-                isVideo -> 212.dp
-                else -> 140.dp
+                isVideo -> maxOf(measuredChrome, 200.dp) + 8.dp
+                else -> measuredChrome + 8.dp
             },
             animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
             label = "snackBottom"
@@ -1904,11 +2326,7 @@ private fun ViewerScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showRename = false
-                    val pending = MediaOps.renameRequest(context, current, newName)
-                    if (pending != null) {
-                        Toast.makeText(context, "需要系统确认后生效", Toast.LENGTH_SHORT).show()
-                    }
-                    onSaved()
+                    onRename(current, newName)
                 }) { Text("确定") }
             },
             dismissButton = {
@@ -2159,26 +2577,81 @@ private fun BackupButton(item: MediaItem) {
 @Composable
 private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember(item.id) {
+        mutableStateOf(androidx.compose.ui.unit.IntSize.Zero)
+    }
     val animatedScale by animateFloatAsState(
         targetValue = scale,
         animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow),
         label = "photoZoom"
     )
-    // Motion photo (Samsung/Google): embedded MP4, plays on long-press
-    var motionFile by remember(item.id) { mutableStateOf<java.io.File?>(null) }
-    var motionPlaying by remember(item.id) { mutableStateOf(false) }
-    LaunchedEffect(item.id) {
-        motionFile = MediaOps.extractMotionVideo(context, item)
+    // M21: pan is clamped so the scaled photo can never be dragged off
+    // screen; at scale 1 the offset is always zero.
+    fun clampOffset(candidate: Offset, atScale: Float): Offset {
+        if (atScale <= 1f || containerSize.width == 0) return Offset.Zero
+        val maxX = containerSize.width * (atScale - 1f) / 2f
+        val maxY = containerSize.height * (atScale - 1f) / 2f
+        return Offset(
+            candidate.x.coerceIn(-maxX, maxX),
+            candidate.y.coerceIn(-maxY, maxY)
+        )
     }
+    // Motion photo (Samsung/Google): embedded MP4, plays on long-press.
+    // M18: extraction is lazy — only a cache hit is known up front; the
+    // (tail-only) extraction runs on the first long-press.
+    var motionFile by remember(item.id) {
+        mutableStateOf(MediaOps.motionCacheFile(context, item))
+    }
+    var motionPlaying by remember(item.id) { mutableStateOf(false) }
     Box(
         Modifier
             .fillMaxSize()
+            .onSizeChanged { containerSize = it }
+            // M21: custom gesture handling — a single-finger drag at
+            // scale 1 is NOT consumed, so the pager receives it and page
+            // swipes stay smooth; pinch (2+ pointers) or any drag while
+            // zoomed is consumed here.
             .pointerInput(item.id) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    scale = (scale * zoom).coerceIn(1f, 5f)
-                    offset = if (scale <= 1f) Offset.Zero else offset + pan
+                awaitPointerEventScope {
+                    var prevCentroid: Offset? = null
+                    var prevDistance = 0f
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) {
+                            prevCentroid = null
+                            prevDistance = 0f
+                            continue
+                        }
+                        val consumeGesture = pressed.size >= 2 || scale > 1f
+                        if (!consumeGesture) {
+                            prevCentroid = null
+                            prevDistance = 0f
+                            continue // let the pager have single-finger drags
+                        }
+                        val centroid = Offset(
+                            pressed.map { it.position.x }.average().toFloat(),
+                            pressed.map { it.position.y }.average().toFloat()
+                        )
+                        val distance = if (pressed.size >= 2) {
+                            val a = pressed[0].position
+                            val b = pressed[1].position
+                            kotlin.math.hypot(a.x - b.x, a.y - b.y)
+                        } else 0f
+                        val prevC = prevCentroid
+                        if (prevC != null) {
+                            if (pressed.size >= 2 && prevDistance > 0f && distance > 0f) {
+                                scale = (scale * (distance / prevDistance)).coerceIn(1f, 5f)
+                            }
+                            offset = clampOffset(offset + (centroid - prevC), scale)
+                        }
+                        prevCentroid = centroid
+                        prevDistance = distance
+                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                    }
                 }
             }
             .pointerInput(item.id) {
@@ -2190,14 +2663,28 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
                             offset = Offset.Zero
                         } else {
                             scale = 2.5f
-                            offset = Offset(
-                                (size.width / 2f - tapOffset.x) * 1.5f,
-                                (size.height / 2f - tapOffset.y) * 1.5f
+                            offset = clampOffset(
+                                Offset(
+                                    (size.width / 2f - tapOffset.x) * 1.5f,
+                                    (size.height / 2f - tapOffset.y) * 1.5f
+                                ),
+                                2.5f
                             )
                         }
                     },
                     onLongPress = {
-                        if (motionFile != null) motionPlaying = true
+                        val cached = motionFile
+                        if (cached != null) {
+                            motionPlaying = true
+                        } else {
+                            scope.launch {
+                                val extracted = MediaOps.extractMotionVideo(context, item)
+                                if (extracted != null) {
+                                    motionFile = extracted
+                                    motionPlaying = true
+                                }
+                            }
+                        }
                     },
                     onPress = {
                         tryAwaitRelease()
@@ -2208,7 +2695,11 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
         contentAlignment = Alignment.Center
     ) {
         AsyncImage(
-            model = item.uri,
+            // M17: explicit decode size instead of full-resolution.
+            model = ImageRequest.Builder(context)
+                .data(item.uri)
+                .size(2048)
+                .build(),
             contentDescription = item.name,
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -2266,6 +2757,7 @@ private fun TrashThumb(item: MediaItem) {
 @Composable
 private fun TrashList(
     items: List<MediaItem>,
+    gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     onRestore: (MediaItem) -> Unit,
     onDeleteForever: (MediaItem) -> Unit
 ) {
@@ -2284,6 +2776,7 @@ private fun TrashList(
         )
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
+            state = gridState,
             modifier = Modifier.fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -2296,7 +2789,8 @@ private fun TrashList(
                         Icon(
                             Icons.Filled.RestoreFromTrash,
                             contentDescription = "恢复",
-                            tint = Color.White
+                            // L13: visible in light theme too.
+                            tint = MaterialTheme.colorScheme.onSurface
                         )
                     }
                     IconButton(onClick = { onDeleteForever(item) }) {
@@ -2442,8 +2936,8 @@ private fun applyFilters(
         result = result.filter {
             it.name.lowercase().contains(q) ||
                 it.bucketName.lowercase().contains(q) ||
-                SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-                    .format(java.util.Date(it.displayDateMs)).contains(q)
+                // L15: shared formatter, not one SimpleDateFormat per item.
+                searchDateFmt.format(java.util.Date(it.displayDateMs)).contains(q)
         }
     }
     result = when (sort) {
@@ -2480,8 +2974,7 @@ private fun filterForOrganize(
 private fun monthsOf(items: List<MediaItem>): List<String> =
     items.map { monthLabel(it.displayDateMs) }.distinct()
 
-private fun monthLabel(ms: Long): String =
-    SimpleDateFormat("yyyy年M月", Locale.CHINA).format(ms)
+private fun monthLabel(ms: Long): String = monthFmt.format(ms)
 
 private fun groupByDate(items: List<MediaItem>): List<Pair<String, List<MediaItem>>> {
     val fmt = SimpleDateFormat("yyyy年M月d日", Locale.CHINA)

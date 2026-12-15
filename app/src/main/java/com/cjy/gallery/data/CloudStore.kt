@@ -8,17 +8,38 @@ import androidx.security.crypto.MasterKey
 /** Stores cloud credentials/tokens in EncryptedSharedPreferences. */
 object CloudStore {
 
+    // L21: cache the (expensive) EncryptedSharedPreferences instance instead
+    // of rebuilding it on every read; keystore failures fall back to plain
+    // prefs so a broken keystore cannot crash composition.
+    @Volatile
+    private var cachedPrefs: SharedPreferences? = null
+
     private fun prefs(context: Context): SharedPreferences {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        return EncryptedSharedPreferences.create(
-            context,
-            "cloud_secrets",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+        val cached = cachedPrefs
+        if (cached != null) return cached
+        synchronized(this) {
+            val again = cachedPrefs
+            if (again != null) return again
+            val appContext = context.applicationContext
+            val created = try {
+                val masterKey = MasterKey.Builder(appContext)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appContext,
+                    "cloud_secrets",
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            } catch (e: Exception) {
+                // Keystore unavailable/corrupt: degrade to plain prefs rather
+                // than crashing every cloud read.
+                appContext.getSharedPreferences("cloud_secrets_fallback", Context.MODE_PRIVATE)
+            }
+            cachedPrefs = created
+            return created
+        }
     }
 
     // ---- Baidu ----
@@ -75,9 +96,13 @@ object CloudStore {
         prefs(context).getLong("drive_token_expiry", 0L)
 
     fun saveDriveToken(context: Context, accessToken: String, expiresInSec: Long = 3600) {
+        // M22: clamp to a sane range; callers pass the actual lifetime when
+        // the token response provides one.
+        val lifetimeSec = expiresInSec.coerceIn(60, 86_400)
         prefs(context).edit()
             .putString("drive_access_token", accessToken)
-            .putLong("drive_token_expiry", System.currentTimeMillis() + expiresInSec * 1000)
+            .putLong("drive_token_expiry", System.currentTimeMillis() + lifetimeSec * 1000)
+            .putBoolean("drive_auth_expired", false)
             .apply()
     }
 
@@ -87,10 +112,23 @@ object CloudStore {
             .remove("drive_token_expiry")
             .remove("drive_account_email")
             .remove("drive_account_name")
+            .remove("drive_auth_expired")
             .apply()
     }
 
     fun driveConnected(context: Context): Boolean = driveAccessToken(context).isNotEmpty()
+
+    /**
+     * H17: true when a token exists but silent refresh failed (revoked /
+     * consent withdrawn). The UI shows "登录已过期，点此重新连接" instead of
+     * a dead "已连接" state.
+     */
+    fun driveAuthExpired(context: Context): Boolean =
+        prefs(context).getBoolean("drive_auth_expired", false)
+
+    fun setDriveAuthExpired(context: Context, expired: Boolean) {
+        prefs(context).edit().putBoolean("drive_auth_expired", expired).apply()
+    }
 
     fun saveDriveAccount(context: Context, email: String, name: String) {
         prefs(context).edit()
