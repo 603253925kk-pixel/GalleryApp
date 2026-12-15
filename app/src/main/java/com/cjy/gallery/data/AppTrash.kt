@@ -194,15 +194,70 @@ object AppTrash {
         return true
     }
 
-    /** Permanent delete — trash screen only, behind its confirm dialog. */
+    /** Manifest entries including ones whose file already vanished. */
+    @Synchronized
+    private fun rawEntries(context: Context): List<Entry> {
+        val f = manifestFile(context)
+        if (!f.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                Entry(
+                    trashFileName = o.getString("f"),
+                    originalPath = o.getString("p"),
+                    name = o.getString("n"),
+                    isVideo = o.optBoolean("v"),
+                    durationMs = o.optLong("d"),
+                    trashedAtMs = o.optLong("t")
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Permanent delete — trash screen only, behind its confirm
+     * dialog. Orphan-tolerant (build-45): a missing manifest entry
+     * or an already-vanished file counts as deleted and the
+     * manifest is cleaned, so a stale entry can never wedge the
+     * trash list. Returns false only when the file still exists
+     * after the delete attempt.
+     */
     @Synchronized
     fun deleteForever(context: Context, item: MediaItem): Boolean {
-        val entry = entries(context).firstOrNull { it.id == item.id } ?: return false
-        val deleted = runCatching {
-            File(trashDir(context), entry.trashFileName).delete()
-        }.getOrDefault(false)
-        save(context, entries(context).filter { it.id != entry.id })
-        return deleted
+        val dir = trashDir(context)
+        val entry = rawEntries(context).firstOrNull { it.id == item.id }
+        val file = entry?.let { File(dir, it.trashFileName) }
+            ?: item.filePath?.let { File(it) }
+                ?.takeIf { it.parentFile?.absolutePath == dir.absolutePath }
+        if (file != null && file.exists()) {
+            runCatching { file.delete() }
+        }
+        val gone = file == null || !file.exists()
+        save(
+            context,
+            rawEntries(context).filter {
+                it.id != item.id && File(dir, it.trashFileName).exists()
+            }
+        )
+        return gone
+    }
+
+    /**
+     * Delete every app-trash entry, skipping-and-cleaning orphans
+     * instead of aborting. Returns the number of entries whose
+     * file could not be removed.
+     */
+    @Synchronized
+    fun deleteForeverAll(context: Context): Int {
+        val dir = trashDir(context)
+        val kept = rawEntries(context).filter { e ->
+            val f = File(dir, e.trashFileName)
+            if (f.exists()) runCatching { f.delete() }
+            f.exists()
+        }
+        save(context, kept)
+        return kept.size
     }
 
     /** Drop manifest entries (and files) older than [retentionMs]. */

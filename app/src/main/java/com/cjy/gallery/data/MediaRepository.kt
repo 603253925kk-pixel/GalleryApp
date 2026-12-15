@@ -338,7 +338,62 @@ object MediaRepository {
                 ResolvedRow(ContentUris.withAppendedId(base, id), trashed)
             }
         }.getOrNull()
-        return row
+        if (row != null) return row
+        // Build-45: some providers (Samsung) do not surface trashed
+        // rows through typed item-URI queries even with
+        // MATCH_INCLUDE, so the row looked unresolvable and
+        // permanent delete silently did nothing. A Files-collection
+        // query by _ID with MATCH_INCLUDE sees trashed rows
+        // reliably; use it as the last resort before giving up.
+        val rawId = candidate.lastPathSegment?.toLongOrNull() ?: return null
+        val volumes = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 29) {
+            volumes += MediaStore.getExternalVolumeNames(context)
+        }
+        if (volumes.isEmpty()) volumes += "external"
+        for (volume in volumes) {
+            val found = runCatching {
+                val collection = MediaStore.Files.getContentUri(volume)
+                val cursor = if (Build.VERSION.SDK_INT >= 30) {
+                    val args = Bundle().apply {
+                        putInt(
+                            MediaStore.QUERY_ARG_MATCH_TRASHED,
+                            MediaStore.MATCH_INCLUDE
+                        )
+                        putString(
+                            ContentResolverQueryArgs.QUERY_ARG_SQL_SELECTION,
+                            "${MediaStore.Files.FileColumns._ID} = ?"
+                        )
+                        putStringArray(
+                            ContentResolverQueryArgs.QUERY_ARG_SQL_SELECTION_ARGS,
+                            arrayOf(rawId.toString())
+                        )
+                    }
+                    resolver.query(collection, projection, args, null)
+                } else {
+                    resolver.query(
+                        collection, projection,
+                        "${MediaStore.Files.FileColumns._ID} = ?",
+                        arrayOf(rawId.toString()), null
+                    )
+                }
+                cursor?.use { c ->
+                    if (!c.moveToFirst()) return@use null
+                    val type = c.getInt(1)
+                    val trashed = c.getInt(2) == 1
+                    val base = when (type) {
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE ->
+                            MediaStore.Images.Media.getContentUri(volume)
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO ->
+                            MediaStore.Video.Media.getContentUri(volume)
+                        else -> MediaStore.Files.getContentUri(volume)
+                    }
+                    ResolvedRow(ContentUris.withAppendedId(base, rawId), trashed)
+                }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun lookupUriByPath(context: Context, path: String): Uri? =
@@ -672,6 +727,178 @@ object MediaRepository {
         }
     }
 
+    // -----------------------------------------------------------------
+    // Build-45: verified permanent-delete engine (trash screen only).
+    //
+    // User retest 2026-12-15: the first trash item could not be
+    // permanently deleted. Two defects in the old path:
+    //  1. directDelete's RecoverableSecurityException consent was
+    //     launched but the delete was never retried after approval
+    //     (the consent handler only staged retries for move/rename/
+    //     trash), so non-owned rows survived every attempt.
+    //  2. rows resolveRow could not see (trashed typed URIs on some
+    //     providers) were silently dropped by sanitizeRequestUris,
+    //     so deleteRequest returned null and nothing happened.
+    // The engine below mirrors the build-44 trash engine: direct
+    // delete with MATCH_INCLUDE, verify by re-query, stage a
+    // pending retry when consent is required (approval retries),
+    // platform delete request as the next step, and orphan cleanup
+    // (row and file already gone counts as deleted) so one bad
+    // entry can never block the rest of a batch.
+    // -----------------------------------------------------------------
+
+    data class DeleteOutcome(
+        val consent: PendingIntent?,
+        val doneIds: List<Long>,
+        val failedNames: List<String>
+    )
+
+    data class PendingDelete(
+        val requestId: Long,
+        val items: List<MediaItem>,
+        val rounds: Int
+    )
+
+    @Volatile
+    var pendingDelete: PendingDelete? = null
+        private set
+
+    private val deleteSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun clearPendingDelete(requestId: Long) {
+        if (pendingDelete?.requestId == requestId) pendingDelete = null
+    }
+
+    /** Direct delete returning rows removed, or -1 on exception. */
+    private fun directDeleteCount(context: Context, uri: Uri): Int {
+        return if (Build.VERSION.SDK_INT >= 30) {
+            context.contentResolver.delete(uri, matchIncludeArgs())
+        } else {
+            context.contentResolver.delete(uri, null, null)
+        }
+    }
+
+    suspend fun deleteForeverItems(
+        context: Context,
+        items: List<MediaItem>
+    ): DeleteOutcome = withContext(Dispatchers.IO) {
+        deleteForeverInternal(context, items, allowConsent = true, rounds = 0)
+    }
+
+    suspend fun retryPendingDelete(context: Context, requestId: Long): DeleteOutcome =
+        withContext(Dispatchers.IO) {
+            val pending = pendingDelete
+            if (pending == null || pending.requestId != requestId) {
+                return@withContext DeleteOutcome(null, emptyList(), emptyList())
+            }
+            pendingDelete = null
+            trashLog(
+                context,
+                "retry pendingDelete id=$requestId items=${pending.items.size} rounds=${pending.rounds}"
+            )
+            // Approval of a RecoverableSecurityException only grants
+            // access; the delete itself must run again. A fresh
+            // consent may be needed for the next row, so allow more
+            // rounds up to a bound.
+            deleteForeverInternal(
+                context, pending.items,
+                allowConsent = pending.rounds < 5,
+                rounds = pending.rounds + 1
+            )
+        }
+
+    private fun deleteForeverInternal(
+        context: Context,
+        items: List<MediaItem>,
+        allowConsent: Boolean,
+        rounds: Int
+    ): DeleteOutcome {
+        val done = mutableListOf<Long>()
+        val failed = mutableListOf<String>()
+        var consent: PendingIntent? = null
+        val deferred = mutableListOf<MediaItem>()
+
+        for (item in items) {
+            val row = resolveRow(context, item.uri)
+                ?: item.filePath?.let { lookupUriByPath(context, it) }
+                    ?.let { resolveRow(context, it) }
+            if (row == null) {
+                // No live MediaStore row. If the file is also gone
+                // this is an orphan entry: count it deleted so the
+                // trash list can move on. An unindexed file that
+                // still exists is deleted directly (permanent
+                // delete from the trash is the user's intent).
+                val file = item.filePath?.let { java.io.File(it) }
+                when {
+                    file == null || !file.exists() -> {
+                        done += item.id
+                        trashLog(context, "delete orphan-clean ok ${item.name} uri=${item.uri}")
+                    }
+                    runCatching { file.delete() }.getOrDefault(false) || !file.exists() -> {
+                        done += item.id
+                        trashLog(context, "delete unindexed file ok ${item.name}")
+                    }
+                    else -> {
+                        failed += item.name
+                        trashLog(context, "delete unindexed file FAILED ${item.name}")
+                    }
+                }
+                continue
+            }
+            val uri = row.uri
+            var settled = false
+            try {
+                val rows = directDeleteCount(context, uri)
+                val gone = resolveRow(context, uri) == null
+                if (gone) {
+                    done += item.id
+                    settled = true
+                    trashLog(context, "delete direct ok ${item.name} rows=$rows")
+                } else {
+                    trashLog(context, "delete direct unverified ${item.name} rows=$rows")
+                }
+            } catch (e: Exception) {
+                val intent = recoverableIntent(e)
+                if (intent != null && allowConsent) {
+                    if (consent == null) consent = intent
+                    deferred += item
+                    settled = true // deferred to consent retry
+                    trashLog(context, "delete needs consent ${item.name}")
+                } else {
+                    trashLog(context, "delete direct threw ${item.name}: ${e.message}")
+                }
+            }
+            if (settled) continue
+            // Platform delete request (typed collections): the system
+            // performs the deletion on approval; staging the item
+            // lets the retry verify (and direct-delete if needed).
+            if (allowConsent && Build.VERSION.SDK_INT >= 30 && isTypedCollection(uri)) {
+                val intent = runCatching {
+                    MediaStore.createDeleteRequest(context.contentResolver, listOf(uri))
+                }.onFailure {
+                    trashLog(context, "createDeleteRequest threw ${item.name}: ${it.message}")
+                }.getOrNull()
+                if (intent != null) {
+                    if (consent == null) consent = intent
+                    deferred += item
+                    trashLog(context, "delete via platform consent ${item.name}")
+                    continue
+                }
+            }
+            failed += item.name
+            trashLog(context, "delete FAILED ${item.name} uri=$uri")
+        }
+
+        if (deferred.isNotEmpty() && consent != null) {
+            pendingDelete = PendingDelete(
+                requestId = deleteSeq.incrementAndGet(),
+                items = deferred,
+                rounds = rounds
+            )
+        }
+        return DeleteOutcome(consent, done, failed)
+    }
+
     /**
      * Move items to a relative path (album). Tries direct update first;
      * if the platform requires consent, returns a write-request PendingIntent
@@ -855,6 +1082,8 @@ object MediaRepository {
 /** Local alias so we do not need an extra import cycle in the Bundle query above. */
 private object ContentResolverQueryArgs {
     const val QUERY_ARG_SQL_SELECTION = android.content.ContentResolver.QUERY_ARG_SQL_SELECTION
+    const val QUERY_ARG_SQL_SELECTION_ARGS =
+        android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS
     const val QUERY_ARG_SORT_COLUMNS = android.content.ContentResolver.QUERY_ARG_SORT_COLUMNS
     const val QUERY_ARG_SORT_DIRECTION = android.content.ContentResolver.QUERY_ARG_SORT_DIRECTION
     const val QUERY_SORT_DIRECTION_DESCENDING =

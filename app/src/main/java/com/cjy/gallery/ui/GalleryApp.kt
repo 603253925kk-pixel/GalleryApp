@@ -417,15 +417,18 @@ fun GalleryApp() {
     var consentMoveId by remember { mutableLongStateOf(-1L) }
     var consentRenameId by remember { mutableLongStateOf(-1L) }
     var consentTrashId by remember { mutableLongStateOf(-1L) }
+    var consentDeleteId by remember { mutableLongStateOf(-1L) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         val moveId = consentMoveId
         val renameId = consentRenameId
         val trashId = consentTrashId
+        val deleteId = consentDeleteId
         consentMoveId = -1L
         consentRenameId = -1L
         consentTrashId = -1L
+        consentDeleteId = -1L
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
                 if (moveId >= 0) MediaRepository.retryPendingMove(context, moveId)
@@ -443,6 +446,24 @@ fun GalleryApp() {
                         ).show()
                     }
                 }
+                if (deleteId >= 0) {
+                    // Build-45: same for permanent delete — approval
+                    // only grants access, the delete must run again
+                    // (this missing retry is why the first trash
+                    // item could never be deleted).
+                    val outcome = MediaRepository.retryPendingDelete(context, deleteId)
+                    if (outcome.consent != null) {
+                        launchConsent(outcome.consent)
+                        return@launch
+                    }
+                    if (outcome.failedNames.isNotEmpty()) {
+                        Toast.makeText(
+                            context,
+                            "有 ${outcome.failedNames.size} 项没能彻底删除",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
                 afterConsent?.invoke()
                 afterConsent = null
                 afterConsentCancelled = null
@@ -453,6 +474,7 @@ fun GalleryApp() {
             if (moveId >= 0) MediaRepository.clearPendingMove(moveId)
             if (renameId >= 0) MediaOps.clearPendingRename(renameId)
             if (trashId >= 0) MediaRepository.clearPendingTrash(trashId)
+            if (deleteId >= 0) MediaRepository.clearPendingDelete(deleteId)
             afterConsentCancelled?.invoke()
             afterConsent = null
             afterConsentCancelled = null
@@ -474,6 +496,7 @@ fun GalleryApp() {
             consentMoveId = MediaRepository.pendingMove?.requestId ?: -1L
             consentRenameId = MediaOps.pendingRename?.requestId ?: -1L
             consentTrashId = MediaRepository.pendingTrash?.requestId ?: -1L
+            consentDeleteId = MediaRepository.pendingDelete?.requestId ?: -1L
             consentLauncher.launch(
                 IntentSenderRequest.Builder(pending.intentSender).build()
             )
@@ -503,27 +526,28 @@ fun GalleryApp() {
         }
     }
 
-    // Build-40: empty-trash chain. One deleteRequest pass direct-
-    // deletes every row it can; rows needing per-URI consent come
-    // back one intent at a time, so re-run against what remains
-    // after each consent round (bounded, stops on cancel).
-    fun emptyTrashChain(uris: List<Uri>, depth: Int = 0) {
-        if (uris.isEmpty() || depth > 10) return
-        val pending = runCatching {
-            MediaRepository.deleteRequest(context, uris)
-        }.getOrNull()
-        launchConsent(
-            pending,
-            after = {
-                scope.launch {
-                    reloadTrash()
-                    val left = trashed
-                    if (left.isNotEmpty()) {
-                        emptyTrashChain(left.map { it.uri }, depth + 1)
-                    }
+    // Build-45: permanent delete goes through the verified engine
+    // (direct delete + verify, consent staging with retry after
+    // approval, orphan cleanup). Used for single trash deletes and
+    // empty-trash batches alike; failures toast instead of leaving
+    // items silently undeletable.
+    fun deleteForeverWithFeedback(toDelete: List<MediaItem>) {
+        if (toDelete.isEmpty()) return
+        scope.launch {
+            val outcome = MediaRepository.deleteForeverItems(context, toDelete)
+            if (outcome.consent != null) {
+                launchConsent(outcome.consent)
+            } else {
+                if (outcome.failedNames.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        "有 ${outcome.failedNames.size} 项没能彻底删除",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
+                reloadTrash()
             }
-        )
+        }
     }
 
     fun runFolderScan() {
@@ -1766,45 +1790,45 @@ fun GalleryApp() {
                                     com.cjy.gallery.data.AppTrash.isAppTrashItem(context, item)
                                 }
                                 if (appTrash) {
-                                    withContext(Dispatchers.IO) {
+                                    val ok = withContext(Dispatchers.IO) {
                                         com.cjy.gallery.data.AppTrash.deleteForever(context, item)
+                                    }
+                                    if (!ok) {
+                                        Toast.makeText(
+                                            context,
+                                            "「${item.name}」删除失败，请重试",
+                                            Toast.LENGTH_LONG
+                                        ).show()
                                     }
                                     reloadTrash()
                                 } else {
-                                    runCatching {
-                                        launchConsent(
-                                            MediaRepository.deleteRequest(context, listOf(item.uri))
-                                        )
-                                    }.onFailure {
-                                        Toast.makeText(
-                                            context, "删除失败，请重试", Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
+                                    deleteForeverWithFeedback(listOf(item))
                                 }
                             }
                         },
                         onEmptyTrash = {
                             scope.launch {
-                                val appItems = withContext(Dispatchers.IO) {
-                                    trashed.filter {
-                                        com.cjy.gallery.data.AppTrash.isAppTrashItem(context, it)
-                                    }
+                                // App-trash entries: skip-and-clean
+                                // orphans, never abort the batch.
+                                val appFailed = withContext(Dispatchers.IO) {
+                                    com.cjy.gallery.data.AppTrash.deleteForeverAll(context)
                                 }
-                                withContext(Dispatchers.IO) {
-                                    appItems.forEach {
-                                        com.cjy.gallery.data.AppTrash.deleteForever(context, it)
-                                    }
-                                }
-                                val mediaUris = trashed
-                                    .filter { it !in appItems }
-                                    .map { it.uri }
-                                runCatching {
-                                    if (mediaUris.isNotEmpty()) emptyTrashChain(mediaUris)
-                                    else reloadTrash()
-                                }.onFailure {
+                                if (appFailed > 0) {
                                     Toast.makeText(
-                                        context, "清空失败，请重试", Toast.LENGTH_SHORT
+                                        context,
+                                        "有 $appFailed 项没能彻底删除",
+                                        Toast.LENGTH_LONG
                                     ).show()
+                                }
+                                val mediaItems = withContext(Dispatchers.IO) {
+                                    trashed.filter {
+                                        !com.cjy.gallery.data.AppTrash.isAppTrashItem(context, it)
+                                    }
+                                }
+                                if (mediaItems.isNotEmpty()) {
+                                    deleteForeverWithFeedback(mediaItems)
+                                } else {
+                                    reloadTrash()
                                 }
                             }
                         }
