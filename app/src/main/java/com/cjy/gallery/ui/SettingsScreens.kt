@@ -1081,6 +1081,10 @@ fun SettingsScreen(
  */
 @Composable
 fun PlaybackDiagnosticsScreen(onClose: () -> Unit) {
+    // Build-40: sub-page of Settings — back must return to the
+    // settings list, not close Settings entirely (the host's
+    // settings BackHandler would otherwise win).
+    androidx.activity.compose.BackHandler { onClose() }
     val context = LocalContext.current
     var entries by remember {
         mutableStateOf(com.cjy.gallery.data.PlaybackLog.entries(context))

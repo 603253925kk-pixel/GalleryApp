@@ -12,7 +12,7 @@ import java.security.MessageDigest
  * Keyed by absolute path; stores size/mtime for stat-compare plus
  * lazily computed hashes (SHA-256 for exact dupes, pHash for similar).
  */
-class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", null, 2) {
+class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -30,7 +30,11 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                 vphash TEXT,
                 playable INTEGER NOT NULL DEFAULT 1,
                 blur REAL,
-                ahash TEXT
+                ahash TEXT,
+                drive_id TEXT,
+                drive_md5 TEXT,
+                drive_ms INTEGER,
+                photos_ms INTEGER
             )
             """.trimIndent()
         )
@@ -43,6 +47,14 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
             // v2: cached smart-cleanup analysis (blur score, video avg-hash).
             runCatching { db.execSQL("ALTER TABLE files ADD COLUMN blur REAL") }
             runCatching { db.execSQL("ALTER TABLE files ADD COLUMN ahash TEXT") }
+        }
+        if (old < 3) {
+            // v3 (build-40): per-file cloud backup state so incremental
+            // backups skip already-backed files without re-hashing.
+            runCatching { db.execSQL("ALTER TABLE files ADD COLUMN drive_id TEXT") }
+            runCatching { db.execSQL("ALTER TABLE files ADD COLUMN drive_md5 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE files ADD COLUMN drive_ms INTEGER") }
+            runCatching { db.execSQL("ALTER TABLE files ADD COLUMN photos_ms INTEGER") }
         }
     }
 
@@ -61,7 +73,15 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         /** Cached Laplacian-variance blur score; -1.0 = undecodable. */
         val blur: Double? = null,
         /** Cached video average-hash fingerprint "h1,h2,h3"; "" = failed. */
-        val ahash: String? = null
+        val ahash: String? = null,
+        /** Drive file id once backed up (build-40 backup state). */
+        val driveId: String? = null,
+        /** MD5 of the backed-up Drive copy. */
+        val driveMd5: String? = null,
+        /** When the Drive backup of this file completed (epoch ms). */
+        val driveMs: Long? = null,
+        /** When the Google Photos backup of this file completed. */
+        val photosMs: Long? = null
     )
 
     fun get(path: String): Entry? {
@@ -82,7 +102,11 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                 vphash = if (c.isNull(9)) null else c.getString(9),
                 playable = c.getInt(10) == 1,
                 blur = if (c.columnCount > 11 && !c.isNull(11)) c.getDouble(11) else null,
-                ahash = if (c.columnCount > 12 && !c.isNull(12)) c.getString(12) else null
+                ahash = if (c.columnCount > 12 && !c.isNull(12)) c.getString(12) else null,
+                driveId = if (c.columnCount > 13 && !c.isNull(13)) c.getString(13) else null,
+                driveMd5 = if (c.columnCount > 14 && !c.isNull(14)) c.getString(14) else null,
+                driveMs = if (c.columnCount > 15 && !c.isNull(15)) c.getLong(15) else null,
+                photosMs = if (c.columnCount > 16 && !c.isNull(16)) c.getLong(16) else null
             )
         }
     }
@@ -102,10 +126,61 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
             put("playable", if (e.playable) 1 else 0)
             e.blur?.let { put("blur", it) }
             e.ahash?.let { put("ahash", it) }
+            e.driveId?.let { put("drive_id", it) }
+            e.driveMd5?.let { put("drive_md5", it) }
+            e.driveMs?.let { put("drive_ms", it) }
+            e.photosMs?.let { put("photos_ms", it) }
+        }
+        // Build-40: CONFLICT_REPLACE would wipe backup marks the
+        // caller didn't carry (scanner Entries don't know them).
+        // Preserve any existing backup columns the new Entry omits.
+        if (e.driveId == null && e.driveMs == null && e.photosMs == null) {
+            get(e.path)?.let { old ->
+                old.driveId?.let { cv.put("drive_id", it) }
+                old.driveMd5?.let { cv.put("drive_md5", it) }
+                old.driveMs?.let { cv.put("drive_ms", it) }
+                old.photosMs?.let { cv.put("photos_ms", it) }
+            }
         }
         writableDatabase.insertWithOnConflict(
             "files", null, cv, SQLiteDatabase.CONFLICT_REPLACE
         )
+    }
+
+    /**
+     * Records a completed Drive backup for [path] (build-40). Uses
+     * UPDATE so scan data is never clobbered; inserts a minimal row
+     * when the file was never scanned into the index.
+     */
+    fun markDriveBacked(path: String, size: Long, driveId: String, md5: String) {
+        val cv = ContentValues().apply {
+            put("drive_id", driveId)
+            put("drive_md5", md5)
+            put("drive_ms", System.currentTimeMillis())
+        }
+        val db = writableDatabase
+        if (db.update("files", cv, "path=?", arrayOf(path)) == 0) {
+            cv.put("path", path)
+            cv.put("size", size)
+            cv.put("mtime", 0L)
+            cv.put("is_video", 0)
+            db.insertWithOnConflict("files", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    /** Records a completed Google Photos backup for [path] (build-40). */
+    fun markPhotosBacked(path: String, size: Long) {
+        val cv = ContentValues().apply {
+            put("photos_ms", System.currentTimeMillis())
+        }
+        val db = writableDatabase
+        if (db.update("files", cv, "path=?", arrayOf(path)) == 0) {
+            cv.put("path", path)
+            cv.put("size", size)
+            cv.put("mtime", 0L)
+            cv.put("is_video", 0)
+            db.insertWithOnConflict("files", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        }
     }
 
     fun updateHash(path: String, sha256: String?, phash: Long?, vphash: String?) {
@@ -152,7 +227,11 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
                         vphash = if (c.isNull(9)) null else c.getString(9),
                         playable = c.getInt(10) == 1,
                         blur = if (c.columnCount > 11 && !c.isNull(11)) c.getDouble(11) else null,
-                        ahash = if (c.columnCount > 12 && !c.isNull(12)) c.getString(12) else null
+                        ahash = if (c.columnCount > 12 && !c.isNull(12)) c.getString(12) else null,
+                        driveId = if (c.columnCount > 13 && !c.isNull(13)) c.getString(13) else null,
+                        driveMd5 = if (c.columnCount > 14 && !c.isNull(14)) c.getString(14) else null,
+                        driveMs = if (c.columnCount > 15 && !c.isNull(15)) c.getLong(15) else null,
+                        photosMs = if (c.columnCount > 16 && !c.isNull(16)) c.getLong(16) else null
                     )
                 )
             }

@@ -339,7 +339,9 @@ object PhotosClient {
             Request.Builder().url(url).header("Authorization", "Bearer $token").build()
         }.use { resp ->
             val body = resp.body?.string() ?: "{}"
-            if (!resp.isSuccessful) throw Exception("谷歌相册 ${resp.code}: ${body.take(200)}")
+            if (!resp.isSuccessful) {
+                throw GoogleApiErrors.fromHttp("谷歌相册", resp.code, body)
+            }
             return JSONObject(body)
         }
     }
@@ -352,7 +354,9 @@ object PhotosClient {
                 .build()
         }.use { resp ->
             val body = resp.body?.string() ?: "{}"
-            if (!resp.isSuccessful) throw Exception("谷歌相册 ${resp.code}: ${body.take(200)}")
+            if (!resp.isSuccessful) {
+                throw GoogleApiErrors.fromHttp("谷歌相册", resp.code, body)
+            }
             return JSONObject(body)
         }
     }
@@ -622,18 +626,22 @@ object PhotosClient {
      * out stale (deleted, or left over from another account), the cache
      * is cleared, a new album created, and the upload retried once.
      */
-    suspend fun uploadMedia(context: Context, item: MediaItem): Result<Unit> =
+    suspend fun uploadMedia(
+        context: Context,
+        item: MediaItem,
+        onProgress: (Float) -> Unit = {}
+    ): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
                 val mime = concreteMime(item)
                 val albumId = ensureAlbum(context).getOrThrow()
                 try {
-                    val token = uploadBytes(context, item, mime)
+                    val token = uploadBytes(context, item, mime, onProgress)
                     batchCreate(context, albumId, token, item.name)
                 } catch (e: AlbumNotFoundException) {
                     clearAlbumCache(context)
                     val freshAlbum = ensureAlbum(context).getOrThrow()
-                    val token = uploadBytes(context, item, mime)
+                    val token = uploadBytes(context, item, mime, onProgress)
                     batchCreate(context, freshAlbum, token, item.name)
                 }
                 Result.success(Unit)
@@ -658,7 +666,14 @@ object PhotosClient {
     }
 
     /** POST /v1/uploads with raw protocol; returns the upload token. */
-    private suspend fun uploadBytes(context: Context, item: MediaItem, mime: String): String {
+    private suspend fun uploadBytes(
+        context: Context,
+        item: MediaItem,
+        mime: String,
+        onProgress: (Float) -> Unit = {}
+    ): String {
+        val total = item.sizeBytes.coerceAtLeast(1)
+        var sent = 0L
         val body = object : RequestBody() {
             override fun contentType() = "application/octet-stream".toMediaType()
             override fun contentLength(): Long =
@@ -670,6 +685,8 @@ object PhotosClient {
                         val r = input.read(buf)
                         if (r < 0) break
                         sink.write(buf, 0, r)
+                        sent += r
+                        onProgress(sent.toFloat() / total)
                     }
                 }
             }
@@ -684,7 +701,7 @@ object PhotosClient {
         }.use { resp ->
             val text = resp.body?.string()?.trim() ?: ""
             if (!resp.isSuccessful) {
-                throw Exception("上传失败 ${resp.code}: ${text.take(200)}")
+                throw GoogleApiErrors.fromHttp("谷歌相册上传", resp.code, text)
             }
             if (text.isEmpty()) throw Exception("谷歌相册没有返回上传凭证")
             return text
@@ -719,14 +736,22 @@ object PhotosClient {
             val body = resp.body?.string() ?: "{}"
             if (resp.code == 404) throw AlbumNotFoundException()
             if (!resp.isSuccessful) {
-                throw Exception("加入相册失败 ${resp.code}: ${body.take(200)}")
+                throw GoogleApiErrors.fromHttp("谷歌相册", resp.code, body)
             }
             val result = JSONObject(body).optJSONArray("newMediaItemResults")
                 ?.optJSONObject(0)
             val status = result?.optJSONObject("status")
             val code = status?.optInt("code", 0) ?: 0
             if (code != 0) {
-                throw Exception("加入相册失败：${status?.optString("message") ?: code}")
+                // Per-item status carries a Google message too; route
+                // it through the same friendly mapping (build-40).
+                throw GoogleApiErrors.fromHttp(
+                    "谷歌相册", 400,
+                    JSONObject().put(
+                        "error", JSONObject()
+                            .put("message", status?.optString("message") ?: "")
+                    ).toString()
+                )
             }
             if (result?.optJSONObject("mediaItem") == null) {
                 throw Exception("加入相册失败：${status?.optString("message") ?: "未知错误"}")

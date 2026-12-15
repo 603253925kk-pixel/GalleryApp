@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +52,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.cjy.gallery.data.MediaRepository
+import com.cjy.gallery.data.GoogleApiErrors
+import com.cjy.gallery.data.PhotosBackup
 import com.cjy.gallery.data.PhotosClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -138,7 +140,7 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
             var sessionId: String? = null
             try {
                 val session = PhotosClient.createPickSession(context).getOrElse {
-                    progressText = "创建会话失败：${it.message}"
+                    progressText = "创建会话失败：${GoogleApiErrors.friendly(it)}"
                     return@launch
                 }
                 sessionId = session.id
@@ -184,7 +186,7 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
                 progressText = "已取消"
                 throw e
             } catch (e: Exception) {
-                progressText = "导入失败：${e.message}"
+                progressText = "导入失败：${GoogleApiErrors.friendly(e)}"
             } finally {
                 busy = false
                 sessionId?.let { id ->
@@ -194,47 +196,15 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
         }
     }
 
+    // Build-40: backup is a full incremental background queue
+    // (PhotosBackup), not a 50-item one-shot. Progress comes from
+    // its state flow: 已备份 N / 共 M.
+    val backupState by PhotosBackup.state.collectAsState()
+    val backupBusy = backupState.running || backupState.queued
+
     fun startBackup() {
-        job = scope.launch {
-            busy = true
-            progress = 0f
-            progressText = "正在读取本地照片…"
-            try {
-                val uploaded = PhotosClient.uploadedKeys(context)
-                val todo = MediaRepository.loadMedia(context)
-                    .take(50)
-                    .filter { it.cacheKey !in uploaded }
-                if (todo.isEmpty()) {
-                    progressText = "最近 50 张都已经备份过了"
-                    return@launch
-                }
-                var ok = 0
-                var fail = 0
-                todo.forEachIndexed { idx, item ->
-                    ensureActive()
-                    progressText = "正在备份 ${idx + 1}/${todo.size}：${item.name}"
-                    progress = idx.toFloat() / todo.size
-                    PhotosClient.uploadMedia(context, item).fold(
-                        onSuccess = {
-                            ok++
-                            PhotosClient.markUploaded(context, item.cacheKey)
-                        },
-                        onFailure = { fail++ }
-                    )
-                }
-                progress = 1f
-                progressText = "备份完成：成功 $ok 张" +
-                    if (fail > 0) "，失败 $fail 张（下次备份会重试）" else ""
-                if (ok > 0) toast("已备份 $ok 张到谷歌相册")
-            } catch (e: CancellationException) {
-                progressText = "备份已取消，已传完的不会重复传"
-                throw e
-            } catch (e: Exception) {
-                progressText = "备份失败：${e.message}"
-            } finally {
-                busy = false
-            }
-        }
+        PhotosBackup.enqueueManualBackup(context)
+        toast("备份已开始（后台进行，关掉页面也会继续）")
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -354,7 +324,7 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
                     )
                     Button(
                         onClick = { startImport() },
-                        enabled = connected && !busy
+                        enabled = connected && !busy && !backupBusy
                     ) {
                         Icon(Icons.Filled.Download, contentDescription = null)
                         Spacer(Modifier.size(6.dp))
@@ -379,16 +349,22 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
                 ) {
                     Text("备份到谷歌相册", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        "把最近 50 张还没备份过的照片视频上传到谷歌相册的「拉画相册备份」相册。已经备份过的不重复传，失败的下次会重试。",
+                        "把所有还没备份过的照片视频上传到谷歌相册的「拉画相册备份」相册。后台进行，关掉页面也会继续；已经备份过的不重复传，失败的下次会自动重试。",
                         color = Color.Gray, fontSize = 12.sp
                     )
                     Button(
                         onClick = { startBackup() },
-                        enabled = connected && !busy
+                        enabled = connected && !busy && !backupBusy
                     ) {
                         Icon(Icons.Filled.CloudUpload, contentDescription = null)
                         Spacer(Modifier.size(6.dp))
-                        Text("开始备份")
+                        Text("立即备份全部")
+                    }
+                    if (backupState.total > 0) {
+                        Text(
+                            "已备份 ${backupState.backed} / 共 ${backupState.total}",
+                            color = Color.Gray, fontSize = 12.sp
+                        )
                     }
                     if (!connected) {
                         Text("先连接谷歌相册才能备份", color = Color.Gray, fontSize = 12.sp)
@@ -397,7 +373,9 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
             }
 
             // ---- 进度区 ----
-            if (busy || progressText.isNotEmpty()) {
+            if (busy || progressText.isNotEmpty() || backupBusy ||
+                backupState.message != null || backupState.error != null
+            ) {
                 Card(
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainer
@@ -413,12 +391,41 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
                                 progress = { progress.coerceIn(0f, 1f) },
                                 modifier = Modifier.fillMaxWidth()
                             )
-                        }
-                        Text(progressText, fontSize = 13.sp)
-                        if (busy) {
+                            Text(progressText, fontSize = 13.sp)
                             OutlinedButton(onClick = { job?.cancel() }) {
                                 Text("取消")
                             }
+                        } else if (progressText.isNotEmpty()) {
+                            Text(progressText, fontSize = 13.sp)
+                        }
+                        if (backupBusy) {
+                            LinearProgressIndicator(
+                                progress = {
+                                    if (backupState.total > 0) {
+                                        (backupState.backed.toFloat() /
+                                            backupState.total).coerceIn(0f, 1f)
+                                    } else 0f
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "已备份 ${backupState.backed} / 共 ${backupState.total}" +
+                                    if (backupState.currentName.isNotEmpty()) {
+                                        " · 正在备份：${backupState.currentName}"
+                                    } else "",
+                                fontSize = 13.sp
+                            )
+                            OutlinedButton(
+                                onClick = { PhotosBackup.cancelBackup(context) }
+                            ) {
+                                Text("取消备份")
+                            }
+                        }
+                        backupState.message?.let {
+                            if (!backupBusy) Text(it, fontSize = 13.sp)
+                        }
+                        backupState.error?.let {
+                            Text(it, color = Color(0xFFFF8A80), fontSize = 13.sp)
                         }
                     }
                 }

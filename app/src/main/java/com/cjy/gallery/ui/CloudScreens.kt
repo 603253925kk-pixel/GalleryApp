@@ -259,7 +259,7 @@ private fun BaiduConnectCard(
                             } else {
                                 Toast.makeText(
                                     context,
-                                    "连接失败：${result.exceptionOrNull()?.message}",
+                                    "连接失败：${com.cjy.gallery.data.GoogleApiErrors.friendly(result.exceptionOrNull())}",
                                     Toast.LENGTH_LONG
                                 ).show()
                             }
@@ -535,8 +535,10 @@ private fun DriveConnectCard(
                 }
                 if (backupState.running) {
                     Text(
-                        "正在备份 ${backupState.done + 1}/${backupState.total}：" +
-                            backupState.currentName,
+                        "已备份 ${backupState.done} / 共 ${backupState.total}" +
+                            if (backupState.currentName.isNotEmpty()) {
+                                " · 正在备份：${backupState.currentName}"
+                            } else "",
                         fontSize = 12.sp
                     )
                     LinearProgressIndicator(
@@ -1253,7 +1255,7 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                                 onSuccess = { localFile = it },
                                 onFailure = {
                                     Toast.makeText(
-                                        context, "下载失败：${it.message}",
+                                        context, "下载失败：${com.cjy.gallery.data.GoogleApiErrors.friendly(it)}",
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -1478,7 +1480,7 @@ suspend fun backupToCloud(
             CloudProvider.DRIVE -> {
                 val folder = DriveClient.ensureBackupFolder(context)
                 val folderId = folder.getOrNull()
-                    ?: return@withContext folder.exceptionOrNull()?.message ?: "创建备份文件夹失败"
+                    ?: return@withContext folder.exceptionOrNull()?.let { com.cjy.gallery.data.GoogleApiErrors.friendly(it) } ?: "创建备份文件夹失败"
                 val index = DriveClient.backupIndex(context, folderId).getOrNull()
                 // H12/M12: dedupe by name+size+MD5 across all entries
                 // with this name (plus legacy "backup_$name" leftovers).
@@ -1502,7 +1504,9 @@ suspend fun backupToCloud(
                     context, temp, folderId, mime,
                     displayName = item.name, onProgress = onProgress
                 )
-                r.exceptionOrNull()?.message
+                r.exceptionOrNull()?.let {
+                    com.cjy.gallery.data.GoogleApiErrors.friendly(it)
+                }
             }
         }
     } finally {

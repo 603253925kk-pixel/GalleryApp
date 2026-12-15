@@ -85,46 +85,74 @@ object DriveBackup {
         _state.value = State(running = true)
         return try {
             val folderId = DriveClient.ensureBackupFolder(context).getOrElse {
-                _state.value = State(error = it.message)
-                return BackupOutcome(it.message, permanent = isPermanent(it))
+                _state.value = State(error = GoogleApiErrors.friendly(it))
+                return BackupOutcome(GoogleApiErrors.friendly(it), permanent = isPermanent(it))
             }
             val index = DriveClient.backupIndex(context, folderId).getOrElse {
-                _state.value = State(error = it.message)
-                return BackupOutcome(it.message, permanent = isPermanent(it))
+                _state.value = State(error = GoogleApiErrors.friendly(it))
+                return BackupOutcome(GoogleApiErrors.friendly(it), permanent = isPermanent(it))
             }.mapValues { it.value.toMutableList() }.toMutableMap()
 
             val all = items ?: MediaRepository.loadMedia(context)
                 .filter { !it.isTrashed }
-            _state.value = State(running = true, total = all.size)
+            // Build-40 full incremental backup: every not-yet-backed
+            // item is queued (no cap), tracked per file in IndexDb
+            // (drive_id + MD5) so re-runs and post-process-death
+            // resumes skip finished files without re-hashing them.
+            // The remote folder index remains the cross-check that
+            // also backfills local marks after a reinstall.
+            val indexDb = IndexDb(context)
+            fun localMarkValid(item: MediaItem): Boolean {
+                val path = item.filePath ?: return false
+                val entry = indexDb.get(path) ?: return false
+                return entry.driveMs != null && entry.size == item.sizeBytes
+            }
+            var backed = all.count { localMarkValid(it) }
+            _state.value = State(running = true, done = backed, total = all.size)
 
             var failures = 0
             var permanentFailure: String? = null
-            all.forEachIndexed { i, item ->
+            for (item in all) {
+                if (permanentFailure != null) break // auth/quota: stop hammering
                 _state.update {
-                    it.copy(currentName = item.name, done = i, fileProgress = 0f)
+                    it.copy(currentName = item.name, done = backed, fileProgress = 0f)
                 }
+                if (localMarkValid(item)) continue
                 // Candidates under this name, plus legacy "backup_$name"
                 // entries left by the old naming bug (H12).
                 val candidates = (index[item.name].orEmpty() +
                     index["backup_${item.name}"].orEmpty())
                 val sizeMatches = candidates.filter { it.sizeBytes == item.sizeBytes }
                 if (sizeMatches.isNotEmpty() && sizeMatches.all { it.md5.isEmpty() }) {
-                    return@forEachIndexed // name+size match, no MD5 to dispute it
+                    // name+size match, no MD5 to dispute it
+                    item.filePath?.let { path ->
+                        indexDb.markDriveBacked(
+                            path, item.sizeBytes, sizeMatches.first().id, ""
+                        )
+                    }
+                    backed++
+                    continue
                 }
                 val temp = copyWithMd5(context, item)
                 if (temp == null) {
                     failures++
-                    return@forEachIndexed
+                    continue
                 }
                 try {
                     val actualSize = temp.first.length()
-                    val alreadyThere = candidates.any { entry ->
+                    val existing = candidates.firstOrNull { entry ->
                         entry.sizeBytes == actualSize &&
                             (entry.md5.isEmpty() ||
                                 entry.md5.equals(temp.second, ignoreCase = true))
                     }
-                    if (alreadyThere) {
-                        return@forEachIndexed // name+size+MD5 match (M12)
+                    if (existing != null) {
+                        item.filePath?.let { path ->
+                            indexDb.markDriveBacked(
+                                path, actualSize, existing.id, temp.second
+                            )
+                        }
+                        backed++
+                        continue // name+size+MD5 match (M12)
                     }
                     val mime = android.webkit.MimeTypeMap.getSingleton()
                         .getMimeTypeFromExtension(
@@ -141,12 +169,16 @@ object DriveBackup {
                         failures++
                         val err = r.exceptionOrNull()
                         if (err != null && isPermanent(err)) {
-                            permanentFailure = err.message
+                            permanentFailure = GoogleApiErrors.friendly(err)
                         }
                     } else {
                         index.getOrPut(item.name) { mutableListOf() }.add(
                             DriveClient.BackupEntry(actualSize, temp.second, driveId)
                         )
+                        item.filePath?.let { path ->
+                            indexDb.markDriveBacked(path, actualSize, driveId, temp.second)
+                        }
+                        backed++
                     }
                 } finally {
                     temp.first.parentFile?.deleteRecursively()
@@ -158,29 +190,28 @@ object DriveBackup {
                 failures > 0 -> "有 $failures 个文件备份失败，下次会自动重试"
                 else -> null
             }
-            _state.value = State(done = all.size, total = all.size, error = errorText)
+            _state.value = State(
+                done = backed, total = all.size, error = errorText,
+                message = "已备份 $backed / 共 ${all.size}"
+            )
             BackupOutcome(
-                error = if (failures > 0) (permanentFailure ?: "有 $failures 个文件备份失败") else null,
+                error = if (failures > 0 || permanentFailure != null) {
+                    permanentFailure ?: "有 $failures 个文件备份失败"
+                } else null,
                 permanent = permanentFailure != null
             )
         } catch (e: CancellationException) {
             _state.value = State(error = "备份已取消")
             throw e
         } catch (e: Exception) {
-            _state.value = State(error = e.message)
-            BackupOutcome(e.message, permanent = isPermanent(e))
+            _state.value = State(error = GoogleApiErrors.friendly(e))
+            BackupOutcome(GoogleApiErrors.friendly(e), permanent = isPermanent(e))
         }
     }
 
     /** H14: auth/permission errors never fix themselves by retrying. */
-    internal fun isPermanent(e: Throwable): Boolean {
-        val msg = (e.message ?: "").lowercase()
-        return msg.contains("登录已过期") || msg.contains("未连接") ||
-            msg.contains("401") || msg.contains("403") ||
-            msg.contains("permission") || msg.contains("insufficient") ||
-            msg.contains("授权") || msg.contains("storagequota") ||
-            msg.contains("quotaexceeded") || msg.contains("空间不足")
-    }
+    internal fun isPermanent(e: Throwable): Boolean =
+        GoogleApiErrors.isPermanent(e)
 
     /**
      * Copies a MediaStore item to a temp file, returning file + MD5 hex.

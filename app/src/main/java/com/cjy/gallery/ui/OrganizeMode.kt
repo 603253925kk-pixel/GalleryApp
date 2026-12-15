@@ -86,14 +86,32 @@ data class LastAction(
 )
 
 /**
+ * Organize session state, hoisted to the host (build-40): opening
+ * the viewer from a card swaps the whole shell composition, so
+ * progress kept in OrganizeMode-local `remember` would reset.
+ * The host owns one session per filter key; back from the viewer
+ * returns to the same card with progress intact.
+ */
+class OrganizeSessionState(val snapshot: List<MediaItem>) {
+    var index by mutableIntStateOf(0)
+    var lastAction by mutableStateOf<LastAction?>(null)
+}
+
+/**
  * Slidebox-style organizer: one item full-screen.
  * Swipe right = keep, swipe left = trash, swipe up = favorite.
  * Buttons mirror the gestures; undo restores the last action.
+ * Tapping the card opens the standard viewer/player (build-40).
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun OrganizeMode(
     items: List<MediaItem>,
+    // H8: snapshot the queue on entry. Trash/move reloads shrink `items`,
+    // so advancing an index into the live list would skip the next unseen
+    // item (double advance). Progress counts against the snapshot; the
+    // current card resolves live by id so favorite state stays fresh.
+    session: OrganizeSessionState,
     albumPaths: List<Pair<String, String>>, // (display name, relativePath)
     onTrash: (MediaItem) -> Unit,
     onFavorite: (MediaItem) -> Unit,
@@ -101,22 +119,18 @@ fun OrganizeMode(
     onBackup: (MediaItem) -> Unit = {},
     onUndo: (LastAction) -> Unit,
     onExit: () -> Unit,
-    // H8: changes only when the user picks a different organize filter —
-    // a fresh snapshot is taken then, never when trash/move shrinks items.
-    sessionKey: Any = Unit,
+    // Build-40: tap the card (or its expand icon) to open the full
+    // viewer/player for the current item.
+    onOpenItem: (MediaItem) -> Unit = {},
     // Inner screen: card in the center, album target rail on the right
     // (tap a target or drag the card onto it to move).
     expanded: Boolean = false
 ) {
     val context = LocalContext.current
-    // H8: snapshot the queue on entry. Trash/move reloads shrink `items`,
-    // so advancing an index into the live list would skip the next unseen
-    // item (double advance). Progress counts against the snapshot; the
-    // current card resolves live by id so favorite state stays fresh.
-    val snapshot = remember(sessionKey) { items }
+    val snapshot = session.snapshot
     val liveById = remember(items) { items.associateBy { it.id } }
-    var index by remember(sessionKey) { mutableIntStateOf(0) }
-    var lastAction by remember { mutableStateOf<LastAction?>(null) }
+    var index by session::index
+    var lastAction by session::lastAction
     var showAlbumPicker by remember { mutableStateOf(false) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
@@ -124,6 +138,20 @@ fun OrganizeMode(
 
     val total = snapshot.size
     val current = snapshot.getOrNull(index)?.let { liveById[it.id] ?: it }
+
+    // Build-40: if the current card was deleted outside organize
+    // (e.g. in the viewer opened from the card), count it as
+    // processed and move on instead of showing a stale card.
+    LaunchedEffect(liveById, index) {
+        val snapItem = snapshot.getOrNull(index) ?: return@LaunchedEffect
+        val live = liveById[snapItem.id]
+        if (live == null || live.isTrashed) {
+            lastAction = LastAction(
+                snapItem, OrganizeAction.TRASH, fromPath = snapItem.relativePath
+            )
+            index++
+        }
+    }
 
     fun advance(action: OrganizeAction, toPath: String = "") {
         val item = current ?: return
@@ -255,6 +283,16 @@ fun OrganizeMode(
                     .graphicsLayer { rotationZ = rotation }
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color.DarkGray)
+                    // Build-40: tap opens the full viewer/player.
+                    // detectTapGestures cancels once movement passes
+                    // touch slop, so swipe-to-organize (parent drag
+                    // detector) and long-press drag-to-album keep
+                    // working; the !dragging guard is belt-and-braces.
+                    .pointerInput(cur.id) {
+                        androidx.compose.foundation.gestures.detectTapGestures(
+                            onTap = { if (!dragging) onOpenItem(cur) }
+                        )
+                    }
             ) {
                 if (cur.isVideo) {
                     VideoThumb(cur)
@@ -274,6 +312,24 @@ fun OrganizeMode(
                     offsetX > 60f -> HintBadge("保留", Color(0xFF2E7D32), Alignment.TopStart)
                     offsetX < -60f -> HintBadge("回收站", Color(0xFFC62828), Alignment.TopEnd)
                     offsetY < -60f -> HintBadge("收藏", Color(0xFFAD1457), Alignment.TopCenter)
+                }
+                // Build-40: explicit "open" affordance (tap target
+                // mirrors tapping anywhere on the card).
+                IconButton(
+                    onClick = { onOpenItem(cur) },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.5f))
+                ) {
+                    Icon(
+                        androidx.compose.material.icons.Icons.Filled.OpenInFull,
+                        contentDescription = "打开查看",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }
@@ -341,7 +397,7 @@ fun OrganizeMode(
             }
         }
         Text(
-            "右滑保留 · 左滑删除 · 上滑收藏",
+            "点卡片打开查看 · 右滑保留 · 左滑删除 · 上滑收藏",
             color = Color.Gray,
             fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 10.dp)

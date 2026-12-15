@@ -108,6 +108,19 @@ fun CleanupScreen(
     }
 
     val reviewCategory = categories.firstOrNull { it.id == reviewCategoryId }
+
+    // Build-40 regression fix: this overlay had no BackHandler, so
+    // system back fell through to the activity and exited the app
+    // (user retest 2026-12-15). Back pops one level: review list →
+    // category overview → close to the gallery grid.
+    androidx.activity.compose.BackHandler {
+        if (reviewCategory != null) {
+            reviewCategoryId = null
+            selected = emptySet()
+        } else {
+            onClose()
+        }
+    }
     val selectedItems = remember(categories, selected) {
         categories.flatMap { it.items }.filter { it.id in selected }
     }

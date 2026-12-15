@@ -255,6 +255,10 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
     var pinInput by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf(HiddenStore.entries(context)) }
     var authTried by remember { mutableStateOf(false) }
+    // Build-40: hidden-album delete is permanent (vault copies are
+    // app-private; routing them through the system trash would
+    // expose them), so it always confirms first.
+    var pendingDelete by remember { mutableStateOf<HiddenStore.HiddenEntry?>(null) }
 
     fun tryBiometric() {
         val activity = context as? FragmentActivity ?: return
@@ -425,10 +429,7 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                         }) {
                             Icon(Icons.Filled.RestoreFromTrash, contentDescription = "恢复", tint = Color.White)
                         }
-                        IconButton(onClick = {
-                            HiddenStore.deleteForever(context, entry)
-                            entries = HiddenStore.entries(context)
-                        }) {
+                        IconButton(onClick = { pendingDelete = entry }) {
                             Icon(Icons.Filled.Delete, contentDescription = "彻底删除", tint = Color(0xFFFF5252))
                         }
                     }
@@ -436,5 +437,25 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
             }
         }
         }
+    }
+
+    pendingDelete?.let { entry ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("彻底删除") },
+            text = {
+                Text("「${entry.name}」彻底删除后无法恢复，确定删除吗？")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    HiddenStore.deleteForever(context, entry)
+                    entries = HiddenStore.entries(context)
+                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            }
+        )
     }
 }

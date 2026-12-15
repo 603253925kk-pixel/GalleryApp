@@ -96,7 +96,7 @@ object DriveClient {
     private suspend fun getJson(context: Context, url: String): JSONObject {
         executeAuthed(context) { authBuilder(context, url).build() }.use { resp ->
             val body = resp.body?.string() ?: "{}"
-            if (!resp.isSuccessful) throw Exception("Drive ${resp.code}: ${body.take(200)}")
+            if (!resp.isSuccessful) throw GoogleApiErrors.fromHttp("Google Drive", resp.code, body)
             return JSONObject(body)
         }
     }
@@ -252,7 +252,7 @@ object DriveClient {
                         .build()
                 }.use { resp ->
                     val body = resp.body?.string() ?: "{}"
-                    if (!resp.isSuccessful) throw Exception("Drive ${resp.code}: ${body.take(200)}")
+                    if (!resp.isSuccessful) throw GoogleApiErrors.fromHttp("Google Drive", resp.code, body)
                     JSONObject(body)
                 }
                 Result.success(created.optString("id"))
@@ -359,7 +359,7 @@ object DriveClient {
             }.use { resp ->
                 val text = resp.body?.string() ?: ""
                 if (!resp.isSuccessful) {
-                    throw Exception("Drive 上传失败 ${resp.code}: ${text.take(200)}")
+                    throw GoogleApiErrors.fromHttp("Google Drive 上传", resp.code, text)
                 }
                 runCatching { JSONObject(text).optString("id") }.getOrDefault("")
             }
@@ -460,7 +460,7 @@ object DriveClient {
                         .build()
                 }.use { resp ->
                     if (!resp.isSuccessful) {
-                        throw Exception("Drive 创建上传会话失败 ${resp.code}")
+                        throw GoogleApiErrors.fromHttp("Google Drive 上传", resp.code, "")
                     }
                     resp.header("Location")
                         ?: throw Exception("Drive 未返回上传会话地址")
@@ -523,16 +523,11 @@ object DriveClient {
                                     }
                                     429, 500, 502, 503, 504 -> {
                                         if (attempt >= 4) {
-                                            throw Exception(
-                                                "Drive 上传中断 ${it.code}: " +
-                                                    (it.body?.string()?.take(200) ?: "")
-                                            )
+                                            throw GoogleApiErrors.fromHttp("Google Drive 上传", it.code, it.body?.string() ?: "")
                                         }
                                         delay(retryAfterMs(it, attempt))
                                     }
-                                    else -> throw Exception(
-                                        "Drive 上传中断 ${it.code}: ${it.body?.string()?.take(200)}"
-                                    )
+                                    else -> throw GoogleApiErrors.fromHttp("Google Drive 上传", it.code, it.body?.string() ?: "")
                                 }
                             }
                         } catch (e: SessionExpiredException) {

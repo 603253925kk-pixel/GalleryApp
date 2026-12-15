@@ -125,7 +125,16 @@ fun MpvPlayer(
     }
 
     LaunchedEffect(engineReady, surfaceRef) {
-        if (engineReady) engine.attachSurface(surfaceRef)
+        if (engineReady && surfaceRef != null && !engine.attachSurface(surfaceRef)) {
+            // Build-40: native surface validation failed (transient
+            // during fold/recreate). Log it and surface the retry UI
+            // instead of crashing or black-screening silently.
+            com.cjy.gallery.data.PlaybackLog.error(
+                context, displayName.ifEmpty { uri.toString() }, "libmpv",
+                "surface attach 校验失败（Surface 无效）"
+            )
+            errorText = "画面初始化失败，请重试"
+        }
     }
 
     // Resolve a loadable target: real path, fd:// for content URIs, or URL.
@@ -523,7 +532,15 @@ fun MpvPlayer(
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             surfaceRef = holder.surface
-                            engine.attachSurface(holder.surface)
+                            if (!engine.attachSurface(holder.surface)) {
+                                com.cjy.gallery.data.PlaybackLog.error(
+                                    context,
+                                    displayName.ifEmpty { uri.toString() },
+                                    "libmpv",
+                                    "surfaceCreated attach 校验失败"
+                                )
+                                errorText = "画面初始化失败，请重试"
+                            }
                         }
 
                         override fun surfaceChanged(
@@ -595,6 +612,10 @@ fun MpvPlayer(
                     silentNotice = false
                     engine.setProperty("ao", "audiotrack,aaudio,opensles")
                     engine.setProperty("hwdec", "mediacodec")
+                    // Build-40: a manual retry also re-attaches the
+                    // surface (covers the attach-validation failure
+                    // path, where only the load effect would rerun).
+                    surfaceRef?.let { engine.attachSurface(it) }
                     loadAttempt++
                 }) { Text("重试", color = Color(0xFF8AB4F8)) }
             }

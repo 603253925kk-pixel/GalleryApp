@@ -72,9 +72,21 @@ class MpvEngine {
         if (p != 0L) runCatching { nativeDestroy(p) }
     }
 
-    fun attachSurface(surface: Surface?) {
-        synchronized(lock) {
-            if (ptr != 0L) runCatching { nativeAttachSurface(ptr, surface) }
+    /**
+     * Attach (or detach with null) the render surface. Returns false
+     * when a non-null surface failed native validation (build-40):
+     * the native layer now hands mpv a global-ref'd Surface jobject
+     * (mpv resolves it via ANativeWindow_fromSurface on its VO
+     * thread) and only releases that ref after VO teardown is
+     * confirmed — the old ANativeWindow*-as-wid path crashed in
+     * CheckJNI. Callers should log + offer retry on false.
+     */
+    fun attachSurface(surface: Surface?): Boolean {
+        if (surface != null && !surface.isValid) return false
+        return synchronized(lock) {
+            if (ptr == 0L) false
+            else runCatching { nativeAttachSurface(ptr, surface) }
+                .getOrDefault(false)
         }
     }
 
@@ -183,7 +195,7 @@ class MpvEngine {
 
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(ptr: Long)
-    private external fun nativeAttachSurface(ptr: Long, surface: Surface?)
+    private external fun nativeAttachSurface(ptr: Long, surface: Surface?): Boolean
     private external fun nativeCommand(ptr: Long, args: Array<String>)
     private external fun nativeSetPropertyString(ptr: Long, name: String, value: String)
     private external fun nativeGetPropertyString(ptr: Long, name: String): String?

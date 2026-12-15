@@ -349,6 +349,22 @@ fun GalleryApp() {
     ) { mutableStateOf(OrganizeFilter.ALL) }
     var organizeAlbum by rememberSaveable { mutableStateOf<Long?>(null) }
     var organizeMonth by rememberSaveable { mutableStateOf<String?>(null) }
+    // Build-40: organize session hoisted here so opening the viewer
+    // from a card (which swaps the shell composition) preserves the
+    // queue snapshot, position and undo state. A new session is
+    // captured only when the filter key changes while the organize
+    // tab is active and the library has loaded.
+    var organizeSession by remember { mutableStateOf<OrganizeSessionState?>(null) }
+    var organizeSessionKey by remember { mutableStateOf<List<Any?>?>(null) }
+    LaunchedEffect(tab, organizeFilter, organizeAlbum, organizeMonth, loading) {
+        val key = listOf(organizeFilter, organizeAlbum, organizeMonth)
+        if (tab == Tab.ORGANIZE && !loading && organizeSessionKey != key) {
+            organizeSession = OrganizeSessionState(
+                filterForOrganize(items, organizeFilter, organizeAlbum, organizeMonth)
+            )
+            organizeSessionKey = key
+        }
+    }
     var showManageMediaTip by remember { mutableStateOf(false) }
 
     // M15: guarded reload with error state; trash loads lazily.
@@ -434,6 +450,29 @@ fun GalleryApp() {
                 IntentSenderRequest.Builder(pending.intentSender).build()
             )
         }
+    }
+
+    // Build-40: empty-trash chain. One deleteRequest pass direct-
+    // deletes every row it can; rows needing per-URI consent come
+    // back one intent at a time, so re-run against what remains
+    // after each consent round (bounded, stops on cancel).
+    fun emptyTrashChain(uris: List<Uri>, depth: Int = 0) {
+        if (uris.isEmpty() || depth > 10) return
+        val pending = runCatching {
+            MediaRepository.deleteRequest(context, uris)
+        }.getOrNull()
+        launchConsent(
+            pending,
+            after = {
+                scope.launch {
+                    reloadTrash()
+                    val left = trashed
+                    if (left.isNotEmpty()) {
+                        emptyTrashChain(left.map { it.uri }, depth + 1)
+                    }
+                }
+            }
+        )
     }
 
     fun runFolderScan() {
@@ -1600,9 +1639,6 @@ fun GalleryApp() {
                         onAlbumMenu = { album -> albumMenuTarget = album }
                     )
                     Tab.ORGANIZE -> {
-                        val filtered = filterForOrganize(
-                            items, organizeFilter, organizeAlbum, organizeMonth
-                        )
                         Column(Modifier.fillMaxSize()) {
                             OrganizeFilterBar(
                                 filter = organizeFilter,
@@ -1614,12 +1650,29 @@ fun GalleryApp() {
                                 selectedMonth = organizeMonth,
                                 onMonth = { organizeMonth = it }
                             )
-                            OrganizeMode(
-                                items = filtered,
+                            val session = organizeSession
+                            if (session == null) {
+                                Box(
+                                    Modifier.weight(1f).fillMaxWidth(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator()
+                                }
+                            } else OrganizeMode(
+                                items = items,
+                                session = session,
                                 expanded = twoPane,
-                                sessionKey = listOf(
-                                    organizeFilter, organizeAlbum, organizeMonth
-                                ),
+                                onOpenItem = { item ->
+                                    // Build-40: open the standard
+                                    // viewer over the still-live queue
+                                    // items; back returns here with the
+                                    // session (position/progress) intact.
+                                    val byId = items.associateBy { it.id }
+                                    viewerIds = session.snapshot
+                                        .filter { byId[it.id]?.isTrashed == false }
+                                        .map { it.id }
+                                    viewerStartId = item.id
+                                },
                                 albumPaths = albums.map { it.name to it.relativePath },
                                 onTrash = { item ->
                                     launchConsent(
@@ -1727,6 +1780,15 @@ fun GalleryApp() {
                             }.onFailure {
                                 Toast.makeText(
                                     context, "删除失败，请重试", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onEmptyTrash = {
+                            runCatching {
+                                emptyTrashChain(trashed.map { it.uri })
+                            }.onFailure {
+                                Toast.makeText(
+                                    context, "清空失败，请重试", Toast.LENGTH_SHORT
                                 ).show()
                             }
                         }
@@ -1919,7 +1981,13 @@ fun GalleryApp() {
                 onClose = { showSmartSearch = false }
             )
         }
+        // Back-stack rule (build-40): every overlay below registers
+        // a BackHandler that pops exactly one level; only the root
+        // PHOTOS grid lets back exit the app. CleanupScreen handles
+        // its own two levels internally; this host handler is the
+        // safety net so back can never fall through to finish().
         if (showCleanup) {
+            BackHandler { showCleanup = false }
             CleanupScreen(
                 items = items,
                 onTrash = { item ->
@@ -4051,8 +4119,13 @@ private fun TrashList(
     items: List<MediaItem>,
     gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     onRestore: (MediaItem) -> Unit,
-    onDeleteForever: (MediaItem) -> Unit
+    onDeleteForever: (MediaItem) -> Unit,
+    onEmptyTrash: () -> Unit = {}
 ) {
+    // Build-40: permanent deletion always confirms first — this is
+    // the only place in the app where delete is irreversible.
+    var pendingDelete by remember { mutableStateOf<MediaItem?>(null) }
+    var showEmptyConfirm by remember { mutableStateOf(false) }
     if (items.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("回收站是空的", color = Color.Gray)
@@ -4060,12 +4133,20 @@ private fun TrashList(
         return
     }
     Column(Modifier.fillMaxSize()) {
-        Text(
-            "回收站保留 ${GalleryPrefs.trashRetentionDays(LocalContext.current)} 天，过期自动清理（系统回收站由安卓管理）",
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "回收站保留 ${GalleryPrefs.trashRetentionDays(LocalContext.current)} 天，过期自动清理（系统回收站由安卓管理）",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = { showEmptyConfirm = true }) {
+                Text("清空回收站", color = Color(0xFFFF5252))
+            }
+        }
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             state = gridState,
@@ -4085,7 +4166,7 @@ private fun TrashList(
                             tint = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    IconButton(onClick = { onDeleteForever(item) }) {
+                    IconButton(onClick = { pendingDelete = item }) {
                         Icon(
                             Icons.Filled.Delete,
                             contentDescription = "彻底删除",
@@ -4096,6 +4177,43 @@ private fun TrashList(
             }
         }
     }
+    }
+
+    pendingDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("彻底删除") },
+            text = {
+                Text("「${item.name}」彻底删除后无法恢复，确定删除吗？")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    onDeleteForever(item)
+                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            }
+        )
+    }
+    if (showEmptyConfirm) {
+        AlertDialog(
+            onDismissRequest = { showEmptyConfirm = false },
+            title = { Text("清空回收站") },
+            text = {
+                Text("回收站里的 ${items.size} 个文件将全部彻底删除，删除后无法恢复，确定清空吗？")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showEmptyConfirm = false
+                    onEmptyTrash()
+                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEmptyConfirm = false }) { Text("取消") }
+            }
+        )
     }
 }
 
