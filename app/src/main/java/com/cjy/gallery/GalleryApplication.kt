@@ -29,6 +29,12 @@ class GalleryApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Subtitle queue reconcile: after a force-stop/process
+        // death, queued items must reappear and resume instead
+        // of sitting invisible forever.
+        runCatching {
+            com.cjy.gallery.subtitle.SubtitleGenQueue.ensureWorker(this)
+        }
         Coil.setImageLoader {
             ImageLoader.Builder(this)
                 .components {

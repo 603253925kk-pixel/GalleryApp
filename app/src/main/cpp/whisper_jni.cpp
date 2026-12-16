@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -89,6 +90,24 @@ static void progressCallback(whisper_context * /*ctx*/, whisper_state * /*state*
     if (bridge->env->ExceptionCheck()) bridge->env->ExceptionClear();
 }
 
+// User cancellation: whisper_full polls this during decode (and
+// between encoder chunks). Without it a cancel tap had to wait
+// for the whole 60s window to finish — under background
+// throttling that read as "cancel does nothing" (build-84 field
+// report). requestAbort() flips the flag from any thread;
+// transcribe() clears it on entry.
+static std::atomic<bool> g_abort{false};
+
+static bool abortCallback(void * /*user_data*/) {
+    return g_abort.load(std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cjy_gallery_subtitle_WhisperJni_requestAbort(
+        JNIEnv * /*env*/, jobject /*thiz*/) {
+    g_abort.store(true, std::memory_order_relaxed);
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
         JNIEnv *env, jobject /*thiz*/,
@@ -153,6 +172,9 @@ Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
         params.progress_callback = progressCallback;
         params.progress_callback_user_data = &bridge;
     }
+    g_abort.store(false, std::memory_order_relaxed);
+    params.abort_callback = abortCallback;
+    params.abort_callback_user_data = nullptr;
 
     int rc = whisper_full(ctx, params, samples.data(), (int) samples.size());
     if (bridge.listener != nullptr) env->DeleteGlobalRef(bridge.listener);

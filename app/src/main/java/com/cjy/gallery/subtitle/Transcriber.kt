@@ -8,6 +8,7 @@ import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
@@ -263,6 +264,16 @@ object Transcriber {
         cloudJobId: String? = null,
         onCloudJob: ((String) -> Unit)? = null,
         translate: Boolean = false,
+        // User-cancel probe: checked by the progress ticker so a
+        // cancel tap aborts the native decode promptly instead
+        // of waiting out the current window (pauseGate alone only
+        // runs between windows).
+        isCancelled: () -> Boolean = { false },
+        // Whisper language lock persistence across process death:
+        // a resumed run reuses the locked language instead of
+        // re-detecting (and possibly drifting) mid-video.
+        initialLang: String? = null,
+        onLangLocked: ((String) -> Unit)? = null,
         onProgress: (stage: String, fraction: Float) -> Unit
     ): Result<List<SubtitleCue>> {
         val model = modelOverride ?: ModelManager.selectedModel(context)
@@ -383,18 +394,36 @@ object Transcriber {
 
                 // Single-layer windows read straight from the WAV:
                 // SenseVoice 25s (short-utterance model; longer input
-                // blows native memory), Whisper 60s. A checkpoint is
-                // written after every window, so a process kill loses
-                // at most one window instead of restarting a slice.
-                val windowMs = if (model.isSherpa) 25_000L else 60_000L
+                // blows native memory), Whisper 30s (60s windows
+                // under background throttling took minutes each —
+                // the encoder phase emits no progress callbacks,
+                // so the UI sat pinned at the window-start fraction
+                // and cancel waited out the whole window). A
+                // checkpoint is written after every window, so a
+                // process kill loses at most one window.
+                val windowMs = if (model.isSherpa) 25_000L else 30_000L
                 // SenseVoice windows overlap by 1.5s so a word cut at
                 // a boundary is still whole in the next window;
                 // duplicates are dropped by time+text match below.
                 val stepMs = if (model.isSherpa) 23_500L else windowMs
                 // Whisper language locked after the first speech
                 // window: per-slice auto-detection drifts on music
-                // and invents foreign-language subtitles.
-                var lockedLang: String? = null
+                // and invents foreign-language subtitles. A resumed
+                // run starts from the persisted lock.
+                var lockedLang: String? = initialLang
+                // Learned per-window decode time (EMA) driving the
+                // progress interpolation ticker below.
+                var expectedWindowMs = 15_000L
+                var lastPublished = 0f
+                fun publishProgress(fraction: Float) {
+                    // Monotonic: interpolation and native callbacks
+                    // race; never let the bar move backwards.
+                    val f = fraction.coerceIn(0f, 1f)
+                    if (f > lastPublished) {
+                        lastPublished = f
+                        onProgress("识别字幕", f)
+                    }
+                }
 
                 while (offset < durationMs) {
                     coroutineContext.ensureActive()
@@ -414,6 +443,9 @@ object Transcriber {
                             try {
                                 stream.acceptWaveform(window, 16000)
                                 recognizer.decode(stream)
+                                if (isCancelled()) {
+                                    throw CancellationException("cancelled by user")
+                                }
                                 val result = recognizer.getResult(stream)
                                 val fresh = senseVoiceToCues(
                                     result.text, result.tokens, result.timestamps,
@@ -458,23 +490,39 @@ object Transcriber {
                                 val detected = runCatching {
                                     WhisperJni.detectLanguage(whisperPath, window, threads)
                                 }.getOrDefault("")
-                                if (detected.isNotEmpty()) lockedLang = detected
+                                if (detected.isNotEmpty()) {
+                                    lockedLang = detected
+                                    onLangLocked?.invoke(detected)
+                                }
                             }
-                            // Intra-window progress: a throttled
-                            // 60s turbo window can take minutes;
-                            // without this the UI sits on the
-                            // window-start fraction (flat 30%)
-                            // and reads as stuck.
-                            var lastPct = -1
-                            val json = WhisperJni.transcribe(
-                                whisperPath, window, threads, lockedLang ?: "auto"
-                            ) { pct ->
-                                if (pct != lastPct) {
-                                    lastPct = pct
+                            // Intra-window progress + prompt cancel.
+                            // whisper's progress callback only fires
+                            // in the decode phase; the encoder phase
+                            // of a throttled window emits nothing
+                            // for minutes, pinning the UI at the
+                            // window-start fraction (flat 30%). A
+                            // ticker interpolates from elapsed time
+                            // (expected window time learned by EMA)
+                            // and polls the cancel flag, aborting
+                            // the native decode via requestAbort.
+                            val windowStartedAt = System.currentTimeMillis()
+                            val ticker = kotlinx.coroutines.CoroutineScope(
+                                Dispatchers.Default
+                            ).launch {
+                                while (true) {
+                                    kotlinx.coroutines.delay(2_000)
+                                    if (isCancelled()) {
+                                        WhisperJni.requestAbort()
+                                        break
+                                    }
+                                    val elapsed =
+                                        System.currentTimeMillis() - windowStartedAt
+                                    val withinFrac =
+                                        (elapsed.toFloat() / expectedWindowMs)
+                                            .coerceIn(0f, 0.92f)
                                     val within = windowStartMs +
-                                        windowMs * pct / 100
-                                    onProgress(
-                                        "识别字幕",
+                                        (windowMs * withinFrac).toLong()
+                                    publishProgress(
                                         0.3f + 0.7f * (
                                             minOf(within, durationMs).toFloat() /
                                                 durationMs.coerceAtLeast(1)
@@ -482,6 +530,34 @@ object Transcriber {
                                     )
                                 }
                             }
+                            var lastPct = -1
+                            val json = try {
+                                WhisperJni.transcribe(
+                                    whisperPath, window, threads, lockedLang ?: "auto"
+                                ) { pct ->
+                                    if (isCancelled()) WhisperJni.requestAbort()
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        val within = windowStartMs +
+                                            windowMs * pct / 100
+                                        publishProgress(
+                                            0.3f + 0.7f * (
+                                                minOf(within, durationMs).toFloat() /
+                                                    durationMs.coerceAtLeast(1)
+                                                )
+                                        )
+                                    }
+                                }
+                            } finally {
+                                ticker.cancel()
+                            }
+                            if (isCancelled()) {
+                                throw CancellationException("cancelled by user")
+                            }
+                            val windowTookMs =
+                                System.currentTimeMillis() - windowStartedAt
+                            expectedWindowMs =
+                                (expectedWindowMs * 2 + windowTookMs) / 3
                             val arr = JSONArray(json)
                             for (i in 0 until arr.length()) {
                                 val o = arr.getJSONObject(i)
@@ -499,8 +575,7 @@ object Transcriber {
                     }
                     offset += stepMs
                     val doneMs = minOf(offset, durationMs)
-                    onProgress(
-                        "识别字幕",
+                    publishProgress(
                         0.3f + 0.7f * (doneMs.toFloat() / durationMs.coerceAtLeast(1))
                     )
                     onChunkDone?.invoke(doneMs, cues.toList())

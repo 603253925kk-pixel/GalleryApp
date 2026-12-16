@@ -195,6 +195,13 @@ object MediaRepository {
                     val ext = FormatSupport.extOf(name)
                     val playable = if (isVideo) FormatSupport.isPlayableVideo(name) else true
                     val relPath = c.getString(relIdx) ?: ""
+                    // Cache-dir rows (Samsung MediaStore indexes
+                    // Pictures/.thumbnails): never user media,
+                    // and the system rotates those files so rows
+                    // outlive their bytes and render gray.
+                    if (FormatSupport.isExcludedPath(relPath) ||
+                        FormatSupport.isExcludedPath(dataPath)
+                    ) continue
                     val bucketName = c.getString(bucketNameIdx)
                         ?: relPath.trim('/').substringAfterLast('/').ifEmpty { null }
                         ?: dataPath?.substringBeforeLast('/')?.substringAfterLast('/')
@@ -1242,6 +1249,9 @@ object MediaRepository {
         val out = current.toMutableList()
         val seenInBatch = HashSet<String>()
         for (s in batch) {
+            // Cache-dir files must never enter the library, even
+            // from a stale scan batch (see excludedDirNames).
+            if (FormatSupport.isExcludedPath(s.file?.absolutePath)) continue
             // Undecodable image stubs (bounds decode failed at scan
             // time, incl. rows indexed before that validation
             // existed) must never enter the library as gray tiles.

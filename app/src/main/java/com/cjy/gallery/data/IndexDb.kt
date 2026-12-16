@@ -319,6 +319,32 @@ class IndexDb(context: Context) : SQLiteOpenHelper(context, "gallery_index.db", 
         return out
     }
 
+    /**
+     * Drop index rows under excluded cache directories
+     * (FormatSupport.excludedDirNames). Rows written before the
+     * exclusion existed would otherwise keep re-seeding gray
+     * cache tiles on every walk. Returns rows deleted.
+     */
+    fun purgeExcluded(): Int {
+        val db = writableDatabase
+        val doomed = mutableListOf<String>()
+        db.query("files", arrayOf("path"), null, null, null, null, null).use { c ->
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                if (FormatSupport.isExcludedPath(p)) doomed.add(p)
+            }
+        }
+        if (doomed.isEmpty()) return 0
+        db.beginTransaction()
+        try {
+            doomed.forEach { db.delete("files", "path=?", arrayOf(it)) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return doomed.size
+    }
+
     fun deleteMissing(existingPaths: Set<String>) {
         val db = writableDatabase
         db.beginTransaction()

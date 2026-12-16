@@ -75,6 +75,49 @@ object FormatSupport {
     fun extOf(name: String): String =
         name.substringAfterLast('.', "").lowercase()
 
+    /**
+     * Directory names that only ever hold other apps' caches
+     * (system thumbnail stores, downloader caches, recycle bins).
+     * Files under them are never user media: indexing them puts
+     * hundreds of stale cache tiles into the library (2026-12-17
+     * field report: 510 ".thumbnails" items, all gray cards in
+     * organize mode — the system rotates those files, so rows
+     * outlive their bytes). Excluded unconditionally, even when
+     * the user enables hidden-folder scanning: "hidden" means
+     * user-hidden albums, not machine caches.
+     */
+    val excludedDirNames = setOf(
+        ".thumbnails", ".gs", ".droidkitcache", ".cache", ".trash",
+        ".recycle", ".recyclebin", ".thumbdata", ".thumbs",
+        ".preview", ".mediacache", ".video_cache", ".imagecache",
+        ".image_cache", ".piccache", ".qq_pic", ".thumb_cache",
+        ".thumbnail", ".thumbnails2", ".media_cache", ".vthumb",
+        ".video_thumb", ".cover_cache", ".album_cache"
+    )
+
+    fun isExcludedDirName(name: String): Boolean =
+        name.lowercase() in excludedDirNames
+
+    /**
+     * True when [path] (absolute file path or MediaStore
+     * RELATIVE_PATH) lives under an excluded cache directory:
+     * any path segment matches [excludedDirNames], or the path
+     * is an app-private cache dir (Android/data/<pkg>/cache/...).
+     */
+    fun isExcludedPath(path: String?): Boolean {
+        if (path.isNullOrEmpty()) return false
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        if (segments.any { isExcludedDirName(it) }) return true
+        val androidIdx = segments.indexOfFirst { it.equals("Android", true) }
+        if (androidIdx >= 0 && segments.getOrNull(androidIdx + 1)
+                ?.equals("data", true) == true
+        ) {
+            return segments.drop(androidIdx + 2)
+                .any { it.equals("cache", true) }
+        }
+        return false
+    }
+
     fun isVideoName(name: String): Boolean = extOf(name) in videoExts
     fun isImageName(name: String): Boolean = extOf(name) in imageExts
 
@@ -219,6 +262,9 @@ object FileScanner {
         // M16: without all-files access listFiles() silently returns
         // nothing; bail out so the UI can guide the user to grant it.
         if (!hasAllFilesAccess()) return@withContext
+        // One-time-per-walk purge of cache-dir index rows written
+        // before the exclusion existed.
+        runCatching { index.purgeExcluded() }
         val batch = mutableListOf<ScannedFile>()
         // L7: the same file can be reached via several candidate dirs
         // (Download vs Download/ subpaths) — emit it once. Canonical
@@ -294,6 +340,11 @@ object FileScanner {
         if (!includeHidden && children.any { it.name == ".nomedia" }) return
         for (child in children) {
             if (child.isDirectory) {
+                // Cache dirs are never user media, even with
+                // hidden scanning on (see excludedDirNames);
+                // path-level check also catches
+                // Android/data/<pkg>/cache subtrees.
+                if (FormatSupport.isExcludedPath(child.absolutePath)) continue
                 if (!includeHidden && child.name.startsWith(".")) continue
                 walk(
                     context, child, index, batch, seenPaths, visitedDirs, pendingPuts,
@@ -459,9 +510,12 @@ object FileScanner {
         suspend fun walkDoc(doc: DocumentFile) {
             coroutineContext.ensureActive()
             if (doc.isDirectory) {
+                // Same cache-dir exclusion as the file walk.
+                if (FormatSupport.isExcludedDirName(doc.name ?: "")) return
                 doc.listFiles().forEach { walkDoc(it) }
             } else {
                 val name = doc.name ?: return
+                if (name.startsWith(".")) return
                 val isVideo = FormatSupport.isVideoName(name)
                 val isImage = FormatSupport.isImageName(name)
                 if (!isVideo && !isImage) return

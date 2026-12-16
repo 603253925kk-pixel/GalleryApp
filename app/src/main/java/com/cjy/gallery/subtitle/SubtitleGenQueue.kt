@@ -206,8 +206,47 @@ object SubtitleGenQueue {
         if (active != cacheKey) {
             saveQueue(context, loadQueue(context).filter { it.cacheKey != cacheKey })
             deleteCheckpoints(context, cacheKey)
+        } else {
+            // Interrupt the native decode now: the flag alone is
+            // only observed between windows, which under
+            // throttling reads as "cancel does nothing".
+            runCatching { WhisperJni.requestAbort() }
         }
         publish(context)
+    }
+
+    /**
+     * Startup reconcile: after a force-stop or process death the
+     * in-memory state is empty and the WorkManager record may be
+     * gone, leaving queued items invisible and never resumed.
+     * Publish the persisted queue and re-enqueue the worker when
+     * items wait but no live work exists.
+     */
+    fun ensureWorker(context: Context) {
+        publish(context)
+        if (loadQueue(context).isEmpty()) return
+        Thread {
+            runCatching {
+                val wm = WorkManager.getInstance(context)
+                val infos = wm.getWorkInfosForUniqueWork(WORK_NAME).get()
+                val alive = infos.any {
+                    it.state == androidx.work.WorkInfo.State.ENQUEUED ||
+                        it.state == androidx.work.WorkInfo.State.RUNNING ||
+                        it.state == androidx.work.WorkInfo.State.BLOCKED
+                }
+                if (!alive) {
+                    wm.enqueueUniqueWork(
+                        WORK_NAME, ExistingWorkPolicy.KEEP,
+                        OneTimeWorkRequestBuilder<SubtitleGenWorker>()
+                            .setBackoffCriteria(
+                                androidx.work.BackoffPolicy.LINEAR, 10,
+                                java.util.concurrent.TimeUnit.SECONDS
+                            )
+                            .build()
+                    )
+                }
+            }
+        }.start()
     }
 
     fun stateFor(cacheKey: String): ItemState? =
@@ -234,6 +273,7 @@ object SubtitleGenQueue {
             (it.done || it.error != null) &&
                 queue.none { q -> q.cacheKey == it.item.cacheKey }
         }.takeLast(20)
+        val cancelled = cancelledKeys(context)
         _state.value = queue.map { item ->
             val prev = previous[item.cacheKey]
             // A publish with no activeKey (enqueue/cancel/pause
@@ -246,6 +286,10 @@ object SubtitleGenQueue {
                 item = item,
                 stage = when {
                     item.cacheKey == doneKey -> "完成"
+                    // Cancel tapped: say so at once instead of
+                    // leaving "生成中" up until the worker next
+                    // observes the flag.
+                    item.cacheKey in cancelled -> "正在取消"
                     item.cacheKey == activeKey -> stage
                     keepPrev -> prev!!.stage
                     prev?.done == true -> "完成"
@@ -477,12 +521,14 @@ class SubtitleGenWorker(
         var initialCues: List<SubtitleCue> = emptyList()
         var resumeStage = "asr"
         var cloudJobId: String? = null
+        var lockedLang: String? = null
         if (partialFile.exists()) {
             runCatching {
                 val o = JSONObject(partialFile.readText())
                 resumeFromMs = o.optLong("offsetMs")
                 resumeStage = o.optString("stage", "asr")
                 cloudJobId = o.optString("jobId").ifEmpty { null }
+                lockedLang = o.optString("lang").ifEmpty { null }
                 initialCues = if (o.has("cues")) {
                     SubtitleParser.cuesFromJson(o.getJSONArray("cues").toString())
                 } else {
@@ -502,6 +548,7 @@ class SubtitleGenWorker(
                         .put("offsetMs", offsetMs)
                         .put("stage", stage)
                         .put("jobId", cloudJobId ?: "")
+                        .put("lang", lockedLang ?: "")
                         .put("cues", SubtitleParser.cuesToJsonArray(cues))
                         .toString()
                 )
@@ -580,7 +627,15 @@ class SubtitleGenWorker(
                         cloudJobId = id
                         writePartial(resumeFromMs, initialCues, "asr")
                     },
-                    translate = item.translate
+                    translate = item.translate,
+                    isCancelled = {
+                        SubtitleGenQueue.isCancelled(context, item.cacheKey)
+                    },
+                    initialLang = lockedLang,
+                    onLangLocked = { lang ->
+                        lockedLang = lang
+                        writePartial(resumeFromMs, initialCues, "asr")
+                    }
                 ) { stage, fraction ->
                     // When translation follows, ASR owns 0..95%: never
                     // flash "完成 100%" then fall back to translating.

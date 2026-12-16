@@ -9,6 +9,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -75,7 +76,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.cjy.gallery.data.MediaItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -374,15 +374,58 @@ fun OrganizeMode(
                 if (cur.isVideo) {
                     VideoThumb(cur)
                 } else {
-                    AsyncImage(
+                    // Explicit load states: a bare AsyncImage over
+                    // the DarkGray card background renders as an
+                    // eternal gray slab on decode failure (build-84
+                    // field report) — indistinguishable from a
+                    // hang. Show progress while loading and a
+                    // broken-image mark on failure, like the grid.
+                    val painter = coil.compose.rememberAsyncImagePainter(
                         model = coil.request.ImageRequest.Builder(LocalContext.current)
                             .data(cur.uri)
                             .size(1080)
-                            .build(),
-                        contentDescription = cur.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
+                            .build()
                     )
+                    when (painter.state) {
+                        is coil.compose.AsyncImagePainter.State.Error -> {
+                            Box(
+                                Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        Icons.Filled.BrokenImage,
+                                        contentDescription = "无法显示",
+                                        tint = Color.LightGray,
+                                        modifier = Modifier.size(48.dp)
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        "图片无法显示",
+                                        color = Color.LightGray,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+                        }
+                        is coil.compose.AsyncImagePainter.State.Loading,
+                        is coil.compose.AsyncImagePainter.State.Empty -> {
+                            Box(
+                                Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(color = Color.White)
+                            }
+                        }
+                        else -> {
+                            Image(
+                                painter = painter,
+                                contentDescription = cur.name,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
                 }
                 // Swipe hint overlays
                 when {
@@ -920,6 +963,7 @@ private fun AlbumPickerDialog(
 fun VideoThumb(item: MediaItem) {
     val context = LocalContext.current
     var bmp by remember(item.id) { mutableStateOf<Bitmap?>(null) }
+    var loadDone by remember(item.id) { mutableStateOf(false) }
     LaunchedEffect(item.id) {
         bmp = withContext(Dispatchers.IO) {
             try {
@@ -935,6 +979,7 @@ fun VideoThumb(item: MediaItem) {
                 null
             }
         }
+        loadDone = true
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (bmp != null) {
@@ -944,6 +989,19 @@ fun VideoThumb(item: MediaItem) {
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize()
             )
+        } else if (loadDone) {
+            // Frame extraction finished with nothing: mark it
+            // broken instead of spinning forever.
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    Icons.Filled.BrokenImage,
+                    contentDescription = "无法显示",
+                    tint = Color.LightGray,
+                    modifier = Modifier.size(48.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("封面无法显示", color = Color.LightGray, fontSize = 13.sp)
+            }
         } else {
             CircularProgressIndicator(color = Color.White)
         }

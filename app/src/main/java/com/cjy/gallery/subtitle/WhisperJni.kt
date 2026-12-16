@@ -31,6 +31,15 @@ object WhisperJni {
     external fun releaseContext()
 
     /**
+     * Asks an in-flight [transcribe] to stop at the next decode
+     * checkpoint (whisper abort callback). Safe to call from any
+     * thread; the flag clears on the next transcribe entry. The
+     * caller must still treat the returned segments as discarded
+     * when it requested the abort.
+     */
+    external fun requestAbort()
+
+    /**
      * Detects the spoken language of a PCM chunk ("zh", "en", ...),
      * "" on failure. Used to lock the language for all slices of a
      * video after the first speech-bearing slice.

@@ -72,6 +72,14 @@ object LibrarySnapshot {
                     FormatSupport.extOf(o.optString("name")) in
                     FormatSupport.bitmapFactoryExts
                 ) continue
+                // Purge cache-dir rows persisted before the
+                // exclusion existed (.thumbnails & friends, from
+                // either the walk or MediaStore): upgrading must
+                // make them vanish, not linger until the next
+                // full reload replaces the snapshot.
+                if (FormatSupport.isExcludedPath(path) ||
+                    FormatSupport.isExcludedPath(o.optString("rel"))
+                ) continue
                 add(
                     MediaItem(
                         id = o.optLong("id"),
