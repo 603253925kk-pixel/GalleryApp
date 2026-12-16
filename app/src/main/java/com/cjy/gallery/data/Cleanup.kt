@@ -187,7 +187,14 @@ object Cleanup {
             else r.setDataSource(context, item.uri)
             val durUs = item.durationMs * 1000
             listOf(0.25, 0.5, 0.75).map { frac ->
-                val frame = r.getFrameAtTime(
+                // Scaled decode (256px): the average hash only
+                // needs a thumbnail; full-res frames are ~33MB
+                // transients at 4K.
+                val frame = r.getScaledFrameAtTime(
+                    (durUs * frac).toLong(),
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    256, 256
+                ) ?: r.getFrameAtTime(
                     (durUs * frac).toLong(),
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                 )

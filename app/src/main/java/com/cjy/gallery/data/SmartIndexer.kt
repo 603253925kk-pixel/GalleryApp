@@ -129,19 +129,21 @@ object SmartIndexer {
                         val hash = "${entry.id}|${entry.sizeBytes}"
                         if (db.sourceHash(key) == hash) return@forEach
                         if (!entry.isVideo) {
-                            val bmp = BitmapFactory.decodeFile(entry.file(context).path)
+                            // Sampled decode (<=1024px): a full-res
+                            // decodeFile of a 100MP photo is a ~400MB
+                            // transient for an OCR pass that only
+                            // needs 1024px.
+                            val bmp = loadBitmapFile(entry.file(context).path)
                             var ocrText = ""
                             var labels = ""
                             if (bmp != null) {
-                                val scaled = scaleDown(bmp, 1024)
                                 ocrText = runCatching {
-                                    ocr.process(InputImage.fromBitmap(scaled, 0)).awaitMl().text
+                                    ocr.process(InputImage.fromBitmap(bmp, 0)).awaitMl().text
                                 }.getOrDefault("")
                                 labels = runCatching {
-                                    labeler.process(InputImage.fromBitmap(scaled, 0)).awaitMl()
+                                    labeler.process(InputImage.fromBitmap(bmp, 0)).awaitMl()
                                         .joinToString(" ") { it.text }
                                 }.getOrDefault("")
-                                if (scaled !== bmp) scaled.recycle()
                                 bmp.recycle()
                             }
                             db.putMediaIndex(key, entry.name, false, ocrText, labels, hash)
@@ -233,15 +235,19 @@ object SmartIndexer {
         }.getOrNull()
     }
 
-    private fun scaleDown(bmp: Bitmap, maxDim: Int): Bitmap {
-        val w = bmp.width
-        val h = bmp.height
-        val scale = maxDim.toFloat() / maxOf(w, h)
-        if (scale >= 1f) return bmp
-        return Bitmap.createScaledBitmap(
-            bmp, (w * scale).toInt().coerceAtLeast(1),
-            (h * scale).toInt().coerceAtLeast(1), true
-        )
+    /** Same <=1024px sampled decode for plain files (hidden album). */
+    private fun loadBitmapFile(path: String): Bitmap? {
+        return runCatching {
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, options)
+            val maxDim = maxOf(options.outWidth, options.outHeight).coerceAtLeast(1)
+            var sample = 1
+            while (maxDim / sample > 1024) sample *= 2
+            BitmapFactory.decodeFile(
+                path,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            )
+        }.getOrNull()
     }
 
     // ---- Scheduling ----

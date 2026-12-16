@@ -162,7 +162,12 @@ object Chapters {
 
     private fun frameAt(retriever: MediaMetadataRetriever, timeMs: Long): Bitmap? =
         runCatching {
-            retriever.getFrameAtTime(
+            // Scaled decode: the histogram only needs a 32x32
+            // downscale, so never materialize a full-res frame.
+            retriever.getScaledFrameAtTime(
+                timeMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                128, 128
+            ) ?: retriever.getFrameAtTime(
                 timeMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
             )
         }.getOrNull()

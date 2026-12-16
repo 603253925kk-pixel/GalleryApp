@@ -3,7 +3,6 @@ package com.cjy.gallery.ui
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -932,6 +931,16 @@ fun VideoPlayer(
     // recycled (H4).
     var fineFrames by remember(uri) { mutableStateOf<Map<Int, Bitmap>>(emptyMap()) }
     var fineJob by remember(uri) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    // Release strip/preview bitmaps promptly when leaving the
+    // player instead of waiting for GC (~15MB filmstrip + up to
+    // 32MB fine frames).
+    DisposableEffect(uri) {
+        onDispose {
+            filmFrames.forEach { it?.recycle() }
+            fineFrames.values.forEach { it.recycle() }
+        }
+    }
     var fineGen by remember(uri) { mutableIntStateOf(0) }
     val fineBucket by remember(uri) {
         derivedStateOf { (scrubTimeMs / 15_000L).toInt() }

@@ -25,10 +25,27 @@ import java.security.MessageDigest
 object ThumbLoader {
     private const val THUMB_PX = 360
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(4))
+    // maxMemory/16 (~32MB on a 512MB heap): this cache stacks on
+    // top of Coil's memory cache, and thumbnails also live in the
+    // disk cache, so a smaller memory tier costs little.
     private val memCache = object : LruCache<String, Bitmap>(
-        ((Runtime.getRuntime().maxMemory() / 1024) / 8).toInt().coerceAtLeast(16 * 1024)
+        ((Runtime.getRuntime().maxMemory() / 1024) / 16).toInt().coerceAtLeast(8 * 1024)
     ) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    /**
+     * Called from GalleryApplication.onTrimMemory: shed half the
+     * cache under running pressure, all of it once backgrounded.
+     * Evicted thumbnails re-decode from the disk cache.
+     */
+    fun trimMemory(level: Int) {
+        when {
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ->
+                memCache.evictAll()
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
+                memCache.trimToSize(memCache.maxSize() / 2)
+        }
     }
     private val inFlight = mutableMapOf<String, Deferred<Bitmap?>>()
 

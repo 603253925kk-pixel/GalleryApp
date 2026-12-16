@@ -192,7 +192,15 @@ object DuplicateDetector {
                 // match. Fall back to the sync frame when the
                 // decoder cannot produce the exact one.
                 val tUs = (durUs * frac).toLong()
-                val bmp = r.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                // Scaled decode (256px): pHash downscales to 32x32
+                // anyway, so a full-res frame (~33MB at 4K) is pure
+                // transient waste. Frame selection (CLOSEST first)
+                // is unchanged.
+                val bmp = r.getScaledFrameAtTime(
+                    tUs, MediaMetadataRetriever.OPTION_CLOSEST, 256, 256
+                ) ?: r.getScaledFrameAtTime(
+                    tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 256, 256
+                ) ?: r.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
                     ?: r.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 bmp?.let {
                     val h = Hashing.phash(it)

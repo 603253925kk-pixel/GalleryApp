@@ -390,14 +390,32 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                                 val r = android.media.MediaMetadataRetriever()
                                 try {
                                     r.setDataSource(entry.file(context).absolutePath)
-                                    r.getFrameAtTime(0)
+                                    // Scaled frame: a full-res 4K frame
+                                    // is ~33MB for a grid cell.
+                                    r.getScaledFrameAtTime(
+                                        0,
+                                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                        512, 512
+                                    ) ?: r.getFrameAtTime(0)
                                 } finally {
                                     r.release()
                                 }
                             } else {
+                                // Sample to <=512px from bounds: a
+                                // fixed inSampleSize=4 still decodes
+                                // a 100MP photo to ~25MP (~100MB).
+                                val path = entry.file(context).absolutePath
+                                val bounds = android.graphics.BitmapFactory.Options()
+                                    .apply { inJustDecodeBounds = true }
+                                android.graphics.BitmapFactory.decodeFile(path, bounds)
+                                var sample = 1
+                                while (bounds.outWidth / sample > 512 ||
+                                    bounds.outHeight / sample > 512
+                                ) sample *= 2
                                 android.graphics.BitmapFactory.decodeFile(
-                                    entry.file(context).absolutePath,
-                                    android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
+                                    path,
+                                    android.graphics.BitmapFactory.Options()
+                                        .apply { inSampleSize = sample }
                                 )
                             }
                         }.getOrNull()

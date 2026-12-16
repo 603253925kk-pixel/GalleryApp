@@ -176,7 +176,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.compose.LocalImageLoader
 import coil.request.ImageRequest
@@ -877,30 +876,10 @@ fun GalleryApp(intentTick: Int = 0) {
         darkTheme -> androidx.compose.material3.darkColorScheme()
         else -> androidx.compose.material3.lightColorScheme()
     }
-    // M17: explicit Coil loader with bounded caches + video frame decoder
-    // so video covers/thumbnails decode through Coil too.
-    val imageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .components {
-                add(coil.decode.VideoFrameDecoder.Factory())
-                // SVG vector images.
-                add(coil.decode.SvgDecoder.Factory())
-                // RAW/TIFF via embedded JPEG preview (registered before
-                // the platform decoders so RAW uris hit it first).
-                add(com.cjy.gallery.data.RawPreviewFetcher.Factory())
-                // ImageDecoder path: JPEG XL + HEIF sequences on
-                // Android 14+ (BitmapFactory cannot decode JXL).
-                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                }
-            }
-            .memoryCache {
-                coil.memory.MemoryCache.Builder(context)
-                    .maxSizePercent(0.2)
-                    .build()
-            }
-            .crossfade(true)
-            .build()
-    }
+    // Shared Coil loader from GalleryApplication (single 12%
+    // memory cache for the whole process; this used to build a
+    // second 20% loader per activity).
+    val imageLoader = remember(context) { coil.Coil.imageLoader(context) }
     // Foldable layout system: WindowSizeClass breakpoints + folding
     // posture, provided to every screen. Layout branches sit below all
     // state creation, so fold/unfold swaps containers without resets.

@@ -15,6 +15,10 @@ import java.util.concurrent.TimeUnit
  * (vo=image, no audio, software decode) is reused under a lock:
  * load → wait for FILE_LOADED → read metadata / capture one frame.
  *
+ * The engine is destroyed after 60s idle: a resident libmpv
+ * instance pins its decoder buffers and native heap for the
+ * whole process lifetime otherwise.
+ *
  * All calls block; invoke from IO threads only. A 6s timeout bounds
  * every operation so a pathological file can never wedge scanning.
  */
@@ -22,8 +26,29 @@ object MpvThumb {
 
     data class Probe(val durationMs: Long, val width: Int, val height: Int)
 
+    private const val IDLE_DESTROY_MS = 60_000L
+
     private val lock = Any()
     private var engine: MpvEngine? = null
+
+    private val idleReaper =
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "mpvthumb-idle-reaper").apply { isDaemon = true }
+        }
+    private var idleTask: java.util.concurrent.ScheduledFuture<*>? = null
+
+    /** (Re)arm the idle destroy; called after every engine use. */
+    private fun armIdleDestroy() {
+        idleTask?.cancel(false)
+        idleTask = idleReaper.schedule({
+            synchronized(lock) { resetEngine() }
+        }, IDLE_DESTROY_MS, TimeUnit.MILLISECONDS)
+    }
+
+    /** Destroy the shared engine now (memory-pressure trim). */
+    fun releaseEngine() {
+        synchronized(lock) { resetEngine() }
+    }
 
     private fun obtainEngine(context: Context): MpvEngine? {
         engine?.let { if (it.isAvailable) return it }
@@ -69,20 +94,24 @@ object MpvThumb {
 
     /** Duration + dimensions via libmpv; null when unprobeable. */
     fun probe(context: Context, path: String): Probe? = synchronized(lock) {
-        val e = obtainEngine(context) ?: return null
         try {
-            if (!loadAndWait(e, path)) {
+            val e = obtainEngine(context) ?: return null
+            try {
+                if (!loadAndWait(e, path)) {
+                    e.command("stop")
+                    return null
+                }
+                val duration = e.durationMs
+                val w = e.videoWidth
+                val h = e.videoHeight
                 e.command("stop")
-                return null
+                if (duration <= 0 && w <= 0) null else Probe(duration, w, h)
+            } catch (ex: Exception) {
+                resetEngine()
+                null
             }
-            val duration = e.durationMs
-            val w = e.videoWidth
-            val h = e.videoHeight
-            e.command("stop")
-            if (duration <= 0 && w <= 0) null else Probe(duration, w, h)
-        } catch (ex: Exception) {
-            resetEngine()
-            null
+        } finally {
+            armIdleDestroy()
         }
     }
 
@@ -92,45 +121,65 @@ object MpvThumb {
      */
     fun frameAt(context: Context, path: String, seconds: Double): Bitmap? =
         synchronized(lock) {
-            val e = obtainEngine(context) ?: return null
-            val outDir = File(context.cacheDir, "mpvframes").apply { mkdirs() }
             try {
-                outDir.listFiles()?.forEach { it.delete() }
-                if (!loadAndWait(e, path)) {
+                val e = obtainEngine(context) ?: return null
+                val outDir = File(context.cacheDir, "mpvframes").apply { mkdirs() }
+                try {
+                    outDir.listFiles()?.forEach { it.delete() }
+                    if (!loadAndWait(e, path)) {
+                        e.command("stop")
+                        return null
+                    }
+                    val durationSec = e.durationMs / 1000.0
+                    val target = when {
+                        durationSec <= 0 -> 0.0
+                        seconds >= durationSec -> (durationSec * 0.5)
+                        else -> seconds
+                    }
+                    val latch = CountDownLatch(1)
+                    e.onEvent = { event ->
+                        if (event is MpvEngine.Event.PlaybackRestart ||
+                            event is MpvEngine.Event.EndFile
+                        ) latch.countDown()
+                    }
+                    // Unpause briefly so vo=image emits the seeked frame.
+                    e.command("seek", target.toString(), "absolute+exact")
+                    e.setProperty("pause", "no")
+                    latch.await(4, TimeUnit.SECONDS)
+                    // Give the image VO a beat to flush the frame file.
+                    Thread.sleep(150)
+                    e.setProperty("pause", "yes")
+                    e.onEvent = null
                     e.command("stop")
-                    return null
+                    val frame = outDir.listFiles()
+                        ?.filter { it.length() > 0 }
+                        ?.maxByOrNull { it.lastModified() }
+                        ?: return null
+                    // Sampled decode (<=512px): every caller only
+                    // hashes or thumbnails the frame, so a full-res
+                    // decode is a ~33MB transient at 4K.
+                    val bmp = decodeSampled(frame.absolutePath, 512)
+                    outDir.listFiles()?.forEach { it.delete() }
+                    bmp
+                } catch (ex: Exception) {
+                    resetEngine()
+                    null
                 }
-                val durationSec = e.durationMs / 1000.0
-                val target = when {
-                    durationSec <= 0 -> 0.0
-                    seconds >= durationSec -> (durationSec * 0.5)
-                    else -> seconds
-                }
-                val latch = CountDownLatch(1)
-                e.onEvent = { event ->
-                    if (event is MpvEngine.Event.PlaybackRestart ||
-                        event is MpvEngine.Event.EndFile
-                    ) latch.countDown()
-                }
-                // Unpause briefly so vo=image emits the seeked frame.
-                e.command("seek", target.toString(), "absolute+exact")
-                e.setProperty("pause", "no")
-                latch.await(4, TimeUnit.SECONDS)
-                // Give the image VO a beat to flush the frame file.
-                Thread.sleep(150)
-                e.setProperty("pause", "yes")
-                e.onEvent = null
-                e.command("stop")
-                val frame = outDir.listFiles()
-                    ?.filter { it.length() > 0 }
-                    ?.maxByOrNull { it.lastModified() }
-                    ?: return null
-                val bmp = BitmapFactory.decodeFile(frame.absolutePath)
-                outDir.listFiles()?.forEach { it.delete() }
-                bmp
-            } catch (ex: Exception) {
-                resetEngine()
-                null
+            } finally {
+                armIdleDestroy()
             }
         }
+
+    private fun decodeSampled(path: String, maxPx: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) {
+            sample *= 2
+        }
+        return BitmapFactory.decodeFile(
+            path,
+            BitmapFactory.Options().apply { inSampleSize = sample }
+        )
+    }
 }

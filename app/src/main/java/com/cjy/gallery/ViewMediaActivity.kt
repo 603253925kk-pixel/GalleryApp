@@ -35,7 +35,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.fragment.app.FragmentActivity
-import coil.ImageLoader
 import coil.compose.LocalImageLoader
 import com.cjy.gallery.data.GalleryPrefs
 import com.cjy.gallery.data.HiddenStore
@@ -121,21 +120,9 @@ private fun ExternalViewerHost(
         darkTheme -> darkColorScheme()
         else -> lightColorScheme()
     }
-    val imageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .components {
-                add(coil.decode.VideoFrameDecoder.Factory())
-                add(coil.decode.SvgDecoder.Factory())
-                add(com.cjy.gallery.data.RawPreviewFetcher.Factory())
-            }
-            .memoryCache {
-                coil.memory.MemoryCache.Builder(context)
-                    .maxSizePercent(0.2)
-                    .build()
-            }
-            .crossfade(true)
-            .build()
-    }
+    // Shared Coil loader from GalleryApplication (single 12%
+    // memory cache for the whole process).
+    val imageLoader = remember(context) { coil.Coil.imageLoader(context) }
     val foldState = rememberFoldState()
     val layoutMode = layoutModeForWidth(LocalConfiguration.current.screenWidthDp)
 
