@@ -914,7 +914,12 @@ fun VideoPlayer(
         val gen = ++filmGen
         extractionCount++
         try {
-            loadFilmstrip(context, uri, headers, cacheKey, dur) { frames ->
+            loadFilmstrip(
+                context, uri, headers, cacheKey, dur,
+                startFraction = if (dur > 0) {
+                    positionState.longValue.toFloat() / dur
+                } else 0f
+            ) { frames ->
                 if (gen == filmGen) filmFrames = frames
             }
         } finally {
@@ -3158,6 +3163,7 @@ private suspend fun loadFilmstrip(
     headers: Map<String, String>,
     cacheKey: String,
     durationMs: Long,
+    startFraction: Float = 0f,
     onUpdate: (List<Bitmap?>) -> Unit
 ) {
     val count = when {
@@ -3203,13 +3209,22 @@ private suspend fun loadFilmstrip(
             } else {
                 retriever.setDataSource(context, uri)
             }
-            for (i in 0 until count) {
+            // Extract outward from the playhead first: the strip
+            // shows frames around the current position, so those
+            // must land first. Sequential 0..N extraction left the
+            // visible cells gray for minutes whenever the CPU was
+            // busy (e.g. subtitle generation running alongside).
+            val startIdx = (startFraction.coerceIn(0f, 1f) * (count - 1))
+                .toInt().coerceIn(0, count - 1)
+            val order = (0 until count).sortedBy { kotlin.math.abs(it - startIdx) }
+            var extracted = 0
+            for (i in order) {
                 // Cooperative cancellation every iteration (H3): a
                 // cancelled job must stop instead of fighting playback.
                 currentCoroutineContext().ensureActive()
                 if (frames[i] != null) continue
                 val tMs = if (count == 1) 0L else durationMs * i / (count - 1)
-                val bmp = try {
+                var bmp = try {
                     retriever.getScaledFrameAtTime(
                         tMs * 1000,
                         MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
@@ -3234,6 +3249,19 @@ private suspend fun loadFilmstrip(
                 } catch (e: Exception) {
                     null
                 }
+                if (bmp == null) {
+                    // A busy decoder (playback + background work)
+                    // can transiently return no frame; one retry
+                    // after a breather instead of a permanent hole.
+                    kotlinx.coroutines.delay(300)
+                    bmp = runCatching {
+                        retriever.getScaledFrameAtTime(
+                            tMs * 1000,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            162, 192
+                        )
+                    }.getOrNull()
+                }
                 currentCoroutineContext().ensureActive()
                 if (bmp != null) {
                     frames[i] = bmp
@@ -3250,9 +3278,13 @@ private suspend fun loadFilmstrip(
                             tmp.delete()
                         }
                     }
-                    // Batch UI updates: emitting per frame recomposes the
-                    // strip ~100 times during extraction.
-                    if (i % 6 == 5) onUpdate(frames.toList())
+                    // Batch UI updates (first frame immediately so
+                    // the strip never sits fully gray): emitting per
+                    // frame recomposes the strip ~100 times.
+                    extracted++
+                    if (extracted == 1 || extracted % 3 == 0) {
+                        onUpdate(frames.toList())
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -3346,6 +3378,19 @@ private suspend fun loadFineWindow(
                     throw e
                 } catch (e: Exception) {
                     null
+                }
+                if (bmp == null) {
+                    // A busy decoder (playback + background work)
+                    // can transiently return no frame; one retry
+                    // after a breather instead of a permanent hole.
+                    kotlinx.coroutines.delay(300)
+                    bmp = runCatching {
+                        retriever.getScaledFrameAtTime(
+                            tMs * 1000,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            162, 192
+                        )
+                    }.getOrNull()
                 }
                 currentCoroutineContext().ensureActive()
                 if (bmp != null) {
