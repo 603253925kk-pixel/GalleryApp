@@ -282,10 +282,13 @@ object Transcriber {
                 val wavFile = wav!!
 
                 val durationMs = AudioExtractor.wavDurationMs(wavFile)
-                val chunkMs = 10 * 60 * 1000L
+                // 5-minute slices + at most 4 ASR threads: generation runs
+                // in the UI process, so leave cores and memory headroom
+                // for scrolling/playback instead of saturating the SoC.
+                val chunkMs = 5 * 60 * 1000L
                 val cues = initialCues.toMutableList()
                 var offset = resumeFromMs.coerceIn(0L, durationMs)
-                val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
+                val threads = (Runtime.getRuntime().availableProcessors() - 4).coerceIn(2, 4)
 
                 senseRecognizer = if (model.isSherpa) {
                     val dir = ModelManager.modelFile(context, model)
