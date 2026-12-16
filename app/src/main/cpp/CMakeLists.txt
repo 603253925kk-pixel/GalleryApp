@@ -17,8 +17,13 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 # Quantized matmul needs dotprod/fp16 vector ops; the NDK default
 # armv8-a baseline leaves them out and ggml falls back to slow
 # NEON emulation (2-3x slower decode on modern SoCs).
+# armv8.2-a+dotprod+fp16 is AArch64-only: applying it to the
+# armeabi-v7a build breaks ggml-cpu compilation (CI run 81),
+# so gate it to arm64-v8a and let 32-bit/x86 keep their defaults.
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+endif()
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(${WHISPER_DIR} whisper-build)
