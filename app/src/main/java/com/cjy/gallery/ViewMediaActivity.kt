@@ -257,7 +257,8 @@ private fun ExternalViewerHost(
             LocalFoldState provides foldState,
             LocalLayoutMode provides layoutMode
         ) {
-            if (item == null) {
+            val currentItem = item
+            if (currentItem == null) {
                 LaunchedEffect(Unit) { onClose() }
             } else {
                 SharedTransitionLayout {
@@ -269,7 +270,7 @@ private fun ExternalViewerHost(
                         label = "externalViewer"
                     ) {
                         ViewerScreen(
-                            items = listOf(item),
+                            items = listOf(currentItem),
                             startIndex = 0,
                             sharedScope = this@SharedTransitionLayout,
                             animatedScope = this@AnimatedContent,
