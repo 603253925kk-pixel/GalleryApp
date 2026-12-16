@@ -35,6 +35,20 @@ class AnalysisWorker(
     override suspend fun doWork(): Result {
         val context = applicationContext
         if (isThermallyThrottled(context)) return Result.retry()
+        // Subtitle generation is user-initiated and CPU/memory
+        // hungry; running analysis alongside it starves the ASR
+        // decode and keeps the SoC hot enough to trip thermal
+        // gates. Defer until the subtitle queue drains.
+        val subtitleActive = runCatching {
+            androidx.work.WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWork(
+                    com.cjy.gallery.subtitle.SubtitleGenQueue.WORK_NAME
+                ).get().any {
+                    it.state == androidx.work.WorkInfo.State.RUNNING ||
+                        it.state == androidx.work.WorkInfo.State.ENQUEUED
+                }
+        }.getOrDefault(false)
+        if (subtitleActive) return Result.retry()
         val full = inputData.getBoolean(KEY_FULL, false)
         // Run long passes as a dataSync foreground service
         // (build-52): Samsung MARs force-stops empty-state

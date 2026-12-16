@@ -348,10 +348,29 @@ class SubtitleGenWorker(
                 }
                 val thermal = thermalStatus(context)
                 val paused = SubtitleGenQueue.isPaused(context)
-                if (!paused && thermal < PowerManager.THERMAL_STATUS_SEVERE) break
+                // Pause only at CRITICAL: at SEVERE the gate can
+                // deadlock — background analysis/scan keeps the SoC
+                // hot, the gate never opens, and generation sits at
+                // 30% forever (build-65 field report).
+                if (!paused && thermal < PowerManager.THERMAL_STATUS_CRITICAL) break
                 val why = if (paused) "已暂停" else "设备发热，暂停中"
                 updateProgress(context, item, why, lastFraction)
                 delay(2_000)
+            }
+        }
+
+        // Leave a resumable checkpoint from the start: if the
+        // process dies during the first recognition window, the
+        // next run still knows extraction finished and where to
+        // resume, instead of looking stuck at 30% with no state.
+        if (wavFile.exists() && !partialFile.exists()) {
+            runCatching {
+                partialFile.writeText(
+                    JSONObject()
+                        .put("offsetMs", resumeFromMs)
+                        .put("cuesJson", SubtitleParser.cuesToJson(initialCues))
+                        .toString()
+                )
             }
         }
 

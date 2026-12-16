@@ -400,25 +400,29 @@ object MediaRepository {
         return null
     }
 
-    private fun lookupUriByPath(context: Context, path: String): Uri? =
-        runCatching {
-            val uri = if (Build.VERSION.SDK_INT >= 29) {
-                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
-            } else {
-                MediaStore.Files.getContentUri("external")
-            }
-            context.contentResolver.query(
-                uri,
-                arrayOf(MediaStore.Files.FileColumns._ID),
-                "${MediaStore.Files.FileColumns.DATA} = ?",
-                arrayOf(path),
-                null
-            )?.use { c ->
-                if (c.moveToFirst()) {
-                    ContentUris.withAppendedId(uri, c.getLong(0))
-                } else null
-            }
-        }.getOrNull()
+    private fun lookupUriByPath(context: Context, path: String): Uri? {
+        // Query every volume: SD-card rows live under their own
+        // volume uri, and VOLUME_EXTERNAL alone misses them (an
+        // indexed SD file then looks unindexed and gets physically
+        // moved instead of updated).
+        for (uri in volumeUris(context)) {
+            val found = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.Files.FileColumns._ID),
+                    "${MediaStore.Files.FileColumns.DATA} = ?",
+                    arrayOf(path),
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        ContentUris.withAppendedId(uri, c.getLong(0))
+                    } else null
+                }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
+    }
 
     /** Canonical, live-row URIs only; unresolvable ones are dropped. */
     private fun sanitizeRequestUris(context: Context, uris: List<Uri>): List<ResolvedRow> =
@@ -739,25 +743,24 @@ object MediaRepository {
     }
 
     fun favoriteRequest(context: Context, uris: List<Uri>, favorite: Boolean): PendingIntent? {
-        // Unindexed (scanned) files have no MediaStore row to carry
-        // IS_FAVORITE: toggle the app-local favorite set instead of
-        // silently dropping the tap.
-        val rows = sanitizeRequestUris(context, uris)
-        val resolved = rows.mapTo(HashSet()) { it.uri }
-        uris.filter { it.scheme == "file" }.forEach { uri ->
-            val path = uri.path ?: return@forEach
-            val indexed = rows.any { it.uri.path == path } ||
-                lookupUriByPath(context, path) != null
-            if (!indexed) {
-                GalleryPrefs.setLocalFavorite(context, path, favorite)
-            } else {
-                // MediaStore row exists: it is the source of truth,
-                // drop any stale local entry for this path.
-                GalleryPrefs.setLocalFavorite(context, path, false)
+        // Resolve each uri once. Unindexed (scanned) files have no
+        // MediaStore row to carry IS_FAVORITE: toggle the app-local
+        // favorite set instead of silently dropping the tap. Local
+        // entries for indexed files are left alone — reload dedupes
+        // scanned copies of indexed files, so a stale entry can
+        // never surface, and clearing it before the MediaStore
+        // write lands would lose the favorite on a cancelled consent.
+        val canonical = mutableListOf<Uri>()
+        uris.forEach { uri ->
+            val row = resolveRow(context, uri)
+            if (row != null) {
+                canonical += row.uri
+            } else if (uri.scheme == "file") {
+                uri.path?.let { GalleryPrefs.setLocalFavorite(context, it, favorite) }
             }
         }
-        if (rows.isEmpty()) return null
-        return applyFavorite(context, rows.map { it.uri }, favorite)
+        if (canonical.isEmpty()) return null
+        return applyFavorite(context, canonical, favorite)
     }
 
     /** Retry only if [requestId] is the staged favorite's id (consent approved). */
@@ -1065,12 +1068,17 @@ object MediaRepository {
             val srcPath = uri.path ?: return
             val src = java.io.File(srcPath)
             if (!src.exists()) return
-            val destDir = java.io.File(
-                android.os.Environment.getExternalStorageDirectory(), relativePath
-            )
+            // Destination root follows the source volume: moving an
+            // SD-card file to internal storage forces a cross-volume
+            // copy whose source delete then fails under scoped
+            // storage, silently duplicating the file.
+            val volumeRoot = volumeRootOf(src)
+            val destDir = java.io.File(volumeRoot, relativePath)
             destDir.mkdirs()
             var dest = java.io.File(destDir, src.name)
-            if (dest.absolutePath == src.absolutePath) return
+            // /sdcard and /storage/emulated/0 alias the same file:
+            // compare canonical paths, not raw strings.
+            if (dest.canonicalPath == src.canonicalPath) return
             var n = 1
             while (dest.exists()) {
                 val base = src.nameWithoutExtension
@@ -1082,17 +1090,39 @@ object MediaRepository {
             }
             val moved = src.renameTo(dest) || run {
                 src.copyTo(dest, overwrite = false)
-                src.delete()
-                dest.exists()
+                if (src.delete()) {
+                    true
+                } else {
+                    // Source could not be removed: roll back the copy
+                    // instead of silently turning the move into a
+                    // duplicate.
+                    runCatching { dest.delete() }
+                    false
+                }
             }
             if (moved) {
                 android.media.MediaScannerConnection.scanFile(
                     context, arrayOf(dest.absolutePath), null, null
                 )
+            } else {
+                android.util.Log.w("MediaRepository", "physical move failed for $srcPath")
             }
         }.onFailure {
             android.util.Log.w("MediaRepository", "physical move failed", it)
         }
+    }
+
+    /** Storage volume root containing [file] (internal or SD card). */
+    private fun volumeRootOf(file: java.io.File): java.io.File {
+        val path = file.absolutePath
+        if (path.startsWith("/storage/")) {
+            val parts = path.split("/")
+            // ["", "storage", "<volume>", ...]
+            if (parts.size > 2 && parts[2].isNotEmpty()) {
+                return java.io.File("/storage/${parts[2]}")
+            }
+        }
+        return android.os.Environment.getExternalStorageDirectory()
     }
 
     /** Retry only if [requestId] is the staged move's id (consent approved). */
