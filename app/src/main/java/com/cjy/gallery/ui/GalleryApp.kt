@@ -87,6 +87,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
@@ -2551,8 +2552,12 @@ private fun GridThumb(
 ) {
     val context = LocalContext.current
     var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
+    var failed by remember(item.cacheKey) { mutableStateOf(false) }
     LaunchedEffect(item.cacheKey) {
-        if (bmp == null) bmp = ThumbLoader.load(context, item)
+        if (bmp == null) {
+            bmp = ThumbLoader.load(context, item)
+            if (bmp == null) failed = true
+        }
     }
     val placeholder = MaterialTheme.colorScheme.surfaceVariant
     Box(
@@ -2581,12 +2586,21 @@ private fun GridThumb(
             } else {
                 // Shimmer-free labeled placeholder: exotic videos
                 // show their format while libmpv extracts a frame
-                // (never another file's recycled bitmap).
+                // (never another file's recycled bitmap). A decode
+                // that already failed shows a broken-image mark
+                // instead of looking like it loads forever.
                 Box(
                     Modifier.fillMaxSize().background(placeholder),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (item.isVideo) {
+                    if (failed && !item.isVideo) {
+                        Icon(
+                            Icons.Filled.BrokenImage,
+                            contentDescription = "无法显示",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    } else if (item.isVideo) {
                         Text(
                             com.cjy.gallery.data.FormatSupport
                                 .extOf(item.name).uppercase(),
@@ -3106,8 +3120,12 @@ private fun AlbumCard(
                 var coverBmp by remember(coverItem.id) {
                     mutableStateOf(ThumbLoader.peek(coverItem))
                 }
+                var coverFailed by remember(coverItem.id) { mutableStateOf(false) }
                 LaunchedEffect(coverItem.id) {
-                    if (coverBmp == null) coverBmp = ThumbLoader.load(coverContext, coverItem)
+                    if (coverBmp == null) {
+                        coverBmp = ThumbLoader.load(coverContext, coverItem)
+                        if (coverBmp == null) coverFailed = true
+                    }
                 }
                 coverBmp?.let { bmp ->
                     Image(
@@ -3115,6 +3133,14 @@ private fun AlbumCard(
                         contentDescription = name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
+                    )
+                }
+                if (coverFailed && coverBmp == null) {
+                    Icon(
+                        Icons.Filled.BrokenImage,
+                        contentDescription = "无法显示",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(36.dp)
                     )
                 }
             }

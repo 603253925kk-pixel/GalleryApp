@@ -64,13 +64,25 @@ object LibrarySnapshot {
                 if (path != null && o.optString("uri").startsWith("file:") &&
                     !File(path).exists()
                 ) continue
+                // Purge undecodable image stubs persisted by older
+                // builds (width=0 rows from cache-stub files): they
+                // render as eternal gray tiles.
+                if (o.optString("uri").startsWith("file:") &&
+                    !o.optBoolean("video") && o.optInt("w") <= 0 &&
+                    FormatSupport.extOf(o.optString("name")) in
+                    FormatSupport.bitmapFactoryExts
+                ) continue
                 add(
                     MediaItem(
                         id = o.optLong("id"),
                         uri = Uri.parse(o.optString("uri")),
                         name = o.optString("name"),
                         isVideo = o.optBoolean("video"),
-                        dateTakenMs = o.optLong("taken"),
+                        // Future-dated rows persisted by older builds
+                        // must not pin to the timeline top.
+                        dateTakenMs = minOf(
+                            o.optLong("taken"), System.currentTimeMillis()
+                        ),
                         dateAddedSec = o.optLong("added"),
                         bucketId = o.optLong("bucket"),
                         bucketName = o.optString("bucketName"),

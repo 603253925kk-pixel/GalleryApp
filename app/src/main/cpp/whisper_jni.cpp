@@ -69,10 +69,31 @@ Java_com_cjy_gallery_subtitle_WhisperJni_releaseContext(
     }
 }
 
+// Intra-chunk progress bridge: whisper_full invokes this on the
+// calling thread during decode; forward the percentage to the
+// Kotlin ProgressListener so the UI moves inside a long window.
+struct ProgressBridge {
+    JNIEnv *env;
+    jobject listener; // global ref, may be nullptr
+    jmethodID onProgress;
+    int lastPct;
+};
+
+static void progressCallback(whisper_context * /*ctx*/, whisper_state * /*state*/,
+                             int progress, void *user_data) {
+    auto *bridge = static_cast<ProgressBridge *>(user_data);
+    if (bridge == nullptr || bridge->listener == nullptr) return;
+    if (progress == bridge->lastPct) return;
+    bridge->lastPct = progress;
+    bridge->env->CallVoidMethod(bridge->listener, bridge->onProgress, (jint) progress);
+    if (bridge->env->ExceptionCheck()) bridge->env->ExceptionClear();
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
         JNIEnv *env, jobject /*thiz*/,
-        jstring modelPath, jfloatArray pcm, jint nThreads, jstring language) {
+        jstring modelPath, jfloatArray pcm, jint nThreads, jstring language,
+        jobject progressListener) {
     const char *modelPathC = env->GetStringUTFChars(modelPath, nullptr);
     const char *langC = env->GetStringUTFChars(language, nullptr);
     std::string modelPathStr(modelPathC);
@@ -119,7 +140,22 @@ Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
     params.suppress_nst = true;
     params.max_tokens = 256;
 
+    ProgressBridge bridge{env, nullptr, nullptr, -1};
+    if (progressListener != nullptr) {
+        jclass cls = env->GetObjectClass(progressListener);
+        bridge.onProgress = env->GetMethodID(cls, "onProgress", "(I)V");
+        if (bridge.onProgress != nullptr) {
+            bridge.listener = env->NewGlobalRef(progressListener);
+        }
+        env->DeleteLocalRef(cls);
+    }
+    if (bridge.listener != nullptr) {
+        params.progress_callback = progressCallback;
+        params.progress_callback_user_data = &bridge;
+    }
+
     int rc = whisper_full(ctx, params, samples.data(), (int) samples.size());
+    if (bridge.listener != nullptr) env->DeleteGlobalRef(bridge.listener);
     if (rc != 0) {
         LOGE("whisper_full failed rc=%d", rc);
         return env->NewStringUTF("[]");
@@ -164,8 +200,8 @@ Java_com_cjy_gallery_subtitle_WhisperJni_detectLanguage(
     if (whisper_pcm_to_mel(ctx, samples.data(), (int) samples.size(), nThreads) != 0) {
         return env->NewStringUTF("");
     }
-    float probs[128];
-    int langId = whisper_lang_auto_detect(ctx, 0, nThreads, probs);
+    // lang_probs may be nullptr when only the id is needed.
+    int langId = whisper_lang_auto_detect(ctx, 0, nThreads, nullptr);
     if (langId < 0) return env->NewStringUTF("");
     const char *code = whisper_lang_str(langId);
     return env->NewStringUTF(code ? code : "");

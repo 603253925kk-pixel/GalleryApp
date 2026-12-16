@@ -792,7 +792,11 @@ fun SettingsScreen(
                             Column(Modifier.weight(1f)) {
                                 Text(model.label, color = Color.White)
                                 Text(
-                                    "${model.sizeLabel} · ${if (downloaded) "已下载" else "未下载"}",
+                                    if (model.isCloud) {
+                                        "${model.sizeLabel} · 联网 · 需 Tailscale 连通上海服务器"
+                                    } else {
+                                        "${model.sizeLabel} · ${if (downloaded) "已下载" else "未下载"}"
+                                    },
                                     color = Color.Gray, fontSize = 12.sp
                                 )
                             }
@@ -880,10 +884,12 @@ fun SettingsScreen(
                                             selectedModel = model
                                         }) { Text("设为默认") }
                                     }
-                                    TextButton(onClick = {
-                                        ModelManager.delete(context, model)
-                                        modelTick++
-                                    }) { Text("删除") }
+                                    if (!model.isCloud) {
+                                        TextButton(onClick = {
+                                            ModelManager.delete(context, model)
+                                            modelTick++
+                                        }) { Text("删除") }
+                                    }
                                 }
                             }
                         }

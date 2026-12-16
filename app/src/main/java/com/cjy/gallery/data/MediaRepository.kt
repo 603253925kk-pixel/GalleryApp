@@ -1187,12 +1187,19 @@ object MediaRepository {
     fun scannedToItem(s: ScannedFile): MediaItem {
         val path = s.file?.absolutePath ?: s.uri.toString()
         val parentName = s.file?.parentFile?.name ?: "下载文件夹"
+        // Clamp future mtimes (archive-preserved timestamps, cache
+        // stubs dated 2027) to now for display/sort: a future date
+        // pins the item to the timeline top forever. dateAddedSec
+        // stays raw — cacheKey and thumbnail keys derive from it,
+        // and clamping it would orphan subtitle caches and thumb
+        // entries for future-dated files.
+        val displayMs = minOf(s.mtime, System.currentTimeMillis())
         return MediaItem(
             id = stableNegativeId("file:$path"),
             uri = s.uri,
             name = s.name,
             isVideo = s.isVideo,
-            dateTakenMs = s.mtime,
+            dateTakenMs = displayMs,
             dateAddedSec = s.mtime / 1000,
             bucketId = stableNegativeId("bucket:$parentName"),
             bucketName = parentName,
@@ -1235,6 +1242,14 @@ object MediaRepository {
         val out = current.toMutableList()
         val seenInBatch = HashSet<String>()
         for (s in batch) {
+            // Undecodable image stubs (bounds decode failed at scan
+            // time, incl. rows indexed before that validation
+            // existed) must never enter the library as gray tiles.
+            // File-backed items only: SAF items carry width=0 by
+            // construction (no local probe) and must not be dropped.
+            if (s.file != null && !s.isVideo && s.width <= 0 &&
+                FormatSupport.extOf(s.name) in FormatSupport.bitmapFactoryExts
+            ) continue
             val path = s.file?.absolutePath
             if (path != null && path in knownPaths) continue
             val sig = signatureOf(s)

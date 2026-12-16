@@ -31,6 +31,17 @@ object FormatSupport {
     )
     /** Camera RAW formats: preview comes from the embedded JPEG. */
     val rawImageExts = setOf("dng", "cr2", "nef", "arw", "orf", "rw2")
+    /**
+     * Image formats BitmapFactory can bounds-decode. A file with one
+     * of these extensions that fails bounds decode is corrupt or a
+     * placeholder (other apps' cache stubs) — never index it, or it
+     * becomes an eternal gray tile (2026-12-17 field report: 50-byte
+     * ".jpg" stubs in Pictures/.gs topped the timeline).
+     */
+    val bitmapFactoryExts = setOf(
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif",
+        "avif", "heics", "heifs"
+    )
     /** Extensions that are definitely not media — skip without sniffing. */
     val knownNonMediaExts = setOf(
         "apk", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "pdf", "doc",
@@ -289,6 +300,10 @@ object FileScanner {
                     includeHidden, skipped, onDir, onFileFound, flushCheck
                 )
             } else {
+                // Dot-named files are caches/markers (.trashed-*,
+                // ".0.jpg" stubs), never user media — skip them even
+                // when dot-folders are included.
+                if (child.name.startsWith(".")) continue
                 val key = runCatching { child.canonicalPath }
                     .getOrDefault(child.absolutePath)
                 if (seenPaths.add(key)) {
@@ -331,8 +346,14 @@ object FileScanner {
         // Cache-poison guard: entries written before the libmpv probe
         // existed hold duration=0 for 兼容引擎 formats (MMR cannot
         // decode them). Re-probe those once instead of trusting 0.
-        val poisoned = cached != null && cached.isVideo &&
-            cached.durationMs == 0L && ext in FormatSupport.mpvVideoExts
+        // Same for images indexed before bounds validation existed:
+        // width=0 rows are undecodable stubs, re-probe and drop.
+        val poisoned = cached != null && (
+            (cached.isVideo && cached.durationMs == 0L &&
+                ext in FormatSupport.mpvVideoExts) ||
+                (!cached.isVideo && cached.width <= 0 &&
+                    ext in FormatSupport.bitmapFactoryExts)
+            )
         if (cached != null && cached.size == size && cached.mtime == mtime && !poisoned) {
             return ScannedFile(
                 file, Uri.fromFile(file), file.name, size, mtime, cached.isVideo,
@@ -376,6 +397,12 @@ object FileScanner {
                     h = dims.second
                 } else if (ext in setOf("tiff", "tif")) {
                     playable = false
+                } else if (ext in FormatSupport.bitmapFactoryExts) {
+                    // Bounds decode failed for a format BitmapFactory
+                    // supports: corrupt file or another app's cache
+                    // stub. Indexing it yields a tile that can never
+                    // render — skip it entirely.
+                    return null
                 }
             }
         }

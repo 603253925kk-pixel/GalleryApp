@@ -24,8 +24,27 @@ enum class AsrModel(
     val fileName: String,
     val isSherpa: Boolean,
     val sizeBytes: Long,
-    val sha256: String
+    val sha256: String,
+    /** Cloud models run on the Shanghai relay; nothing to download. */
+    val isCloud: Boolean = false,
+    /** Relay engine id for cloud models (see CloudAsrClient). */
+    val cloudEngine: String? = null
 ) {
+    CLOUD_LARGE(
+        "cloud-large", "联网转写·服务器高精度", "服务器 large-v3 + 本地翻译",
+        emptyList(), "", false, 0L, "",
+        isCloud = true, cloudEngine = "whisper-large"
+    ),
+    CLOUD_TURBO(
+        "cloud-turbo", "联网转写·服务器快速", "服务器 turbo · 快一些",
+        emptyList(), "", false, 0L, "",
+        isCloud = true, cloudEngine = "whisper-turbo"
+    ),
+    CLOUD_GEMINI(
+        "cloud-gemini", "联网转写·Gemini", "速度快，露骨内容可能被拒",
+        emptyList(), "", false, 0L, "",
+        isCloud = true, cloudEngine = "gemini"
+    ),
     TURBO(
         "turbo", "高质量（效果最好）", "约 547MB",
         listOf(
@@ -73,6 +92,7 @@ object ModelManager {
      * Whisper files must match the known exact size.
      */
     fun isDownloaded(context: Context, model: AsrModel): Boolean {
+        if (model.isCloud) return true
         val f = modelFile(context, model)
         return if (model.isSherpa) {
             val onnx = File(f, "model.int8.onnx")
@@ -182,6 +202,9 @@ object ModelManager {
     }
 
     fun delete(context: Context, model: AsrModel) {
+        // Cloud models have no local files; modelFile() would point
+        // at the models dir itself — never deleteRecursively that.
+        if (model.isCloud) return
         modelFile(context, model).deleteRecursively()
     }
 
@@ -236,6 +259,10 @@ object Transcriber {
         // the worker validated item.modelId but recognition silently
         // used whatever the settings selection happened to be.
         modelOverride: AsrModel? = null,
+        // Cloud models: relay job resume + translation request.
+        cloudJobId: String? = null,
+        onCloudJob: ((String) -> Unit)? = null,
+        translate: Boolean = false,
         onProgress: (stage: String, fraction: Float) -> Unit
     ): Result<List<SubtitleCue>> {
         val model = modelOverride ?: ModelManager.selectedModel(context)
@@ -300,6 +327,36 @@ object Transcriber {
                     "识别字幕",
                     0.3f + 0.7f * (offset.toFloat() / durationMs.coerceAtLeast(1))
                 )
+
+                if (model.isCloud) {
+                    // Server-side recognition: upload the WAV once,
+                    // poll the relay job. Progress maps into the
+                    // same 30..95% band the local path uses.
+                    val cloudCues = CloudAsrClient.transcribe(
+                        wav = wavFile,
+                        engine = model.cloudEngine ?: "whisper-large",
+                        translate = translate,
+                        existingJobId = cloudJobId,
+                        onJobId = onCloudJob,
+                        pauseGate = pauseGate
+                    ) { f ->
+                        onProgress("联网识别", 0.3f + 0.65f * f)
+                    }
+                    // Cloud results are whole-file; local partial
+                    // cues never mix in (a model switch deletes the
+                    // checkpoint at enqueue time).
+                    val merged = cloudCues.sortedBy { it.startMs }
+                    val clamped = mutableListOf<SubtitleCue>()
+                    for (i in merged.indices) {
+                        val nextStart = merged.getOrNull(i + 1)?.startMs ?: durationMs
+                        val c = merged[i]
+                        val newEnd = minOf(c.endMs, minOf(nextStart, durationMs))
+                        if (newEnd > c.startMs) clamped.add(c.copy(endMs = newEnd))
+                    }
+                    runCatching { writeCacheAtomic(cache, SubtitleParser.cuesToJson(clamped)) }
+                    onProgress("完成", 1f)
+                    return@withContext Result.success(clamped)
+                }
                 // 6 threads on the 8-core target: Whisper turbo is
                 // encoder-bound and generation speed is the user's
                 // top complaint; 2 cores remain for UI/system.
@@ -403,9 +460,28 @@ object Transcriber {
                                 }.getOrDefault("")
                                 if (detected.isNotEmpty()) lockedLang = detected
                             }
+                            // Intra-window progress: a throttled
+                            // 60s turbo window can take minutes;
+                            // without this the UI sits on the
+                            // window-start fraction (flat 30%)
+                            // and reads as stuck.
+                            var lastPct = -1
                             val json = WhisperJni.transcribe(
                                 whisperPath, window, threads, lockedLang ?: "auto"
-                            )
+                            ) { pct ->
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    val within = windowStartMs +
+                                        windowMs * pct / 100
+                                    onProgress(
+                                        "识别字幕",
+                                        0.3f + 0.7f * (
+                                            minOf(within, durationMs).toFloat() /
+                                                durationMs.coerceAtLeast(1)
+                                            )
+                                    )
+                                }
+                            }
                             val arr = JSONArray(json)
                             for (i in 0 until arr.length()) {
                                 val o = arr.getJSONObject(i)

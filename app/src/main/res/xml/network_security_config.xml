@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- ASR relay on the user's Shanghai server, reached over the
+         Tailscale tailnet (WireGuard-encrypted transport). Plain
+         HTTP is allowed only to this tailnet address. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">100.108.196.78</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

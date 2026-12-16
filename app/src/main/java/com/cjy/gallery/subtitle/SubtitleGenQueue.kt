@@ -20,8 +20,10 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.cjy.gallery.data.SearchDb
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -474,11 +476,13 @@ class SubtitleGenWorker(
         var resumeFromMs = 0L
         var initialCues: List<SubtitleCue> = emptyList()
         var resumeStage = "asr"
+        var cloudJobId: String? = null
         if (partialFile.exists()) {
             runCatching {
                 val o = JSONObject(partialFile.readText())
                 resumeFromMs = o.optLong("offsetMs")
                 resumeStage = o.optString("stage", "asr")
+                cloudJobId = o.optString("jobId").ifEmpty { null }
                 initialCues = if (o.has("cues")) {
                     SubtitleParser.cuesFromJson(o.getJSONArray("cues").toString())
                 } else {
@@ -497,6 +501,7 @@ class SubtitleGenWorker(
                     JSONObject()
                         .put("offsetMs", offsetMs)
                         .put("stage", stage)
+                        .put("jobId", cloudJobId ?: "")
                         .put("cues", SubtitleParser.cuesToJsonArray(cues))
                         .toString()
                 )
@@ -539,31 +544,64 @@ class SubtitleGenWorker(
         val cues: List<SubtitleCue> = if (resumeStage == "translate" && initialCues.isNotEmpty()) {
             initialCues
         } else {
-            val result = Transcriber.transcribeVideo(
-                context = context,
-                uri = Uri.parse(item.uri),
-                cacheKey = item.cacheKey,
-                preExtractedWav = wavFile,
-                keepWav = true,
-                resumeFromMs = resumeFromMs,
-                initialCues = initialCues,
-                pauseGate = { gate() },
-                onChunkDone = { offsetMs, cuesSoFar ->
-                    writePartial(offsetMs, cuesSoFar, "asr")
-                },
-                modelOverride = model
-            ) { stage, fraction ->
-                // When translation follows, ASR owns 0..95%: never
-                // flash "完成 100%" then fall back to translating.
-                val capped = if (item.translate) minOf(fraction, 0.95f) else fraction
-                val shownStage = if (item.translate && stage == "完成") "识别字幕" else stage
-                lastFraction = capped
-                updateProgress(context, item, shownStage, capped)
+            // Heartbeat: republish progress with elapsed time every
+            // 15s so a long throttled window (or a slow server job)
+            // visibly moves instead of looking stuck at one number.
+            val startedAt = System.currentTimeMillis()
+            val heartbeat = kotlinx.coroutines.CoroutineScope(
+                kotlinx.coroutines.Dispatchers.Default
+            ).launch {
+                while (true) {
+                    kotlinx.coroutines.delay(15_000)
+                    val sec = (System.currentTimeMillis() - startedAt) / 1000
+                    updateProgress(
+                        context, item,
+                        "生成中 · 已用时 ${sec / 60}:${"%02d".format(sec % 60)}",
+                        lastFraction
+                    )
+                }
             }
-            result.getOrThrow()
+            try {
+                val result = Transcriber.transcribeVideo(
+                    context = context,
+                    uri = Uri.parse(item.uri),
+                    cacheKey = item.cacheKey,
+                    preExtractedWav = wavFile,
+                    keepWav = true,
+                    resumeFromMs = resumeFromMs,
+                    initialCues = initialCues,
+                    pauseGate = { gate() },
+                    onChunkDone = { offsetMs, cuesSoFar ->
+                        writePartial(offsetMs, cuesSoFar, "asr")
+                    },
+                    modelOverride = model,
+                    cloudJobId = cloudJobId,
+                    onCloudJob = { id ->
+                        cloudJobId = id
+                        writePartial(resumeFromMs, initialCues, "asr")
+                    },
+                    translate = item.translate
+                ) { stage, fraction ->
+                    // When translation follows, ASR owns 0..95%: never
+                    // flash "完成 100%" then fall back to translating.
+                    val capped = if (item.translate) minOf(fraction, 0.95f) else fraction
+                    val shownStage = if (item.translate && stage == "完成") "识别字幕" else stage
+                    lastFraction = capped
+                    updateProgress(context, item, shownStage, capped)
+                }
+                result.getOrThrow()
+            } finally {
+                heartbeat.cancel()
+            }
         }
 
-        if (item.translate) {
+        // Cloud relay already translated (NLLB/Gemini server-side):
+        // skip the on-device translator. If the relay reported
+        // translation failure, cues arrive untranslated and the
+        // local translator below runs as the fallback.
+        val cloudTranslated = model.isCloud &&
+            cues.any { !it.translated.isNullOrEmpty() }
+        if (item.translate && !cloudTranslated) {
             gate()
             updateProgress(context, item, "翻译字幕", 0.95f)
             var lastCheckpointCount = -1
