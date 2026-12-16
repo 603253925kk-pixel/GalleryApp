@@ -61,6 +61,9 @@ object AudioExtractor {
             // WAV header placeholder (44 bytes), patched at the end
             pcmOut.write(ByteArray(44))
             var totalSamples16k = 0L
+            // Hardware codec instances are globally scarce: release on
+            // every path (cancel/exception included), not just success.
+            try {
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
@@ -112,28 +115,39 @@ object AudioExtractor {
                             }
                             mono[f] = sum / channels
                         }
-                        // linear resample to 16kHz
-                        val resampled = ArrayList<Float>()
+                        // Linear resample to 16kHz into a primitive
+                        // buffer (an ArrayList<Float> here boxed
+                        // millions of Float objects per video and
+                        // churned GC). resamplePos may be negative
+                        // when the previous buffer ended mid-step:
+                        // interpolate from lastSample for continuity.
+                        val outCount = ((mono.size - resamplePos) / step).toInt() + 1
+                        val resampled = FloatArray(outCount.coerceAtLeast(0))
                         var pos = resamplePos
-                        while (pos < mono.size) {
+                        var outIdx2 = 0
+                        while (pos < mono.size && outIdx2 < resampled.size) {
                             val i = pos.toInt()
                             val frac = (pos - i).toFloat()
-                            val cur = mono[i]
-                            val next = if (i + 1 < mono.size) mono[i + 1] else cur
-                            resampled.add(cur + (next - cur) * frac)
+                            val cur = if (i < 0) lastSample else mono[i]
+                            val next = when {
+                                i < 0 -> mono[0]
+                                i + 1 < mono.size -> mono[i + 1]
+                                else -> cur
+                            }
+                            resampled[outIdx2++] = cur + (next - cur) * frac
                             pos += step
                         }
                         resamplePos = pos - mono.size
                         if (mono.isNotEmpty()) lastSample = mono[mono.size - 1]
                         // write PCM16
-                        val bytes = ByteArray(resampled.size * 2)
-                        resampled.forEachIndexed { idx, v ->
-                            val s = (v.coerceIn(-1f, 1f) * 32767).toInt()
+                        val bytes = ByteArray(outIdx2 * 2)
+                        for (idx in 0 until outIdx2) {
+                            val s = (resampled[idx].coerceIn(-1f, 1f) * 32767).toInt()
                             bytes[idx * 2] = (s and 0xFF).toByte()
                             bytes[idx * 2 + 1] = ((s shr 8) and 0xFF).toByte()
                         }
                         pcmOut.write(bytes)
-                        totalSamples16k += resampled.size
+                        totalSamples16k += outIdx2
                         if (durationUs > 0) {
                             onProgress(
                                 (info.presentationTimeUs.toFloat() / durationUs)
@@ -144,10 +158,13 @@ object AudioExtractor {
                     codec.releaseOutputBuffer(outIdx, false)
                 }
             }
-            codec.stop()
-            codec.release()
-            pcmOut.flush()
-            pcmOut.close()
+            } finally {
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+                runCatching { pcmOut.flush() }
+                runCatching { pcmOut.close() }
+                runCatching { extractor.release() }
+            }
 
             // patch WAV header
             val dataSize = totalSamples16k * 2
@@ -183,7 +200,12 @@ object AudioExtractor {
         java.io.RandomAccessFile(file, "r").use { raf ->
             raf.seek(44 + startSample * 2)
             val buf = ByteArray(count * 2)
-            val read = raf.read(buf)
+            // read() may return short; readFully guarantees the whole
+            // slice (EOF at the file tail is handled by shrinking).
+            val available = (raf.length() - 44 - startSample * 2).coerceAtLeast(0)
+            val toRead = minOf(buf.size.toLong(), available).toInt()
+            if (toRead > 0) raf.readFully(buf, 0, toRead)
+            val read = toRead
             val samples = if (read > 0) read / 2 else 0
             val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
             for (i in 0 until samples) {

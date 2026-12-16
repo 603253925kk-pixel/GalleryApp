@@ -232,9 +232,13 @@ object Transcriber {
         initialCues: List<SubtitleCue> = emptyList(),
         pauseGate: (suspend () -> Unit)? = null,
         onChunkDone: ((offsetMs: Long, cuesSoFar: List<SubtitleCue>) -> Unit)? = null,
+        // Queue items pin their model at enqueue time; without this
+        // the worker validated item.modelId but recognition silently
+        // used whatever the settings selection happened to be.
+        modelOverride: AsrModel? = null,
         onProgress: (stage: String, fraction: Float) -> Unit
     ): Result<List<SubtitleCue>> {
-        val model = ModelManager.selectedModel(context)
+        val model = modelOverride ?: ModelManager.selectedModel(context)
         val cache = cacheFile(context, cacheKey, model)
         if (cache.exists()) {
             try {
@@ -271,10 +275,14 @@ object Transcriber {
                     )
                     if (keepWav && preExtractedWav != null) {
                         // Persist extraction as the resume checkpoint.
+                        // rename (same volume) instead of a full copy:
+                        // a 2h WAV is ~230MB of pointless I/O.
                         runCatching {
                             preExtractedWav.parentFile?.mkdirs()
-                            wav!!.copyTo(preExtractedWav, overwrite = true)
-                            wav!!.delete()
+                            if (!wav!!.renameTo(preExtractedWav)) {
+                                wav!!.copyTo(preExtractedWav, overwrite = true)
+                                wav!!.delete()
+                            }
                             wav = preExtractedWav
                         }
                     }
@@ -282,10 +290,6 @@ object Transcriber {
                 val wavFile = wav!!
 
                 val durationMs = AudioExtractor.wavDurationMs(wavFile)
-                // 5-minute slices + at most 4 ASR threads: generation runs
-                // in the UI process, so leave cores and memory headroom
-                // for scrolling/playback instead of saturating the SoC.
-                val chunkMs = 5 * 60 * 1000L
                 val cues = initialCues.toMutableList()
                 var offset = resumeFromMs.coerceIn(0L, durationMs)
                 val threads = (Runtime.getRuntime().availableProcessors() - 4).coerceIn(2, 4)
@@ -306,69 +310,66 @@ object Transcriber {
                     )
                     OfflineRecognizer(null, config)
                 } else null
+                val whisperPath = if (model.isSherpa) "" else
+                    ModelManager.modelFile(context, model).absolutePath
+
+                // Single-layer windows read straight from the WAV:
+                // SenseVoice 25s (short-utterance model; longer input
+                // blows native memory), Whisper 60s. A checkpoint is
+                // written after every window, so a process kill loses
+                // at most one window instead of restarting a slice.
+                val windowMs = if (model.isSherpa) 25_000L else 60_000L
+                // SenseVoice windows overlap by 1.5s so a word cut at
+                // a boundary is still whole in the next window;
+                // duplicates are dropped by time+text match below.
+                val stepMs = if (model.isSherpa) 23_500L else windowMs
+                // Whisper language locked after the first speech
+                // window: per-slice auto-detection drifts on music
+                // and invents foreign-language subtitles.
+                var lockedLang: String? = null
 
                 while (offset < durationMs) {
                     coroutineContext.ensureActive()
                     pauseGate?.invoke()
-                    val slice = AudioExtractor.readWavSlice(wavFile, offset, chunkMs)
-                    if (slice.isEmpty()) break
-                    onProgress(
-                        "识别字幕",
-                        0.3f + 0.7f * (offset.toFloat() / durationMs.coerceAtLeast(1))
-                    )
-                    if (model.isSherpa) {
-                        // SenseVoice is a short-utterance model: feeding it
-                        // minutes of audio at once blows up native memory
-                        // and gets the process killed, which restarts the
-                        // worker into the same chunk forever (progress
-                        // stuck at 30%). Decode in 25s windows instead.
-                        val recognizer = senseRecognizer!!
-                        val windowSamples = 25 * 16000
-                        var w = 0
-                        while (w < slice.size) {
-                            coroutineContext.ensureActive()
-                            val end = minOf(w + windowSamples, slice.size)
-                            val window = slice.copyOfRange(w, end)
-                            val windowOffsetMs = offset + w * 1000L / 16000
+                    val window = AudioExtractor.readWavSlice(wavFile, offset, windowMs)
+                    if (window.isEmpty()) break
+                    val windowStartMs = offset
+                    // Silence/music-only windows: skip the decoder
+                    // entirely (mel + encoder on silence is pure
+                    // heat). Threshold is conservative so quiet
+                    // speech still decodes.
+                    val silent = rms(window) < 0.003f
+                    if (!silent) {
+                        if (model.isSherpa) {
+                            val recognizer = senseRecognizer!!
                             val stream = recognizer.createStream()
                             try {
                                 stream.acceptWaveform(window, 16000)
                                 recognizer.decode(stream)
                                 val result = recognizer.getResult(stream)
-                                cues.addAll(
-                                    senseVoiceToCues(
-                                        result.text, result.tokens, result.timestamps,
-                                        windowOffsetMs
-                                    )
+                                val fresh = senseVoiceToCues(
+                                    result.text, result.tokens, result.timestamps,
+                                    windowStartMs
                                 )
+                                for (cue in fresh) {
+                                    val dup = cues.any {
+                                        kotlin.math.abs(it.startMs - cue.startMs) < 800 &&
+                                            it.text == cue.text
+                                    }
+                                    if (!dup) cues.add(cue)
+                                }
                             } finally {
                                 runCatching { stream.release() }
                             }
-                            w = end
-                            val doneMs = offset + w * 1000L / 16000
-                            onProgress(
-                                "识别字幕",
-                                0.3f + 0.7f * (doneMs.toFloat() / durationMs.coerceAtLeast(1))
+                        } else {
+                            if (lockedLang == null) {
+                                lockedLang = runCatching {
+                                    WhisperJni.detectLanguage(whisperPath, window, threads)
+                                }.getOrDefault("").ifEmpty { "auto" }
+                            }
+                            val json = WhisperJni.transcribe(
+                                whisperPath, window, threads, lockedLang!!
                             )
-                            onChunkDone?.invoke(doneMs, cues.toList())
-                        }
-                    } else {
-                        // Whisper: decode in 60s sub-slices with a
-                        // checkpoint after each. One 5-minute call
-                        // holds the whole slice in native memory and
-                        // writes no checkpoint until it returns — if
-                        // the process is killed mid-call (LMK under
-                        // memory pressure), every restart redoes the
-                        // same slice and progress pins at 30%.
-                        val modelPath = ModelManager.modelFile(context, model).absolutePath
-                        val subSamples = 60 * 16000
-                        var w = 0
-                        while (w < slice.size) {
-                            coroutineContext.ensureActive()
-                            val end = minOf(w + subSamples, slice.size)
-                            val sub = slice.copyOfRange(w, end)
-                            val subOffsetMs = offset + w * 1000L / 16000
-                            val json = WhisperJni.transcribe(modelPath, sub, threads, "auto")
                             val arr = JSONArray(json)
                             for (i in 0 until arr.length()) {
                                 val o = arr.getJSONObject(i)
@@ -376,23 +377,32 @@ object Transcriber {
                                 if (text.isEmpty()) continue
                                 cues.add(
                                     SubtitleCue(
-                                        subOffsetMs + o.optLong("startMs"),
-                                        subOffsetMs + o.optLong("endMs"),
+                                        windowStartMs + o.optLong("startMs"),
+                                        windowStartMs + o.optLong("endMs"),
                                         text
                                     )
                                 )
                             }
-                            w = end
-                            val doneMs = offset + w * 1000L / 16000
-                            onProgress(
-                                "识别字幕",
-                                0.3f + 0.7f * (doneMs.toFloat() / durationMs.coerceAtLeast(1))
-                            )
-                            onChunkDone?.invoke(doneMs, cues.toList())
                         }
                     }
-                    offset += chunkMs
-                    onChunkDone?.invoke(offset, cues.toList())
+                    offset += stepMs
+                    val doneMs = minOf(offset, durationMs)
+                    onProgress(
+                        "识别字幕",
+                        0.3f + 0.7f * (doneMs.toFloat() / durationMs.coerceAtLeast(1))
+                    )
+                    onChunkDone?.invoke(doneMs, cues.toList())
+                }
+                // Clamp cue ends so timestamps never overlap or run
+                // past the media (SenseVoice pads ends by 0.5s).
+                cues.sortBy { it.startMs }
+                for (i in cues.indices) {
+                    val nextStart = cues.getOrNull(i + 1)?.startMs ?: durationMs
+                    val c = cues[i]
+                    val maxEnd = minOf(nextStart, durationMs)
+                    if (c.endMs > maxEnd) {
+                        cues[i] = c.copy(endMs = maxOf(c.startMs + 200, maxEnd))
+                    }
                 }
                 // M9: atomic cache write (tmp + fsync + rename) so a
                 // process death mid-write cannot create a corrupt cache.
@@ -417,7 +427,7 @@ object Transcriber {
         }
     }
 
-    private fun writeCacheAtomic(cache: File, text: String) {
+    internal fun writeCacheAtomic(cache: File, text: String) {
         val tmp = File(cache.absolutePath + ".tmp")
         FileOutputStream(tmp).use { out ->
             out.write(text.toByteArray())
@@ -429,6 +439,23 @@ object Transcriber {
         }
     }
 
+    /** Root-mean-square level of a PCM window (0..1). */
+    private fun rms(samples: FloatArray): Float {
+        if (samples.isEmpty()) return 0f
+        var sum = 0.0
+        // Sample every 4th value: level estimate does not need
+        // full precision and this runs per window.
+        var i = 0
+        var n = 0
+        while (i < samples.size) {
+            val v = samples[i].toDouble()
+            sum += v * v
+            n++
+            i += 4
+        }
+        return kotlin.math.sqrt(sum / n.coerceAtLeast(1)).toFloat()
+    }
+
     private fun senseVoiceToCues(
         text: String,
         tokens: Array<String>,
@@ -436,8 +463,9 @@ object Transcriber {
         offsetMs: Long
     ): List<SubtitleCue> {
         if (tokens.isEmpty() || timestamps.isEmpty()) {
-            return if (text.isBlank()) emptyList()
-            else listOf(SubtitleCue(offsetMs, offsetMs + 3000, text.trim()))
+            val clean = text.replace(Regex("<\\|[^|]*\\|>"), "").trim()
+            return if (clean.isBlank()) emptyList()
+            else listOf(SubtitleCue(offsetMs, offsetMs + 3000, clean))
         }
         val cues = mutableListOf<SubtitleCue>()
         val sb = StringBuilder()
@@ -445,6 +473,10 @@ object Transcriber {
         var lastSec = timestamps.first()
         val punct = setOf("。", "！", "？", ".", "!", "?", "；", ";")
         tokens.forEachIndexed { i, tok ->
+            // SenseVoice emits rich-text meta tokens (<|zh|>,
+            // <|NEUTRAL|>, <|Speech|>, ...); they are model
+            // internals, never subtitle text.
+            if (tok.startsWith("<|")) return@forEachIndexed
             sb.append(tok)
             lastSec = timestamps.getOrElse(i) { lastSec }
             val shouldBreak = punct.any { tok.endsWith(it) } || (lastSec - startSec > 6f)

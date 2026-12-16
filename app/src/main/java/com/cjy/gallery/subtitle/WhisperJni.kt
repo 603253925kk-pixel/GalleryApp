@@ -19,4 +19,15 @@ object WhisperJni {
 
     /** Frees the cached whisper context (model pages) when idle. */
     external fun releaseContext()
+
+    /**
+     * Detects the spoken language of a PCM chunk ("zh", "en", ...),
+     * "" on failure. Used to lock the language for all slices of a
+     * video after the first speech-bearing slice.
+     */
+    external fun detectLanguage(
+        modelPath: String,
+        pcm: FloatArray,
+        nThreads: Int
+    ): String
 }

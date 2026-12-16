@@ -112,6 +112,12 @@ Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
     // re-decodes the same window up to 6 times, multiplying slice
     // time for no subtitle benefit.
     params.temperature_inc = 0.0f;
+    // Hallucination guards for music/noise slices: suppress blank
+    // and non-speech tokens, cap tokens per segment so a repetition
+    // loop cannot burn the whole slice budget.
+    params.suppress_blank = true;
+    params.suppress_nst = true;
+    params.max_tokens = 256;
 
     int rc = whisper_full(ctx, params, samples.data(), (int) samples.size());
     if (rc != 0) {
@@ -133,4 +139,34 @@ Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
     }
     oss << "]";
     return env->NewStringUTF(oss.str().c_str());
+}
+
+// Detects the spoken language of a PCM chunk once, so the caller can
+// lock it for every following slice. Per-slice auto-detection drifts
+// on music/noise slices (a Chinese video suddenly "speaking"
+// Welsh), producing hallucinated foreign subtitles. Returns the
+// whisper language code ("zh", "en", ...) or "" on failure.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_cjy_gallery_subtitle_WhisperJni_detectLanguage(
+        JNIEnv *env, jobject /*thiz*/,
+        jstring modelPath, jfloatArray pcm, jint nThreads) {
+    const char *modelPathC = env->GetStringUTFChars(modelPath, nullptr);
+    std::string modelPathStr(modelPathC);
+    env->ReleaseStringUTFChars(modelPath, modelPathC);
+
+    jsize n = env->GetArrayLength(pcm);
+    std::vector<float> samples(n);
+    env->GetFloatArrayRegion(pcm, 0, n, samples.data());
+
+    std::lock_guard<std::mutex> lock(g_ctxMutex);
+    whisper_context *ctx = getContext(modelPathStr);
+    if (ctx == nullptr) return env->NewStringUTF("");
+    if (whisper_pcm_to_mel(ctx, samples.data(), (int) samples.size(), nThreads) != 0) {
+        return env->NewStringUTF("");
+    }
+    float probs[128];
+    int langId = whisper_lang_auto_detect(ctx, 0, nThreads, probs);
+    if (langId < 0) return env->NewStringUTF("");
+    const char *code = whisper_lang_str(langId);
+    return env->NewStringUTF(code ? code : "");
 }

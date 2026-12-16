@@ -193,10 +193,13 @@ object SubtitleGenQueue {
         // Finished/failed entries linger in state (not in the persisted
         // queue) so the player can react to completion and the settings
         // list can show the outcome.
+        // Cap retained finished entries: without a bound, every
+        // completed generation lingers in memory for the process
+        // lifetime.
         val finished = _state.value.filter {
             (it.done || it.error != null) &&
                 queue.none { q -> q.cacheKey == it.item.cacheKey }
-        }
+        }.takeLast(20)
         _state.value = queue.map { item ->
             val prev = previous[item.cacheKey]
             ItemState(
@@ -236,6 +239,9 @@ object SubtitleGenQueue {
     }
 
     internal fun failItem(context: Context, cacheKey: String, message: String) {
+        // A failed item leaves the queue for good; its (potentially
+        // hundreds of MB) WAV checkpoint must not linger forever.
+        deleteCheckpoints(context, cacheKey)
         saveQueue(context, loadQueue(context).filter { it.cacheKey != cacheKey })
         _state.value = _state.value.map {
             if (it.item.cacheKey == cacheKey) {
@@ -320,6 +326,14 @@ class SubtitleGenWorker(
                     notifyDone(context, item)
                 }
                 outcome.exceptionOrNull() is CancellationException -> {
+                    if (SubtitleGenQueue.isCancelled(context, item.cacheKey)) {
+                        // The user cancelled: clean up and move on.
+                        // Returning retry() here would resurrect the
+                        // very task the user just cancelled.
+                        SubtitleGenQueue.deleteCheckpoints(context, item.cacheKey)
+                        SubtitleGenQueue.markDone(context, item.cacheKey)
+                        continue
+                    }
                     // WorkManager cancelled us (app force-stop etc.):
                     // keep checkpoints, retry later.
                     return Result.retry()
@@ -356,11 +370,37 @@ class SubtitleGenWorker(
         val partialFile = SubtitleGenQueue.partialCheckpoint(context, item.cacheKey)
         var resumeFromMs = 0L
         var initialCues: List<SubtitleCue> = emptyList()
-        if (wavFile.exists() && partialFile.exists()) {
+        var resumeStage = "asr"
+        if (partialFile.exists()) {
             runCatching {
                 val o = JSONObject(partialFile.readText())
                 resumeFromMs = o.optLong("offsetMs")
-                initialCues = SubtitleParser.cuesFromJson(o.optString("cuesJson"))
+                resumeStage = o.optString("stage", "asr")
+                initialCues = if (o.has("cues")) {
+                    SubtitleParser.cuesFromJson(o.getJSONArray("cues").toString())
+                } else {
+                    // Pre-2026-12-16 format: cues nested as a string.
+                    SubtitleParser.cuesFromJson(o.optString("cuesJson"))
+                }
+            }
+        }
+
+        // Atomic checkpoint write (tmp + rename): a kill mid-write
+        // must not leave a torn JSON that resets progress to zero.
+        fun writePartial(offsetMs: Long, cues: List<SubtitleCue>, stage: String) {
+            runCatching {
+                val tmp = java.io.File(partialFile.absolutePath + ".tmp")
+                tmp.writeText(
+                    JSONObject()
+                        .put("offsetMs", offsetMs)
+                        .put("stage", stage)
+                        .put("cues", org.json.JSONArray(SubtitleParser.cuesToJson(cues)))
+                        .toString()
+                )
+                if (!tmp.renameTo(partialFile)) {
+                    tmp.copyTo(partialFile, overwrite = true)
+                    tmp.delete()
+                }
             }
         }
 
@@ -387,54 +427,61 @@ class SubtitleGenWorker(
         // next run still knows extraction finished and where to
         // resume, instead of looking stuck at 30% with no state.
         if (wavFile.exists() && !partialFile.exists()) {
-            runCatching {
-                partialFile.writeText(
-                    JSONObject()
-                        .put("offsetMs", resumeFromMs)
-                        .put("cuesJson", SubtitleParser.cuesToJson(initialCues))
-                        .toString()
-                )
-            }
+            writePartial(resumeFromMs, initialCues, "asr")
         }
 
-        val result = Transcriber.transcribeVideo(
-            context = context,
-            uri = Uri.parse(item.uri),
-            cacheKey = item.cacheKey,
-            preExtractedWav = wavFile,
-            keepWav = true,
-            resumeFromMs = resumeFromMs,
-            initialCues = initialCues,
-            pauseGate = { gate() },
-            onChunkDone = { offsetMs, cuesSoFar ->
-                runCatching {
-                    partialFile.writeText(
-                        JSONObject()
-                            .put("offsetMs", offsetMs)
-                            .put("cuesJson", SubtitleParser.cuesToJson(cuesSoFar))
-                            .toString()
-                    )
-                }
+        // Killed during translation last time: ASR is done, the
+        // partial already holds cues with per-cue translations;
+        // translateCues skips finished cues, so just re-enter it.
+        val cues: List<SubtitleCue> = if (resumeStage == "translate" && initialCues.isNotEmpty()) {
+            initialCues
+        } else {
+            val result = Transcriber.transcribeVideo(
+                context = context,
+                uri = Uri.parse(item.uri),
+                cacheKey = item.cacheKey,
+                preExtractedWav = wavFile,
+                keepWav = true,
+                resumeFromMs = resumeFromMs,
+                initialCues = initialCues,
+                pauseGate = { gate() },
+                onChunkDone = { offsetMs, cuesSoFar ->
+                    writePartial(offsetMs, cuesSoFar, "asr")
+                },
+                modelOverride = model
+            ) { stage, fraction ->
+                // When translation follows, ASR owns 0..95%: never
+                // flash "完成 100%" then fall back to translating.
+                val capped = if (item.translate) minOf(fraction, 0.95f) else fraction
+                val shownStage = if (item.translate && stage == "完成") "识别字幕" else stage
+                lastFraction = capped
+                updateProgress(context, item, shownStage, capped)
             }
-        ) { stage, fraction ->
-            lastFraction = fraction
-            updateProgress(context, item, stage, fraction)
+            result.getOrThrow()
         }
-        val cues = result.getOrThrow()
 
         if (item.translate) {
             gate()
             updateProgress(context, item, "翻译字幕", 0.95f)
+            var lastCheckpointCount = -1
             SubtitleTranslator.translateCues(
                 context, cues,
                 onProgress = { f ->
                     updateProgress(context, item, "翻译字幕", 0.95f + f * 0.04f)
+                    // Checkpoint translation every ~25 cues so a
+                    // kill mid-translation resumes instead of
+                    // re-translating from zero.
+                    val done = (f * cues.size).toInt()
+                    if (done - lastCheckpointCount >= 25 || f >= 1f) {
+                        lastCheckpointCount = done
+                        writePartial(item.durationMs, cues, "translate")
+                    }
                 },
                 onStage = { s -> updateProgress(context, item, s, lastFraction) }
             )
             withContext(Dispatchers.IO) {
                 val cache = Transcriber.cacheFile(context, item.cacheKey, model)
-                cache.writeText(SubtitleParser.cuesToJson(cues))
+                Transcriber.writeCacheAtomic(cache, SubtitleParser.cuesToJson(cues))
             }
         }
 
