@@ -202,22 +202,30 @@ object SubtitleGenQueue {
         }.takeLast(20)
         _state.value = queue.map { item ->
             val prev = previous[item.cacheKey]
+            // A publish with no activeKey (enqueue/cancel/pause
+            // bookkeeping) must not clobber the running item's
+            // live stage: it used to flip the active task back to
+            // "排队中" until the next progress tick, making a
+            // running generation look queued.
+            val keepPrev = activeKey == null && prev?.active == true
             ItemState(
                 item = item,
                 stage = when {
                     item.cacheKey == doneKey -> "完成"
                     item.cacheKey == activeKey -> stage
+                    keepPrev -> prev!!.stage
                     prev?.done == true -> "完成"
                     else -> "排队中"
                 },
                 fraction = when {
                     item.cacheKey == doneKey -> 1f
                     item.cacheKey == activeKey -> fraction
+                    keepPrev -> prev!!.fraction
                     prev?.done == true -> 1f
                     else -> 0f
                 },
-                active = item.cacheKey == activeKey,
-                paused = paused && item.cacheKey == activeKey,
+                active = item.cacheKey == activeKey || keepPrev,
+                paused = paused && (item.cacheKey == activeKey || keepPrev),
                 error = if (item.cacheKey == activeKey) error else prev?.error,
                 done = item.cacheKey == doneKey || prev?.done == true
             )
@@ -403,7 +411,7 @@ class SubtitleGenWorker(
                     JSONObject()
                         .put("offsetMs", offsetMs)
                         .put("stage", stage)
-                        .put("cues", org.json.JSONArray(SubtitleParser.cuesToJson(cues)))
+                        .put("cues", SubtitleParser.cuesToJsonArray(cues))
                         .toString()
                 )
                 if (!tmp.renameTo(partialFile)) {

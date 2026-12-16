@@ -99,10 +99,28 @@ object Cleanup {
         // Cached per file in IndexDb (ahash); "" marks a failed file
         // so it is never re-fingerprinted on later runs.
         val prints = ArrayList<Pair<MediaItem, List<Long?>>>(videos.size)
+        var thermalTick = 0
         for (item in videos) {
             coroutineContext.ensureActive()
+            if (++thermalTick % 10 == 0) ThermalGate.yieldIfHot(context)
             val path = item.filePath
             if (path != null) index?.ensureRow(item)
+            // DuplicateDetector already extracted frame prints
+            // (vphash) for every video earlier in this same pass;
+            // reuse them instead of decoding 3 more frames per
+            // video for a second, equivalent fingerprint.
+            val vph = path?.let {
+                index?.get(it)?.takeIf { e ->
+                    index != null && e.freshFor(item.size, index.mtimeOf(item))
+                }?.vphash
+            }
+            if (vph != null && vph.startsWith("v2:")) {
+                val fp = vph.removePrefix("v2:")
+                    .split(",").map { it.toLongOrNull() }
+                if (fp.count { it != null } >= 2) prints.add(item to fp)
+                tick()
+                continue
+            }
             var cached = path?.let {
                 index?.get(it)?.takeIf { e ->
                     index != null && e.freshFor(item.size, index.mtimeOf(item))

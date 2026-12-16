@@ -182,7 +182,17 @@ object ThumbLoader {
     }
 
     /** Keep the disk cache bounded (~200MB, oldest evicted first). */
+    @Volatile private var savesSincePrune = 0
+    @Volatile private var lastPruneMs = 0L
+
     private fun pruneDiskCache(context: Context) {
+        // Pruning lists + stats the whole cache dir; doing it on
+        // every saved thumbnail turned scrolling into a stat storm.
+        // Amortize: prune at most every 100 saves / 60s.
+        val now = System.currentTimeMillis()
+        if (++savesSincePrune < 100 && now - lastPruneMs < 60_000) return
+        savesSincePrune = 0
+        lastPruneMs = now
         val dir = File(context.cacheDir, "thumbs")
         val files = dir.listFiles() ?: return
         var total = files.sumOf { it.length() }

@@ -11,7 +11,14 @@ endif()
 set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
-set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+# OpenMP off: its barrier spin-wait pins mobile cores at ~100%
+# while idle-waiting; ggml's own threadpool parks properly.
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+# Quantized matmul needs dotprod/fp16 vector ops; the NDK default
+# armv8-a baseline leaves them out and ggml falls back to slow
+# NEON emulation (2-3x slower decode on modern SoCs).
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(${WHISPER_DIR} whisper-build)

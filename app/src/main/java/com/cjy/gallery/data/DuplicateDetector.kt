@@ -96,18 +96,43 @@ object DuplicateDetector {
                     index.updateHash(path, null, Long.MIN_VALUE, null)
                 }
             }
+            if (idx % 25 == 24) ThermalGate.yieldIfHot(context)
             if (ph != null && ph != Long.MIN_VALUE) imageHashes.add(item to ph)
             onProgress(
                 "分析相似图片", 0.5f + 0.25f * (idx + 1) / images.size.coerceAtLeast(1),
                 idx + 1, images.size
             )
         }
+        // Multi-index hashing: split the 64-bit pHash into four
+        // 16-bit segments. Hamming distance <= 6 over 4 segments
+        // guarantees at least one segment differs by <= 1 bit, so
+        // probing each segment's exact + 1-bit-flip buckets finds
+        // every candidate without the O(N^2) all-pairs scan
+        // (50M+ comparisons at 10k photos).
+        val segBuckets = HashMap<Int, MutableList<Int>>()
+        fun segKey(seg: Int, v: Int) = (seg shl 16) or v
+        imageHashes.forEachIndexed { idx, (_, h) ->
+            for (seg in 0 until 4) {
+                val v = ((h ushr (seg * 16)) and 0xFFFF).toInt()
+                segBuckets.getOrPut(segKey(seg, v)) { mutableListOf() }.add(idx)
+            }
+        }
         val usedImg = mutableSetOf<Long>()
         for (i in imageHashes.indices) {
             val (a, ha) = imageHashes[i]
             if (a.id in usedImg) continue
             val group = mutableListOf(a)
-            for (j in i + 1 until imageHashes.size) {
+            val candidateIdx = HashSet<Int>()
+            for (seg in 0 until 4) {
+                val v = ((ha ushr (seg * 16)) and 0xFFFF).toInt()
+                segBuckets[segKey(seg, v)]?.let { candidateIdx.addAll(it) }
+                for (bit in 0 until 16) {
+                    segBuckets[segKey(seg, v xor (1 shl bit))]
+                        ?.let { candidateIdx.addAll(it) }
+                }
+            }
+            for (j in candidateIdx) {
+                if (j <= i) continue
                 val (b, hb) = imageHashes[j]
                 if (b.id in usedImg) continue
                 if (Hashing.hamming(ha, hb) <= 6) group.add(b)
@@ -143,6 +168,7 @@ object DuplicateDetector {
                 vp = "v2:" + prints.joinToString(",")
                 if (path != null) index.updateHash(path, null, null, vp)
             }
+            if (idx % 10 == 9) ThermalGate.yieldIfHot(context)
             val prints = vp.removePrefix("v2:")
                 .split(",").mapNotNull { it.toLongOrNull() }
             if (prints.size >= 2) videoPrints.add(item to prints)
@@ -151,19 +177,22 @@ object DuplicateDetector {
                 idx + 1, videos.size
             )
         }
+        // Sort by duration so the inner loop can break once the
+        // gap exceeds the widest tolerance in the window.
+        val sortedPrints = videoPrints.sortedBy { it.first.durationMs }
         val usedVid = mutableSetOf<Long>()
-        for (i in videoPrints.indices) {
-            val (a, pa) = videoPrints[i]
+        for (i in sortedPrints.indices) {
+            val (a, pa) = sortedPrints[i]
             if (a.id in usedVid) continue
             val group = mutableListOf(a)
-            for (j in i + 1 until videoPrints.size) {
-                val (b, pb) = videoPrints[j]
-                if (b.id in usedVid) continue
+            for (j in i + 1 until sortedPrints.size) {
+                val (b, pb) = sortedPrints[j]
                 val tolerance = maxOf(
                     1500L,
-                    (maxOf(a.durationMs, b.durationMs) * 0.02).toLong()
+                    (b.durationMs * 0.02).toLong()
                 )
-                if (kotlin.math.abs(a.durationMs - b.durationMs) > tolerance) continue
+                if (b.durationMs - a.durationMs > tolerance) break
+                if (b.id in usedVid) continue
                 val comparable = minOf(pa.size, pb.size)
                 if (comparable < 2) continue
                 val matches = pa.zip(pb).count { (x, y) -> Hashing.hamming(x, y) <= 8 }

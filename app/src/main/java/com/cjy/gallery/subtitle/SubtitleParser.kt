@@ -141,7 +141,7 @@ object SubtitleParser {
         return cues.sortedBy { it.startMs }
     }
 
-    fun cuesToJson(cues: List<SubtitleCue>): String {
+    fun cuesToJsonArray(cues: List<SubtitleCue>): JSONArray {
         val arr = JSONArray()
         cues.forEach { c ->
             arr.put(
@@ -152,8 +152,10 @@ object SubtitleParser {
                     .put("translated", c.translated ?: "")
             )
         }
-        return arr.toString()
+        return arr
     }
+
+    fun cuesToJson(cues: List<SubtitleCue>): String = cuesToJsonArray(cues).toString()
 
     fun cuesFromJson(json: String): List<SubtitleCue> {
         val arr = JSONArray(json)

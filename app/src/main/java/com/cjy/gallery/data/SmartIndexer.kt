@@ -82,6 +82,7 @@ object SmartIndexer {
         val db = SearchDb(context)
         try {
             _state.value = State(running = true, indexedTotal = db.indexedCount())
+            dirListings.clear()
             val items = MediaRepository.loadMedia(context).filter { !it.isTrashed }
             _state.value = _state.value.copy(total = items.size)
             val ocr = TextRecognition.getClient(
@@ -177,6 +178,19 @@ object SmartIndexer {
         }
     }
 
+    // Per-run directory listings: checking 3 model caches + 4
+    // sidecar extensions with File.exists() per video meant tens
+    // of thousands of stat calls per index run. One listing per
+    // directory answers all of them.
+    private val dirListings = HashMap<String, Set<String>>()
+
+    private fun dirContains(dir: File, name: String): Boolean {
+        val names = dirListings.getOrPut(dir.absolutePath) {
+            dir.list()?.toHashSet() ?: emptySet()
+        }
+        return name in names
+    }
+
     private fun indexVideoCues(context: Context, db: SearchDb, item: MediaItem) {
         // Generated subtitles cache. Caches are per-model, so check the
         // selected model first, then any other model's cache for this
@@ -185,7 +199,11 @@ object SmartIndexer {
         val models = listOf(selected) + AsrModel.entries.filter { it != selected }
         for (model in models) {
             val cache = Transcriber.cacheFile(context, item.cacheKey, model)
-            if (!cache.exists()) continue
+            val cacheDir = cache.parentFile
+            val cacheHit = if (cacheDir != null) {
+                dirContains(cacheDir, cache.name)
+            } else cache.exists()
+            if (!cacheHit) continue
             val cues = runCatching {
                 SubtitleParser.cuesFromJson(cache.readText())
             }.getOrDefault(emptyList())
@@ -205,7 +223,7 @@ object SmartIndexer {
         val dir = file.parentFile ?: return
         val sidecar = listOf("srt", "ass", "ssa", "vtt")
             .map { File(dir, "$base.$it") }
-            .firstOrNull { it.exists() } ?: return
+            .firstOrNull { dirContains(dir, it.name) } ?: return
         val cues = runCatching {
             SubtitleParser.parse(sidecar.readText(), sidecar.name)
         }.getOrDefault(emptyList())

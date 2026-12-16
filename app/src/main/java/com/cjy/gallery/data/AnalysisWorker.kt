@@ -27,6 +27,33 @@ import java.util.concurrent.TimeUnit
  * Thermal-aware: a pass that starts while the device is thermally
  * throttled (SEVERE+) defers itself via Result.retry().
  */
+/**
+ * Periodic thermal back-off for long analysis loops: checking the
+ * temperature once at pass start let a pass that began cool run
+ * full-tilt into SEVERE throttling. Loops call [yieldIfHot] every
+ * few dozen items; SEVERE inserts a short breather, CRITICAL waits
+ * until the SoC cools below SEVERE.
+ */
+object ThermalGate {
+    suspend fun yieldIfHot(context: Context) {
+        val pm = context.getSystemService(Context.POWER_SERVICE)
+            as? android.os.PowerManager ?: return
+        when {
+            pm.currentThermalStatus >=
+                android.os.PowerManager.THERMAL_STATUS_CRITICAL -> {
+                while (pm.currentThermalStatus >=
+                    android.os.PowerManager.THERMAL_STATUS_SEVERE
+                ) {
+                    kotlinx.coroutines.delay(5_000)
+                }
+            }
+            pm.currentThermalStatus >=
+                android.os.PowerManager.THERMAL_STATUS_SEVERE ->
+                kotlinx.coroutines.delay(1_500)
+        }
+    }
+}
+
 class AnalysisWorker(
     appContext: Context,
     params: WorkerParameters
