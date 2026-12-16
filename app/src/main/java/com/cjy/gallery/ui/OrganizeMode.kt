@@ -167,6 +167,18 @@ fun OrganizeMode(
     LaunchedEffect(liveById, index) {
         val snapItem = snapshot.getOrNull(index) ?: return@LaunchedEffect
         val live = liveById[snapItem.id]
+        // Cache-dir cards in a stale snapshot (built before the
+        // build-85 exclusion): they can never become live again,
+        // so skip them silently — pushing a fake TRASH history
+        // entry would poison undo and wedge undoingId forever.
+        if (com.cjy.gallery.data.FormatSupport.isExcludedPath(
+                snapItem.filePath ?: snapItem.relativePath
+            )
+        ) {
+            if (snapItem.id == undoingId) undoingId = null
+            index++
+            return@LaunchedEffect
+        }
         if (snapItem.id == undoingId) {
             // Undo in flight: wait for the restore to land
             // instead of treating the card as externally deleted.
@@ -380,11 +392,14 @@ fun OrganizeMode(
                     // field report) — indistinguishable from a
                     // hang. Show progress while loading and a
                     // broken-image mark on failure, like the grid.
+                    val cardContext = LocalContext.current
                     val painter = coil.compose.rememberAsyncImagePainter(
-                        model = coil.request.ImageRequest.Builder(LocalContext.current)
-                            .data(cur.uri)
-                            .size(1080)
-                            .build()
+                        model = remember(cur.id) {
+                            coil.request.ImageRequest.Builder(cardContext)
+                                .data(cur.uri)
+                                .size(1080)
+                                .build()
+                        }
                     )
                     when (painter.state) {
                         is coil.compose.AsyncImagePainter.State.Error -> {
@@ -975,6 +990,11 @@ fun VideoThumb(item: MediaItem) {
                         BitmapFactory.decodeStream(it, null, opts)
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Swallowing cancellation here flipped the card
+                // into a false "broken" state while being swiped
+                // away; let it propagate.
+                throw e
             } catch (e: Exception) {
                 null
             }
@@ -1005,19 +1025,23 @@ fun VideoThumb(item: MediaItem) {
         } else {
             CircularProgressIndicator(color = Color.White)
         }
-        Box(
-            Modifier
-                .size(64.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.55f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                Icons.Filled.PlayArrow,
-                contentDescription = "视频",
-                tint = Color.White,
-                modifier = Modifier.size(36.dp)
-            )
+        // Play badge only over a real frame (or while loading):
+        // over the broken state it would cover the failure mark.
+        if (bmp != null || !loadDone) {
+            Box(
+                Modifier
+                    .size(64.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = "视频",
+                    tint = Color.White,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
         }
         Text(
             formatTime(item.durationMs),

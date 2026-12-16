@@ -158,6 +158,12 @@ object SubtitleGenQueue {
                 return false
             }
             if (old.modelId != item.modelId) deleteCheckpoints(context, item.cacheKey)
+            // A re-submit after cancel must not inherit the
+            // stale cancel flag.
+            val cancelled = cancelledKeys(context)
+            if (cancelled.remove(item.cacheKey)) {
+                prefs(context).edit().putStringSet(KEY_CANCELLED, cancelled).apply()
+            }
             queue[existingIdx] = item
             saveQueue(context, queue)
             publish(context)
@@ -320,6 +326,14 @@ object SubtitleGenQueue {
 
     /** User cancelled: drop from the queue WITHOUT marking done. */
     internal fun markCancelled(context: Context, cacheKey: String) {
+        // Clear the persisted cancel flag too: leaving it set
+        // would instantly kill a later re-enqueue of the same
+        // video (the replace-existing enqueue path never
+        // cleared it).
+        val cancelled = cancelledKeys(context)
+        if (cancelled.remove(cacheKey)) {
+            prefs(context).edit().putStringSet(KEY_CANCELLED, cancelled).apply()
+        }
         saveQueue(context, loadQueue(context).filter { it.cacheKey != cacheKey })
         // Also drop any lingering state entry so the UI does not
         // keep showing the cancelled item.
@@ -358,7 +372,14 @@ object SubtitleGenQueue {
     /** Overall fraction implied by a partial checkpoint (0.3..0.95). */
     fun resumeFraction(context: Context, item: GenItem): Float {
         val partial = partialCheckpoint(context, item.cacheKey)
-        if (!partial.exists() || item.durationMs <= 0) return 0f
+        if (!partial.exists()) {
+            // WAV extracted but no window finished yet: extraction
+            // (30% of the bar) is done, so report that baseline
+            // instead of flashing 0%.
+            val wav = wavCheckpoint(context, item.cacheKey)
+            return if (wav.exists() && wav.length() > 44) 0.3f else 0f
+        }
+        if (item.durationMs <= 0) return 0f
         val offsetMs = runCatching {
             org.json.JSONObject(partial.readText()).optLong("offsetMs", 0L)
         }.getOrDefault(0L)

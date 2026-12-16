@@ -301,9 +301,13 @@ object Transcriber {
                     preExtractedWav.length() > 44
                 ) {
                     // Checkpoint hit: audio already extracted by an
-                    // earlier (possibly killed) run.
+                    // earlier (possibly killed) run. Only announce
+                    // the 30% extraction baseline on a fresh start:
+                    // on resume the worker already published the
+                    // real position, and forcing 0.3f here made the
+                    // bar visibly regress (65% -> 30% -> 65%).
                     wav = preExtractedWav
-                    onProgress("提取音频", 0.3f)
+                    if (resumeFromMs == 0L) onProgress("提取音频", 0.3f)
                 } else {
                     onProgress("提取音频", 0f)
                     wav = AudioExtractor.extractToWav(context, uri, headers) { f ->
@@ -414,14 +418,21 @@ object Transcriber {
                 // Learned per-window decode time (EMA) driving the
                 // progress interpolation ticker below.
                 var expectedWindowMs = 15_000L
-                var lastPublished = 0f
+                // Monotonic publish guard, seeded with the resume
+                // baseline so interpolation can never regress
+                // below the announced position. Guarded by a lock:
+                // the native progress callback and the ticker
+                // publish from different threads.
+                var lastPublished =
+                    0.3f + 0.7f * (offset.toFloat() / durationMs.coerceAtLeast(1))
+                val publishLock = Any()
                 fun publishProgress(fraction: Float) {
-                    // Monotonic: interpolation and native callbacks
-                    // race; never let the bar move backwards.
                     val f = fraction.coerceIn(0f, 1f)
-                    if (f > lastPublished) {
-                        lastPublished = f
-                        onProgress("识别字幕", f)
+                    synchronized(publishLock) {
+                        if (f > lastPublished) {
+                            lastPublished = f
+                            onProgress("识别字幕", f)
+                        }
                     }
                 }
 
@@ -494,6 +505,12 @@ object Transcriber {
                                     lockedLang = detected
                                     onLangLocked?.invoke(detected)
                                 }
+                            }
+                            // A cancel tapped during language
+                            // detection must not be flushed by
+                            // transcribe()'s abort-flag reset.
+                            if (isCancelled()) {
+                                throw CancellationException("cancelled by user")
                             }
                             // Intra-window progress + prompt cancel.
                             // whisper's progress callback only fires
