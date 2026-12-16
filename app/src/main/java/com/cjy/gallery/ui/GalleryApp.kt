@@ -398,7 +398,6 @@ fun GalleryApp(intentTick: Int = 0) {
                     // forced a full rescan to bring them back.
                     val loadedPaths = loaded.mapNotNull { it.filePath }.toHashSet()
                     val loadedIds = loaded.mapTo(HashSet()) { it.id }
-                    val loadedPaths = loaded.mapNotNull { it.filePath }.toSet()
                     val scannedOnly = items.filter { item ->
                         // Scanned (unindexed) items carry file://
                         // uris; secondary-volume MediaStore items
@@ -3992,7 +3991,7 @@ private fun ViewerAction(
         Icon(
             icon, contentDescription = label, tint = animatedTint,
             modifier = Modifier.size(24.dp)
-                .androidx.compose.ui.graphics.graphicsLayer {
+                .graphicsLayer {
                     scaleX = pulse.value; scaleY = pulse.value
                 }
         )
