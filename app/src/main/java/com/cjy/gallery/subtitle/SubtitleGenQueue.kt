@@ -354,30 +354,9 @@ class SubtitleGenWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
-    override fun onStopped() {
-        // The system stopped us mid-run (FGS timeout / MARs): the
-        // retry backoff grows with runAttemptCount (LINEAR 10s x
-        // attempts), so repeated stops stretched the wait to
-        // ~18 minutes of pure idle. Enqueue a FRESH request
-        // (attempt counter reset) so the checkpoint resumes in
-        // seconds instead of riding the backoff ladder.
-        val context = applicationContext
-        if (SubtitleGenQueue.loadQueue(context).isNotEmpty()) {
-            runCatching {
-                WorkManager.getInstance(context).enqueueUniqueWork(
-                    SubtitleGenQueue.WORK_NAME,
-                    ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<SubtitleGenWorker>()
-                        .setBackoffCriteria(
-                            androidx.work.BackoffPolicy.LINEAR, 10,
-                            java.util.concurrent.TimeUnit.SECONDS
-                        )
-                        .build()
-                )
-            }
-        }
-        super.onStopped()
-    }
+    // NOTE: CoroutineWorker.onStopped() is final, so the
+    // system-stop handoff lives in doWork's CancellationException
+    // branch below (fresh request = reset attempt counter).
 
     override suspend fun doWork(): Result {
         val context = applicationContext
@@ -430,12 +409,14 @@ class SubtitleGenWorker(
                         SubtitleGenQueue.markCancelled(context, item.cacheKey)
                         continue
                     }
-                    // WorkManager cancelled us (app force-stop etc.):
-                    // keep checkpoints, retry later. After several
-                    // attempts the LINEAR backoff (10s x attempts)
-                    // idles for minutes, so hand off to a fresh
-                    // request with a reset counter instead.
-                    if (runAttemptCount >= 4) {
+                    // WorkManager cancelled us (system stop / FGS
+                    // timeout / MARs): keep checkpoints. The retry
+                    // backoff grows with runAttemptCount (observed
+                    // idling ~18 minutes after repeated stops), so
+                    // from the second stop on, hand off to a fresh
+                    // request with a reset counter instead of
+                    // riding the backoff ladder.
+                    if (runAttemptCount >= 2) {
                         runCatching {
                             WorkManager.getInstance(context).enqueueUniqueWork(
                                 SubtitleGenQueue.WORK_NAME,

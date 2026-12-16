@@ -4357,7 +4357,6 @@ private fun ViewerThumbPlaceholder(item: MediaItem) {
     }
 }
 
-@Composable
 /** Human-readable byte size for the trash header (KB/MB/GB). */
 private fun formatTrashSize(bytes: Long): String {
     if (bytes < 1024) return "$bytes B"
@@ -4368,6 +4367,7 @@ private fun formatTrashSize(bytes: Long): String {
     return "%.2f GB".format(mb / 1024.0)
 }
 
+@Composable
 private fun TrashThumb(item: MediaItem, onOpen: (MediaItem) -> Unit = {}) {
     val context = LocalContext.current
     var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
