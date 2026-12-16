@@ -84,8 +84,20 @@ object AppTrash {
         manifestFile(context).writeText(arr.toString())
     }
 
+    /**
+     * Match by trash-entry id (items loaded from the trash list)
+     * OR by original path (the pre-trash item, e.g. organize
+     * undo): entry ids derive from the trash file name, so the
+     * original item's id never matches and undo-restore used to
+     * fall through to MediaStore resolution and fail.
+     */
+    fun findEntry(context: Context, item: MediaItem): Entry? =
+        entries(context).firstOrNull {
+            it.id == item.id || it.originalPath == item.filePath
+        }
+
     fun isAppTrashItem(context: Context, item: MediaItem): Boolean =
-        entries(context).any { it.id == item.id }
+        findEntry(context, item) != null
 
     fun loadItems(context: Context): List<MediaItem> =
         entries(context).map { e ->
@@ -168,7 +180,7 @@ object AppTrash {
 
     @Synchronized
     fun restore(context: Context, item: MediaItem): Boolean {
-        val entry = entries(context).firstOrNull { it.id == item.id } ?: return false
+        val entry = findEntry(context, item) ?: return false
         val src = File(trashDir(context), entry.trashFileName)
         if (!src.exists()) return false
         val dst = File(entry.originalPath)
