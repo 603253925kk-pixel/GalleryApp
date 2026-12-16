@@ -325,6 +325,8 @@ class SubtitleGenWorker(
             )
         }
 
+        lastNotifiedPct = -1
+        lastNotifiedStage = ""
         updateProgress(context, item, "提取音频", 0f)
 
         val wavFile = SubtitleGenQueue.wavCheckpoint(context, item.cacheKey)
@@ -414,6 +416,15 @@ class SubtitleGenWorker(
     @Volatile
     private var lastFraction: Float = 0f
 
+    @Volatile
+    private var foregroundStarted: Boolean = false
+
+    @Volatile
+    private var lastNotifiedPct: Int = -1
+
+    @Volatile
+    private var lastNotifiedStage: String = ""
+
     private fun thermalStatus(context: Context): Int {
         if (Build.VERSION.SDK_INT < 29) return 0
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -427,15 +438,34 @@ class SubtitleGenWorker(
         fraction: Float
     ) {
         SubtitleGenQueue.publish(context, item.cacheKey, stage, fraction)
-        runCatching { setForegroundAsync(foregroundInfo(context, item, stage, fraction)) }
+        val pct = (fraction * 100).toInt().coerceIn(0, 100)
+        // setForegroundAsync only reliably posts the first notification;
+        // later calls are dropped on some OEM builds (Samsung), leaving
+        // the shade stuck at 0%. Establish the foreground service once,
+        // then refresh the same notification id directly.
+        if (!foregroundStarted) {
+            foregroundStarted = true
+            lastNotifiedPct = pct
+            lastNotifiedStage = stage
+            runCatching { setForegroundAsync(foregroundInfo(context, item, stage, fraction)) }
+            return
+        }
+        if (pct == lastNotifiedPct && stage == lastNotifiedStage) return
+        lastNotifiedPct = pct
+        lastNotifiedStage = stage
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(context, item, stage, fraction))
+        }
     }
 
-    private fun foregroundInfo(
+    private fun buildNotification(
         context: Context,
         item: SubtitleGenQueue.GenItem,
         stage: String,
         fraction: Float
-    ): ForegroundInfo {
+    ): Notification {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
             as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
@@ -454,7 +484,7 @@ class SubtitleGenWorker(
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-        val notification: Notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("生成字幕：${item.name}")
             .setContentText("$stage · $pct%（后台生成中，可继续看视频）")
@@ -477,6 +507,15 @@ class SubtitleGenWorker(
                 )
             )
             .build()
+    }
+
+    private fun foregroundInfo(
+        context: Context,
+        item: SubtitleGenQueue.GenItem,
+        stage: String,
+        fraction: Float
+    ): ForegroundInfo {
+        val notification = buildNotification(context, item, stage, fraction)
         return if (Build.VERSION.SDK_INT >= 34) {
             ForegroundInfo(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
