@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -99,7 +100,10 @@ data class LastAction(
  */
 class OrganizeSessionState(val snapshot: List<MediaItem>) {
     var index by mutableIntStateOf(0)
-    var lastAction by mutableStateOf<LastAction?>(null)
+    // Full undo history (newest last): undo walks back card by
+    // card through everything done this session, not just the
+    // single most recent action.
+    val history = mutableStateListOf<LastAction>()
 }
 
 /**
@@ -141,7 +145,8 @@ fun OrganizeMode(
     val snapshot = session.snapshot
     val liveById = remember(items) { items.associateBy { it.id } }
     var index by session::index
-    var lastAction by session::lastAction
+    val history = session.history
+    val lastAction = history.lastOrNull()
     var showAlbumPicker by remember { mutableStateOf(false) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
@@ -157,8 +162,10 @@ fun OrganizeMode(
         val snapItem = snapshot.getOrNull(index) ?: return@LaunchedEffect
         val live = liveById[snapItem.id]
         if (live == null || live.isTrashed) {
-            lastAction = LastAction(
-                snapItem, OrganizeAction.TRASH, fromPath = snapItem.relativePath
+            history.add(
+                LastAction(
+                    snapItem, OrganizeAction.TRASH, fromPath = snapItem.relativePath
+                )
             )
             index++
         }
@@ -166,7 +173,10 @@ fun OrganizeMode(
 
     fun advance(action: OrganizeAction, toPath: String = "") {
         val item = current ?: return
-        lastAction = LastAction(item, action, fromPath = item.relativePath, toPath = toPath)
+        history.add(
+            LastAction(item, action, fromPath = item.relativePath, toPath = toPath)
+        )
+        if (history.size > 500) history.removeAt(0)
         // Persist progress: every reviewed card (keep included) is
         // marked organized so the next session starts from unreviewed
         // items instead of making the user re-swipe everything.
@@ -237,7 +247,7 @@ fun OrganizeMode(
                         )
                     )
                     onUndo(la)
-                    lastAction = null
+                    history.removeAt(history.lastIndex)
                     if (index > 0) index--
                 },
                 enabled = lastAction != null
