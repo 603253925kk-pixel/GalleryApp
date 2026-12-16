@@ -44,19 +44,31 @@ class AnalysisWorker(
         // incremental passes (e.g. one new screenshot) stay plain
         // background work — no FGS promotion, no notification
         // churn on every MediaStore insert.
-        if (full) runCatching { setForeground(foregroundInfo(context)) }
+        // The first real pass (no cache yet) is long too: without
+        // FGS it died at the expedited-job timeout over and over
+        // and 智能清理 stayed on 尚未检测 forever.
+        val firstPass = !File(context.filesDir, "analysis-cache.json").exists()
+        if (full || firstPass) runCatching { setForeground(foregroundInfo(context)) }
         val index = IndexDb(context)
         return try {
             if (full) index.clearAnalysis()
             setProgress(workDataOf(KEY_STAGE to "加载媒体库", KEY_FRACTION to 0f))
             val items = loadItems(context, index)
-            val dupGroups = DuplicateDetector.detect(context, items, index) { stage, f, done, total ->
-                setProgressAsync(
-                    workDataOf(
-                        KEY_STAGE to stage, KEY_FRACTION to f * 0.6f,
-                        KEY_DONE to done, KEY_TOTAL to total
+            // Stage fault isolation: a failure in duplicate
+            // detection must not starve 智能清理 of results (and
+            // vice versa) — each stage saves what it computed.
+            val dupGroups = runCatching {
+                DuplicateDetector.detect(context, items, index) { stage, f, done, total ->
+                    setProgressAsync(
+                        workDataOf(
+                            KEY_STAGE to stage, KEY_FRACTION to f * 0.6f,
+                            KEY_DONE to done, KEY_TOTAL to total
+                        )
                     )
-                )
+                }
+            }.getOrElse {
+                android.util.Log.w("AnalysisWorker", "duplicate stage failed", it)
+                emptyList()
             }
             // Persist duplicate results immediately: if the
             // cleanup stage is interrupted, the 查重 screen
@@ -66,14 +78,19 @@ class AnalysisWorker(
             val priorCleanup = AnalysisCache.load(context, items)?.cleanup ?: emptyList()
             AnalysisCache.save(context, dupGroups, priorCleanup)
             setProgress(workDataOf(KEY_STAGE to "智能清理分析", KEY_FRACTION to 0.6f))
-            val cleanup = Cleanup.scan(context, items, index) { done, total ->
-                setProgressAsync(
-                    workDataOf(
-                        KEY_STAGE to "智能清理分析",
-                        KEY_FRACTION to 0.6f + 0.4f * done / total.coerceAtLeast(1),
-                        KEY_DONE to done, KEY_TOTAL to total
+            val cleanup = runCatching {
+                Cleanup.scan(context, items, index) { done, total ->
+                    setProgressAsync(
+                        workDataOf(
+                            KEY_STAGE to "智能清理分析",
+                            KEY_FRACTION to 0.6f + 0.4f * done / total.coerceAtLeast(1),
+                            KEY_DONE to done, KEY_TOTAL to total
+                        )
                     )
-                )
+                }
+            }.getOrElse {
+                android.util.Log.w("AnalysisWorker", "cleanup stage failed", it)
+                priorCleanup
             }
             AnalysisCache.save(context, dupGroups, cleanup)
             setProgress(workDataOf(KEY_STAGE to "完成", KEY_FRACTION to 1f))
@@ -88,8 +105,11 @@ class AnalysisWorker(
     private fun isThermallyThrottled(context: Context): Boolean {
         if (android.os.Build.VERSION.SDK_INT < 29) return false
         val pm = context.getSystemService(PowerManager::class.java) ?: return false
+        // SEVERE is routine while gaming/charging on this device
+        // and deferred every pass indefinitely; only CRITICAL
+        // (real shutdown risk) defers now.
         return runCatching {
-            pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+            pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL
         }.getOrDefault(false)
     }
 
@@ -182,10 +202,8 @@ class AnalysisWorker(
          * with FLEXIBILITY unsatisfied while results stayed
          * stale). Expedited work bypasses flexibility, so new
          * media is analyzed promptly; quota exhaustion falls
-         * back to a regular request. REPLACE (not KEEP) so a
-         * stale deferred request never blocks a fresh one —
-         * cancelling a running pass is safe because
-         * fingerprints persist per file.
+         * back to a regular request. KEEP so a running pass is
+         * never cancelled by a later enqueue (see below).
          */
         fun enqueueIncremental(context: Context) {
             val request = OneTimeWorkRequestBuilder<AnalysisWorker>()
@@ -194,8 +212,17 @@ class AnalysisWorker(
                 )
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
                 .build()
+            // KEEP, not REPLACE: enqueueIncremental fires on every
+            // launch and MediaStore change, and REPLACE kept
+            // cancelling the running pass before it could finish
+            // (device jobscheduler showed AnalysisWorker jobs
+            // starting and being canceled in a loop, so results
+            // never landed). Per-file fingerprints persist, so
+            // letting the current pass run to completion is both
+            // safe and sufficient; the next launch queues a fresh
+            // pass for anything newer.
             WorkManager.getInstance(context).enqueueUniqueWork(
-                UNIQUE_NAME, ExistingWorkPolicy.REPLACE, request
+                UNIQUE_NAME, ExistingWorkPolicy.KEEP, request
             )
         }
 
