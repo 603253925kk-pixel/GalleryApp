@@ -714,30 +714,50 @@ object MediaRepository {
         }
         // Direct write failed without a consent path: fall back to the
         // system request (applies the change itself on approval).
+        // createFavoriteRequest rejects mixed volumes, so group by
+        // the volume segment of each canonical uri.
         if (Build.VERSION.SDK_INT >= 30) {
-            runCatching {
-                return MediaStore.createFavoriteRequest(
-                    context.contentResolver, deferred, favorite
-                )
-            }.onFailure {
-                android.util.Log.w("MediaRepository", "createFavoriteRequest failed", it)
-            }
+            var firstIntent: PendingIntent? = null
+            deferred.groupBy { it.pathSegments.getOrNull(0) ?: "" }
+                .values.forEach { group ->
+                    runCatching {
+                        val intent = MediaStore.createFavoriteRequest(
+                            context.contentResolver, group, favorite
+                        )
+                        if (firstIntent == null) firstIntent = intent
+                    }.onFailure {
+                        android.util.Log.w("MediaRepository", "createFavoriteRequest failed", it)
+                    }
+                }
+            return firstIntent
         }
         return null
     }
 
     fun favoriteRequest(context: Context, uris: List<Uri>, favorite: Boolean): PendingIntent? {
+        // Unindexed (scanned) files have no MediaStore row to carry
+        // IS_FAVORITE: toggle the app-local favorite set instead of
+        // silently dropping the tap.
         val rows = sanitizeRequestUris(context, uris)
+        val resolved = rows.mapTo(HashSet()) { it.uri }
+        uris.filter { it.scheme == "file" }.forEach { uri ->
+            val path = uri.path ?: return@forEach
+            val indexed = rows.any { it.uri.path == path } ||
+                lookupUriByPath(context, path) != null
+            if (!indexed) GalleryPrefs.setLocalFavorite(context, path, favorite)
+        }
         if (rows.isEmpty()) return null
         return applyFavorite(context, rows.map { it.uri }, favorite)
     }
 
     /** Retry only if [requestId] is the staged favorite's id (consent approved). */
-    fun retryPendingFavorite(context: Context, requestId: Long) {
+    suspend fun retryPendingFavorite(context: Context, requestId: Long) {
         val pending = pendingFavorite
         if (pending == null || pending.requestId != requestId) return
         pendingFavorite = null
-        applyFavorite(context, pending.uris, pending.favorite)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            applyFavorite(context, pending.uris, pending.favorite)
+        }
     }
 
     fun deleteRequest(context: Context, uris: List<Uri>): PendingIntent? {

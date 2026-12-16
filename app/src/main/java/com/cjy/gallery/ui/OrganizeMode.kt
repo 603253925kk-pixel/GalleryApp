@@ -493,13 +493,16 @@ private fun OrganizeAlbumRail(
     onDropCurrent: (String, String) -> Unit,
     onDeleteAlbum: (String, String) -> Unit = { _, _ -> }
 ) {
+    val railContext = LocalContext.current
     var dropHighlight by remember { mutableStateOf<String?>(null) }
+    var showNameDialog by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
     val visible = remember(albumPaths, query) {
+        val deduped = albumPaths.distinctBy { it.second.trimEnd('/') }
         val q = query.trim()
-        if (q.isEmpty()) albumPaths
-        else albumPaths.filter { it.first.contains(q, ignoreCase = true) }
+        if (q.isEmpty()) deduped
+        else deduped.filter { it.first.contains(q, ignoreCase = true) }
     }
     Column(
         Modifier.width(260.dp).fillMaxHeight()
@@ -544,8 +547,8 @@ private fun OrganizeAlbumRail(
             )
         }
         LazyColumn(Modifier.weight(1f)) {
-            items(visible, key = { it.second }) { (name, path) ->
-                val isCurrent = path == currentPath
+            items(visible, key = { it.second.trimEnd('/') }) { (name, path) ->
+                val isCurrent = path.trimEnd('/') == currentPath.trimEnd('/')
                 val highlighted = dropHighlight == path
                 Row(
                     Modifier.fillMaxWidth()
@@ -610,7 +613,9 @@ private fun OrganizeAlbumRail(
             }
         }
         TextButton(
-            onClick = onNewAlbum,
+            // Open the name dialog directly: routing through the
+            // full picker made the user tap 新建 twice.
+            onClick = { showNameDialog = true },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
         ) {
             Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -631,6 +636,41 @@ private fun OrganizeAlbumRail(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            }
+        )
+    }
+    if (showNameDialog) {
+        var newName by remember { mutableStateOf("") }
+        val trimmed = newName.trim()
+        val invalidChars = trimmed.any { it in "/\\:*?\"<>|" }
+        val nameValid = trimmed.isNotEmpty() && !invalidChars &&
+            trimmed != "." && trimmed != ".." &&
+            albumPaths.none { it.first.equals(trimmed, ignoreCase = true) }
+        AlertDialog(
+            onDismissRequest = { showNameDialog = false },
+            title = { Text("新建相册") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("相册名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val album = com.cjy.gallery.data.GalleryPrefs
+                            .addCustomAlbum(railContext, trimmed)
+                        showNameDialog = false
+                        onPick(album.relativePath, album.name)
+                    },
+                    enabled = nameValid
+                ) { Text("新建并移动") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNameDialog = false }) { Text("取消") }
             }
         )
     }
@@ -690,9 +730,12 @@ private fun AlbumPickerDialog(
     var query by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
     val visible = remember(albums, query) {
+        // Same relative path can appear twice (two volumes /
+        // buckets): dedupe so list keys stay unique.
+        val deduped = albums.distinctBy { it.second.trimEnd('/') }
         val q = query.trim()
-        if (q.isEmpty()) albums
-        else albums.filter { it.first.contains(q, ignoreCase = true) }
+        if (q.isEmpty()) deduped
+        else deduped.filter { it.first.contains(q, ignoreCase = true) }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -730,8 +773,8 @@ private fun AlbumPickerDialog(
                 androidx.compose.foundation.lazy.LazyColumn(
                     modifier = Modifier.heightIn(max = 320.dp)
                 ) {
-                    items(visible) { (name, path) ->
-                        val isCurrent = path == currentPath
+                    items(visible, key = { it.second.trimEnd('/') }) { (name, path) ->
+                        val isCurrent = path.trimEnd('/') == currentPath.trimEnd('/')
                         Row(
                             Modifier
                                 .fillMaxWidth()

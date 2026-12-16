@@ -56,8 +56,14 @@ object LibrarySnapshot {
                 val o = arr.getJSONObject(i)
                 // Scanned files deleted outside the app must not
                 // resurrect as broken tiles from the snapshot.
+                // Only file:// (scanned) entries get the exists()
+                // check — stat-ing every MediaStore row would slow
+                // the cold start this snapshot exists to speed up,
+                // and MediaStore rows are revalidated by reload().
                 val path = if (o.isNull("path")) null else o.optString("path")
-                if (path != null && !File(path).exists()) continue
+                if (path != null && o.optString("uri").startsWith("file:") &&
+                    !File(path).exists()
+                ) continue
                 add(
                     MediaItem(
                         id = o.optLong("id"),
@@ -100,7 +106,11 @@ object LibrarySnapshot {
         // scanned items merged in, but compared at launch against a
         // MediaStore-only list — counting scanned items made the
         // fingerprint mismatch every launch and re-ran the full walk.
-        val mediaStore = items.filter { it.id >= 0 }
+        // Identify MediaStore items by content://media uri, NOT by
+        // id sign: secondary volumes get negative synthetic ids.
+        val mediaStore = items.filter {
+            it.uri.scheme == "content" && it.uri.authority == "media"
+        }
         val maxAdded = mediaStore.maxOfOrNull { it.dateAddedSec } ?: 0L
         val totalSize = mediaStore.sumOf { it.sizeBytes }
         return "${mediaStore.size}|$maxAdded|$totalSize"

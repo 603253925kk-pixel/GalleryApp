@@ -399,15 +399,24 @@ fun GalleryApp(intentTick: Int = 0) {
                     val loadedPaths = loaded.mapNotNull { it.filePath }.toHashSet()
                     val loadedIds = loaded.mapTo(HashSet()) { it.id }
                     val scannedOnly = items.filter { item ->
-                        val scanned = item.id < 0 ||
-                            (item.filePath != null && item.filePath !in loadedPaths)
+                        // Scanned (unindexed) items carry file://
+                        // uris; secondary-volume MediaStore items
+                        // have negative ids too, so id sign cannot
+                        // tell them apart.
+                        val scanned = item.uri.scheme == "file"
                         scanned && item.id !in loadedIds &&
                             (item.filePath == null || java.io.File(item.filePath).exists())
                     }
                     val merged = if (scannedOnly.isEmpty()) loaded
                     else (loaded + scannedOnly)
                         .sortedByDescending { it.displayDateMs }
-                    items = merged
+                    // App-local favorites overlay for unindexed files.
+                    val localFavs = GalleryPrefs.localFavoritePaths(context)
+                    items = if (localFavs.isEmpty()) merged else merged.map { item ->
+                        if (item.uri.scheme == "file" && item.filePath != null) {
+                            item.copy(isFavorite = item.filePath in localFavs)
+                        } else item
+                    }
                     loadError = null
                     // Persist for instant next cold start.
                     scope.launch(Dispatchers.IO) {
@@ -614,7 +623,14 @@ fun GalleryApp(intentTick: Int = 0) {
                         val toMerge = pending.toList()
                         pending.clear()
                         if (toMerge.isNotEmpty()) {
-                            items = MediaRepository.mergeScannedBatch(items, toMerge)
+                            val localFavs = GalleryPrefs.localFavoritePaths(context)
+                            val mergedBatch = MediaRepository.mergeScannedBatch(items, toMerge)
+                            items = if (localFavs.isEmpty()) mergedBatch
+                            else mergedBatch.map { item ->
+                                if (item.uri.scheme == "file" && item.filePath != null) {
+                                    item.copy(isFavorite = item.filePath in localFavs)
+                                } else item
+                            }
                         }
                     }
                 }
@@ -1939,9 +1955,10 @@ fun GalleryApp(intentTick: Int = 0) {
             var moveQuery by remember { mutableStateOf("") }
             var pendingDeleteAlbum by remember { mutableStateOf<Pair<String, String>?>(null) }
             val visibleTargets = remember(moveTargets, moveQuery) {
+                val deduped = moveTargets.distinctBy { it.second.trimEnd('/') }
                 val q = moveQuery.trim()
-                if (q.isEmpty()) moveTargets
-                else moveTargets.filter { it.first.contains(q, ignoreCase = true) }
+                if (q.isEmpty()) deduped
+                else deduped.filter { it.first.contains(q, ignoreCase = true) }
             }
             AlertDialog(
                 onDismissRequest = { showMovePicker = false },

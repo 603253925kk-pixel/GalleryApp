@@ -94,29 +94,54 @@ object GalleryPrefs {
 
     // ---- Organize progress: items already reviewed in organize mode ----
     // Keyed like thumbnails (id+size+date) so a MediaStore id reuse
-    // cannot hide a different photo.
+    // cannot hide a different photo. Stored in a dedicated prefs
+    // file: thousands of keys in the shared gallery_prefs XML would
+    // slow every settings write and cold start.
+    private fun organizedPrefs(context: Context) =
+        context.getSharedPreferences("organized_progress", Context.MODE_PRIVATE)
+
     fun organizeKey(id: Long, sizeBytes: Long, dateAddedSec: Long): String =
         "${id}_${sizeBytes}_${dateAddedSec}"
 
     fun organizedKeys(context: Context): Set<String> =
-        prefs(context).getStringSet("organized_keys", emptySet()) ?: emptySet()
+        organizedPrefs(context).getStringSet("organized_keys", emptySet()) ?: emptySet()
 
+    @Synchronized
     fun markOrganized(context: Context, key: String) {
         val cur = organizedKeys(context)
         if (key !in cur) {
-            prefs(context).edit().putStringSet("organized_keys", cur + key).apply()
+            organizedPrefs(context).edit()
+                .putStringSet("organized_keys", cur + key).apply()
         }
     }
 
+    @Synchronized
     fun unmarkOrganized(context: Context, key: String) {
         val cur = organizedKeys(context)
         if (key in cur) {
-            prefs(context).edit().putStringSet("organized_keys", cur - key).apply()
+            organizedPrefs(context).edit()
+                .putStringSet("organized_keys", cur - key).apply()
         }
     }
 
     fun clearOrganized(context: Context) {
-        prefs(context).edit().remove("organized_keys").apply()
+        organizedPrefs(context).edit().remove("organized_keys").apply()
+    }
+
+    // ---- Local favorites for files MediaStore does not index ----
+    // Scanned (unindexed) files cannot carry IS_FAVORITE, so their
+    // favorite state lives here, keyed by absolute path.
+    fun localFavoritePaths(context: Context): Set<String> =
+        organizedPrefs(context).getStringSet("local_favorites", emptySet()) ?: emptySet()
+
+    @Synchronized
+    fun setLocalFavorite(context: Context, path: String, favorite: Boolean) {
+        val cur = localFavoritePaths(context)
+        val next = if (favorite) cur + path else cur - path
+        if (next != cur) {
+            organizedPrefs(context).edit()
+                .putStringSet("local_favorites", next).apply()
+        }
     }
 
     fun renameCustomAlbum(context: Context, relativePath: String, newName: String) {
