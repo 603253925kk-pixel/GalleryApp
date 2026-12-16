@@ -292,7 +292,10 @@ object Transcriber {
                 val durationMs = AudioExtractor.wavDurationMs(wavFile)
                 val cues = initialCues.toMutableList()
                 var offset = resumeFromMs.coerceIn(0L, durationMs)
-                val threads = (Runtime.getRuntime().availableProcessors() - 4).coerceIn(2, 4)
+                // 6 threads on the 8-core target: Whisper turbo is
+                // encoder-bound and generation speed is the user's
+                // top complaint; 2 cores remain for UI/system.
+                val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
 
                 senseRecognizer = if (model.isSherpa) {
                     val dir = ModelManager.modelFile(context, model)

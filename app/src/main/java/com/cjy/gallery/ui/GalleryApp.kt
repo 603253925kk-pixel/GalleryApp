@@ -4343,6 +4343,16 @@ private fun ViewerThumbPlaceholder(item: MediaItem) {
 }
 
 @Composable
+/** Human-readable byte size for the trash header (KB/MB/GB). */
+private fun formatTrashSize(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return "%.1f KB".format(kb)
+    val mb = kb / 1024.0
+    if (mb < 1024) return "%.1f MB".format(mb)
+    return "%.2f GB".format(mb / 1024.0)
+}
+
 private fun TrashThumb(item: MediaItem, onOpen: (MediaItem) -> Unit = {}) {
     val context = LocalContext.current
     var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
@@ -4399,6 +4409,17 @@ private fun TrashList(
                 Text("清空回收站", color = Color(0xFFFF5252))
             }
         }
+        // How much is sitting in the trash: item count + space it
+        // still occupies until permanently deleted.
+        val photoCount = items.count { !it.isVideo }
+        val videoCount = items.size - photoCount
+        val totalBytes = items.sumOf { it.sizeBytes }
+        Text(
+            "共 ${items.size} 项未彻底删除（照片 $photoCount · 视频 $videoCount）· 占用 ${formatTrashSize(totalBytes)}",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+        )
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             state = gridState,
