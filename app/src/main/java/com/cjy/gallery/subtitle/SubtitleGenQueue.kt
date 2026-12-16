@@ -148,7 +148,15 @@ object SubtitleGenQueue {
         publish(context)
         WorkManager.getInstance(context).enqueueUniqueWork(
             WORK_NAME, ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<SubtitleGenWorker>().build()
+            OneTimeWorkRequestBuilder<SubtitleGenWorker>()
+                // Short linear backoff: a system-stopped run (LMK,
+                // MARs) should resume in seconds from its checkpoint,
+                // not after the default exponential delay.
+                .setBackoffCriteria(
+                    androidx.work.BackoffPolicy.LINEAR, 10,
+                    java.util.concurrent.TimeUnit.SECONDS
+                )
+                .build()
         )
         return true
     }

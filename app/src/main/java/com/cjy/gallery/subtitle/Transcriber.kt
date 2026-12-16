@@ -353,20 +353,42 @@ object Transcriber {
                             onChunkDone?.invoke(doneMs, cues.toList())
                         }
                     } else {
+                        // Whisper: decode in 60s sub-slices with a
+                        // checkpoint after each. One 5-minute call
+                        // holds the whole slice in native memory and
+                        // writes no checkpoint until it returns — if
+                        // the process is killed mid-call (LMK under
+                        // memory pressure), every restart redoes the
+                        // same slice and progress pins at 30%.
                         val modelPath = ModelManager.modelFile(context, model).absolutePath
-                        val json = WhisperJni.transcribe(modelPath, slice, threads, "auto")
-                        val arr = JSONArray(json)
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val text = o.optString("text").trim()
-                            if (text.isEmpty()) continue
-                            cues.add(
-                                SubtitleCue(
-                                    offset + o.optLong("startMs"),
-                                    offset + o.optLong("endMs"),
-                                    text
+                        val subSamples = 60 * 16000
+                        var w = 0
+                        while (w < slice.size) {
+                            coroutineContext.ensureActive()
+                            val end = minOf(w + subSamples, slice.size)
+                            val sub = slice.copyOfRange(w, end)
+                            val subOffsetMs = offset + w * 1000L / 16000
+                            val json = WhisperJni.transcribe(modelPath, sub, threads, "auto")
+                            val arr = JSONArray(json)
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                val text = o.optString("text").trim()
+                                if (text.isEmpty()) continue
+                                cues.add(
+                                    SubtitleCue(
+                                        subOffsetMs + o.optLong("startMs"),
+                                        subOffsetMs + o.optLong("endMs"),
+                                        text
+                                    )
                                 )
+                            }
+                            w = end
+                            val doneMs = offset + w * 1000L / 16000
+                            onProgress(
+                                "识别字幕",
+                                0.3f + 0.7f * (doneMs.toFloat() / durationMs.coerceAtLeast(1))
                             )
+                            onChunkDone?.invoke(doneMs, cues.toList())
                         }
                     }
                     offset += chunkMs
