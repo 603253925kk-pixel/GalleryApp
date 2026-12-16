@@ -232,6 +232,15 @@ object SubtitleGenQueue {
             )
     }
 
+    /** User cancelled: drop from the queue WITHOUT marking done. */
+    internal fun markCancelled(context: Context, cacheKey: String) {
+        saveQueue(context, loadQueue(context).filter { it.cacheKey != cacheKey })
+        // Also drop any lingering state entry so the UI does not
+        // keep showing the cancelled item.
+        _state.value = _state.value.filter { it.item.cacheKey != cacheKey }
+        publish(context)
+    }
+
     internal fun markDone(context: Context, cacheKey: String) {
         // Keep the done entry visible briefly via state, drop from queue.
         saveQueue(context, loadQueue(context).filter { it.cacheKey != cacheKey })
@@ -315,7 +324,7 @@ class SubtitleGenWorker(
                 }
             if (SubtitleGenQueue.isCancelled(context, item.cacheKey)) {
                 SubtitleGenQueue.deleteCheckpoints(context, item.cacheKey)
-                SubtitleGenQueue.markDone(context, item.cacheKey)
+                SubtitleGenQueue.markCancelled(context, item.cacheKey)
                 continue
             }
             val outcome = runCatching { processItem(context, item) }
@@ -331,7 +340,7 @@ class SubtitleGenWorker(
                         // Returning retry() here would resurrect the
                         // very task the user just cancelled.
                         SubtitleGenQueue.deleteCheckpoints(context, item.cacheKey)
-                        SubtitleGenQueue.markDone(context, item.cacheKey)
+                        SubtitleGenQueue.markCancelled(context, item.cacheKey)
                         continue
                     }
                     // WorkManager cancelled us (app force-stop etc.):

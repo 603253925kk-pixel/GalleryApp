@@ -53,17 +53,20 @@ object AudioExtractor {
                 format.getLong(MediaFormat.KEY_DURATION)
             } else 0L
 
+            // Hardware codec instances are globally scarce: the try
+            // starts immediately after creation so configure/start/
+            // stream-open failures also release the codec.
             val codec = MediaCodec.createDecoderByType(mime)
+            var pcmOut: java.io.BufferedOutputStream? = null
+            var totalSamples16k = 0L
+            try {
             codec.configure(format, null, null, 0)
             codec.start()
 
-            val pcmOut = java.io.BufferedOutputStream(outFile.outputStream())
+            val out = java.io.BufferedOutputStream(outFile.outputStream())
+            pcmOut = out
             // WAV header placeholder (44 bytes), patched at the end
-            pcmOut.write(ByteArray(44))
-            var totalSamples16k = 0L
-            // Hardware codec instances are globally scarce: release on
-            // every path (cancel/exception included), not just success.
-            try {
+            out.write(ByteArray(44))
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
@@ -71,7 +74,6 @@ object AudioExtractor {
             // resampler state
             var resamplePos = 0.0
             val step = sampleRate.toDouble() / 16000.0
-            var lastSample = 0f
 
             while (!outputDone) {
                 coroutineContext.ensureActive()
@@ -118,9 +120,8 @@ object AudioExtractor {
                         // Linear resample to 16kHz into a primitive
                         // buffer (an ArrayList<Float> here boxed
                         // millions of Float objects per video and
-                        // churned GC). resamplePos may be negative
-                        // when the previous buffer ended mid-step:
-                        // interpolate from lastSample for continuity.
+                        // churned GC). resamplePos carries the
+                        // fractional remainder into the next buffer.
                         val outCount = ((mono.size - resamplePos) / step).toInt() + 1
                         val resampled = FloatArray(outCount.coerceAtLeast(0))
                         var pos = resamplePos
@@ -128,17 +129,12 @@ object AudioExtractor {
                         while (pos < mono.size && outIdx2 < resampled.size) {
                             val i = pos.toInt()
                             val frac = (pos - i).toFloat()
-                            val cur = if (i < 0) lastSample else mono[i]
-                            val next = when {
-                                i < 0 -> mono[0]
-                                i + 1 < mono.size -> mono[i + 1]
-                                else -> cur
-                            }
+                            val cur = mono[i]
+                            val next = if (i + 1 < mono.size) mono[i + 1] else cur
                             resampled[outIdx2++] = cur + (next - cur) * frac
                             pos += step
                         }
                         resamplePos = pos - mono.size
-                        if (mono.isNotEmpty()) lastSample = mono[mono.size - 1]
                         // write PCM16
                         val bytes = ByteArray(outIdx2 * 2)
                         for (idx in 0 until outIdx2) {
@@ -146,7 +142,7 @@ object AudioExtractor {
                             bytes[idx * 2] = (s and 0xFF).toByte()
                             bytes[idx * 2 + 1] = ((s shr 8) and 0xFF).toByte()
                         }
-                        pcmOut.write(bytes)
+                        out.write(bytes)
                         totalSamples16k += outIdx2
                         if (durationUs > 0) {
                             onProgress(
@@ -161,9 +157,8 @@ object AudioExtractor {
             } finally {
                 runCatching { codec.stop() }
                 runCatching { codec.release() }
-                runCatching { pcmOut.flush() }
-                runCatching { pcmOut.close() }
-                runCatching { extractor.release() }
+                runCatching { pcmOut?.flush() }
+                runCatching { pcmOut?.close() }
             }
 
             // patch WAV header
@@ -188,7 +183,7 @@ object AudioExtractor {
             outFile.delete()
             null
         } finally {
-            extractor.release()
+            runCatching { extractor.release() }
         }
     }
 

@@ -355,23 +355,38 @@ object Transcriber {
                                     windowStartMs
                                 )
                                 for (cue in fresh) {
-                                    val dup = cues.any {
+                                    // Overlap dedupe: a sentence cut
+                                    // at the boundary appears as a
+                                    // prefix in one window and whole
+                                    // in the next — keep the longer.
+                                    val idx = cues.indexOfFirst {
                                         kotlin.math.abs(it.startMs - cue.startMs) < 800 &&
-                                            it.text == cue.text
+                                            (it.text == cue.text ||
+                                                cue.text.startsWith(it.text) ||
+                                                it.text.startsWith(cue.text))
                                     }
-                                    if (!dup) cues.add(cue)
+                                    if (idx < 0) {
+                                        cues.add(cue)
+                                    } else if (cue.text.length > cues[idx].text.length) {
+                                        cues[idx] = cue
+                                    }
                                 }
                             } finally {
                                 runCatching { stream.release() }
                             }
                         } else {
                             if (lockedLang == null) {
-                                lockedLang = runCatching {
+                                // Lock only on a real detection: an
+                                // intro-music first window must not
+                                // pin the whole video to per-slice
+                                // auto-detection.
+                                val detected = runCatching {
                                     WhisperJni.detectLanguage(whisperPath, window, threads)
-                                }.getOrDefault("").ifEmpty { "auto" }
+                                }.getOrDefault("")
+                                if (detected.isNotEmpty()) lockedLang = detected
                             }
                             val json = WhisperJni.transcribe(
-                                whisperPath, window, threads, lockedLang!!
+                                whisperPath, window, threads, lockedLang ?: "auto"
                             )
                             val arr = JSONArray(json)
                             for (i in 0 until arr.length()) {
@@ -399,14 +414,19 @@ object Transcriber {
                 // Clamp cue ends so timestamps never overlap or run
                 // past the media (SenseVoice pads ends by 0.5s).
                 cues.sortBy { it.startMs }
+                val clamped = mutableListOf<SubtitleCue>()
                 for (i in cues.indices) {
                     val nextStart = cues.getOrNull(i + 1)?.startMs ?: durationMs
                     val c = cues[i]
                     val maxEnd = minOf(nextStart, durationMs)
-                    if (c.endMs > maxEnd) {
-                        cues[i] = c.copy(endMs = maxOf(c.startMs + 200, maxEnd))
-                    }
+                    val newEnd = minOf(c.endMs, maxEnd)
+                    // A cue fully shadowed by the next start has no
+                    // displayable interval; drop it instead of
+                    // forcing an overlapping end time.
+                    if (newEnd > c.startMs) clamped.add(c.copy(endMs = newEnd))
                 }
+                cues.clear()
+                cues.addAll(clamped)
                 // M9: atomic cache write (tmp + fsync + rename) so a
                 // process death mid-write cannot create a corrupt cache.
                 runCatching { writeCacheAtomic(cache, SubtitleParser.cuesToJson(cues)) }
