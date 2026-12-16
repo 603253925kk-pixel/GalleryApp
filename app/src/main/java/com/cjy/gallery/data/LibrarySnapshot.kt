@@ -54,6 +54,10 @@ object LibrarySnapshot {
         buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                // Scanned files deleted outside the app must not
+                // resurrect as broken tiles from the snapshot.
+                val path = if (o.isNull("path")) null else o.optString("path")
+                if (path != null && !File(path).exists()) continue
                 add(
                     MediaItem(
                         id = o.optLong("id"),
@@ -92,9 +96,14 @@ object LibrarySnapshot {
      * walk is less than 6h old.
      */
     fun fingerprint(items: List<MediaItem>): String {
-        val maxAdded = items.maxOfOrNull { it.dateAddedSec } ?: 0L
-        val totalSize = items.sumOf { it.sizeBytes }
-        return "${items.size}|$maxAdded|$totalSize"
+        // MediaStore items only: the walk fingerprint is stored with
+        // scanned items merged in, but compared at launch against a
+        // MediaStore-only list — counting scanned items made the
+        // fingerprint mismatch every launch and re-ran the full walk.
+        val mediaStore = items.filter { it.id >= 0 }
+        val maxAdded = mediaStore.maxOfOrNull { it.dateAddedSec } ?: 0L
+        val totalSize = mediaStore.sumOf { it.sizeBytes }
+        return "${mediaStore.size}|$maxAdded|$totalSize"
     }
 
     fun shouldWalk(context: Context, items: List<MediaItem>): Boolean {

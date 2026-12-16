@@ -392,14 +392,29 @@ fun GalleryApp(intentTick: Int = 0) {
         try {
             MediaRepository.loadMediaResult(context, trashedOnly = false)
                 .onSuccess { loaded ->
-                    items = loaded
+                    // Keep scanned-only items (files MediaStore does
+                    // not know) across reloads: replacing the list
+                    // wholesale made them vanish on every reopen and
+                    // forced a full rescan to bring them back.
+                    val loadedPaths = loaded.mapNotNull { it.filePath }.toHashSet()
+                    val loadedIds = loaded.mapTo(HashSet()) { it.id }
+                    val scannedOnly = items.filter { item ->
+                        val scanned = item.id < 0 ||
+                            (item.filePath != null && item.filePath !in loadedPaths)
+                        scanned && item.id !in loadedIds &&
+                            (item.filePath == null || java.io.File(item.filePath).exists())
+                    }
+                    val merged = if (scannedOnly.isEmpty()) loaded
+                    else (loaded + scannedOnly)
+                        .sortedByDescending { it.displayDateMs }
+                    items = merged
                     loadError = null
                     // Persist for instant next cold start.
                     scope.launch(Dispatchers.IO) {
-                        com.cjy.gallery.data.LibrarySnapshot.save(context, loaded)
+                        com.cjy.gallery.data.LibrarySnapshot.save(context, merged)
                     }
                     // H9: prune selection to ids that still exist.
-                    val ids = loaded.mapTo(HashSet()) { it.id }
+                    val ids = merged.mapTo(HashSet()) { it.id }
                     selection = selection intersect ids
                 }
                 .onFailure { loadError = it.message ?: "加载失败" }
@@ -625,6 +640,11 @@ fun GalleryApp(intentTick: Int = 0) {
                 }
                 absorb(emptyList(), fromSaf = false, force = true)
                 com.cjy.gallery.data.LibrarySnapshot.markWalked(context, items)
+                // Persist the merged library (incl. scanned items) so
+                // the next cold start shows them immediately.
+                withContext(Dispatchers.IO) {
+                    com.cjy.gallery.data.LibrarySnapshot.save(context, items)
+                }
                 // Warm duplicate/cleanup results in the background.
                 com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
                 // Scan report: per-source counts + skipped reasons so
