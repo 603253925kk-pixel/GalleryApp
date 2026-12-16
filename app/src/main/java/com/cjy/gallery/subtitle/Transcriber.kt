@@ -317,19 +317,40 @@ object Transcriber {
                         0.3f + 0.7f * (offset.toFloat() / durationMs.coerceAtLeast(1))
                     )
                     if (model.isSherpa) {
+                        // SenseVoice is a short-utterance model: feeding it
+                        // minutes of audio at once blows up native memory
+                        // and gets the process killed, which restarts the
+                        // worker into the same chunk forever (progress
+                        // stuck at 30%). Decode in 25s windows instead.
                         val recognizer = senseRecognizer!!
-                        val stream = recognizer.createStream()
-                        try {
-                            stream.acceptWaveform(slice, 16000)
-                            recognizer.decode(stream)
-                            val result = recognizer.getResult(stream)
-                            cues.addAll(
-                                senseVoiceToCues(
-                                    result.text, result.tokens, result.timestamps, offset
+                        val windowSamples = 25 * 16000
+                        var w = 0
+                        while (w < slice.size) {
+                            coroutineContext.ensureActive()
+                            val end = minOf(w + windowSamples, slice.size)
+                            val window = slice.copyOfRange(w, end)
+                            val windowOffsetMs = offset + w * 1000L / 16000
+                            val stream = recognizer.createStream()
+                            try {
+                                stream.acceptWaveform(window, 16000)
+                                recognizer.decode(stream)
+                                val result = recognizer.getResult(stream)
+                                cues.addAll(
+                                    senseVoiceToCues(
+                                        result.text, result.tokens, result.timestamps,
+                                        windowOffsetMs
+                                    )
                                 )
+                            } finally {
+                                runCatching { stream.release() }
+                            }
+                            w = end
+                            val doneMs = offset + w * 1000L / 16000
+                            onProgress(
+                                "识别字幕",
+                                0.3f + 0.7f * (doneMs.toFloat() / durationMs.coerceAtLeast(1))
                             )
-                        } finally {
-                            runCatching { stream.release() }
+                            onChunkDone?.invoke(doneMs, cues.toList())
                         }
                     } else {
                         val modelPath = ModelManager.modelFile(context, model).absolutePath
