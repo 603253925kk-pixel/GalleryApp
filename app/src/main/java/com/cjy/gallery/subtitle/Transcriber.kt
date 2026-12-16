@@ -292,6 +292,14 @@ object Transcriber {
                 val durationMs = AudioExtractor.wavDurationMs(wavFile)
                 val cues = initialCues.toMutableList()
                 var offset = resumeFromMs.coerceIn(0L, durationMs)
+                // Announce the recognition stage and the resume
+                // baseline before the first (slow) window decode:
+                // without this the UI sits on the extraction stage
+                // at a stale fraction for the whole first window.
+                onProgress(
+                    "识别字幕",
+                    0.3f + 0.7f * (offset.toFloat() / durationMs.coerceAtLeast(1))
+                )
                 // 6 threads on the 8-core target: Whisper turbo is
                 // encoder-bound and generation speed is the user's
                 // top complaint; 2 cores remain for UI/system.
@@ -359,11 +367,21 @@ object Transcriber {
                                     // at the boundary appears as a
                                     // prefix in one window and whole
                                     // in the next — keep the longer.
-                                    val idx = cues.indexOfFirst {
-                                        kotlin.math.abs(it.startMs - cue.startMs) < 800 &&
-                                            (it.text == cue.text ||
-                                                cue.text.startsWith(it.text) ||
-                                                it.text.startsWith(cue.text))
+                                    // Overlap can only involve the
+                                    // last few cues; scanning the
+                                    // whole list per cue is O(N^2)
+                                    // on long videos.
+                                    var idx = -1
+                                    for (j in cues.size - 1 downTo maxOf(0, cues.size - 12)) {
+                                        val prev = cues[j]
+                                        if (kotlin.math.abs(prev.startMs - cue.startMs) < 800 &&
+                                            (prev.text == cue.text ||
+                                                cue.text.startsWith(prev.text) ||
+                                                prev.text.startsWith(cue.text))
+                                        ) {
+                                            idx = j
+                                            break
+                                        }
                                     }
                                     if (idx < 0) {
                                         cues.add(cue)

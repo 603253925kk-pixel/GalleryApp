@@ -73,6 +73,10 @@ object AudioExtractor {
             var outputDone = false
             // resampler state
             var resamplePos = 0.0
+            var shortsBuf = ShortArray(0)
+            var monoBuf = FloatArray(0)
+            var resampledBuf = FloatArray(0)
+            var bytesBuf = ByteArray(0)
             val step = sampleRate.toDouble() / 16000.0
 
             while (!outputDone) {
@@ -105,11 +109,19 @@ object AudioExtractor {
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
                         outBuf.order(ByteOrder.LITTLE_ENDIAN)
-                        val shorts = ShortArray(info.size / 2)
-                        outBuf.asShortBuffer().get(shorts)
+                        // Reused scratch buffers (grown on demand):
+                        // allocating four arrays per codec frame
+                        // churns GC thousands of times per video.
+                        val shortCount = info.size / 2
+                        if (shortsBuf.size < shortCount) {
+                            shortsBuf = ShortArray(shortCount)
+                        }
+                        val shorts = shortsBuf
+                        outBuf.asShortBuffer().get(shorts, 0, shortCount)
                         // downmix to mono float
-                        val frames = shorts.size / channels
-                        val mono = FloatArray(frames)
+                        val frames = shortCount / channels
+                        if (monoBuf.size < frames) monoBuf = FloatArray(frames)
+                        val mono = monoBuf
                         for (f in 0 until frames) {
                             var sum = 0f
                             for (ch in 0 until channels) {
@@ -122,27 +134,33 @@ object AudioExtractor {
                         // millions of Float objects per video and
                         // churned GC). resamplePos carries the
                         // fractional remainder into the next buffer.
-                        val outCount = ((mono.size - resamplePos) / step).toInt() + 1
-                        val resampled = FloatArray(outCount.coerceAtLeast(0))
+                        val outCount = ((frames - resamplePos) / step).toInt() + 1
+                        if (resampledBuf.size < outCount) {
+                            resampledBuf = FloatArray(outCount.coerceAtLeast(0))
+                        }
+                        val resampled = resampledBuf
                         var pos = resamplePos
                         var outIdx2 = 0
-                        while (pos < mono.size && outIdx2 < resampled.size) {
+                        while (pos < frames && outIdx2 < resampled.size) {
                             val i = pos.toInt()
                             val frac = (pos - i).toFloat()
                             val cur = mono[i]
-                            val next = if (i + 1 < mono.size) mono[i + 1] else cur
+                            val next = if (i + 1 < frames) mono[i + 1] else cur
                             resampled[outIdx2++] = cur + (next - cur) * frac
                             pos += step
                         }
-                        resamplePos = pos - mono.size
+                        resamplePos = pos - frames
                         // write PCM16
-                        val bytes = ByteArray(outIdx2 * 2)
+                        if (bytesBuf.size < outIdx2 * 2) {
+                            bytesBuf = ByteArray(outIdx2 * 2)
+                        }
+                        val bytes = bytesBuf
                         for (idx in 0 until outIdx2) {
                             val s = (resampled[idx].coerceIn(-1f, 1f) * 32767).toInt()
                             bytes[idx * 2] = (s and 0xFF).toByte()
                             bytes[idx * 2 + 1] = ((s shr 8) and 0xFF).toByte()
                         }
-                        out.write(bytes)
+                        out.write(bytes, 0, outIdx2 * 2)
                         totalSamples16k += outIdx2
                         if (durationUs > 0) {
                             onProgress(

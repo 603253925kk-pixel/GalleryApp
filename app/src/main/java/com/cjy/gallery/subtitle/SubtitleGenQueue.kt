@@ -74,9 +74,14 @@ object SubtitleGenQueue {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    @Volatile
+    private var memoryQueue: List<GenItem>? = null
+
     @Synchronized
     fun loadQueue(context: Context): List<GenItem> {
-        val raw = prefs(context).getString(KEY_QUEUE, null) ?: return emptyList()
+        memoryQueue?.let { return it }
+        val raw = prefs(context).getString(KEY_QUEUE, null)
+            ?: return emptyList<GenItem>().also { memoryQueue = it }
         return runCatching {
             val arr = JSONArray(raw)
             buildList {
@@ -94,7 +99,7 @@ object SubtitleGenQueue {
                     )
                 }
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()).also { memoryQueue = it }
     }
 
     @Synchronized
@@ -112,6 +117,7 @@ object SubtitleGenQueue {
             )
         }
         prefs(context).edit().putString(KEY_QUEUE, arr.toString()).apply()
+        memoryQueue = queue.toList()
     }
 
     fun isPaused(context: Context): Boolean =
@@ -129,15 +135,41 @@ object SubtitleGenQueue {
     fun isCancelled(context: Context, cacheKey: String): Boolean =
         cacheKey in cancelledKeys(context)
 
-    /** Enqueue (deduped by cacheKey+model+translate). Returns false if already queued. */
+    /**
+     * Enqueue, deduped strictly by cacheKey: one video may hold
+     * only one queue slot. Two same-key items (e.g. re-generated
+     * with another model) made the player read the queued twin
+     * forever ("0% 排队中") while the worker decoded the other.
+     * A same-key request replaces the queued item's settings
+     * (model change drops checkpoints); an actively decoding
+     * item rejects the request. Returns false if already active.
+     */
     @Synchronized
     fun enqueue(context: Context, item: GenItem): Boolean {
         val queue = loadQueue(context).toMutableList()
-        val dup = queue.any {
-            it.cacheKey == item.cacheKey && it.modelId == item.modelId &&
-                it.translate == item.translate
+        val activeKey = _state.value.firstOrNull { it.active }?.item?.cacheKey
+        if (activeKey == item.cacheKey) return false
+        val existingIdx = queue.indexOfFirst { it.cacheKey == item.cacheKey }
+        if (existingIdx >= 0) {
+            val old = queue[existingIdx]
+            if (old.modelId == item.modelId && old.translate == item.translate) {
+                return false
+            }
+            if (old.modelId != item.modelId) deleteCheckpoints(context, item.cacheKey)
+            queue[existingIdx] = item
+            saveQueue(context, queue)
+            publish(context)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                WORK_NAME, ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<SubtitleGenWorker>()
+                    .setBackoffCriteria(
+                        androidx.work.BackoffPolicy.LINEAR, 10,
+                        java.util.concurrent.TimeUnit.SECONDS
+                    )
+                    .build()
+            )
+            return true
         }
-        if (dup) return false
         // Clear any stale cancel flag for this key.
         val cancelled = cancelledKeys(context)
         if (cancelled.remove(item.cacheKey)) {
@@ -277,6 +309,18 @@ object SubtitleGenQueue {
     fun partialCheckpoint(context: Context, cacheKey: String): File =
         File(checkpointDir(context), "${hash(cacheKey)}.partial.json")
 
+    /** Overall fraction implied by a partial checkpoint (0.3..0.95). */
+    fun resumeFraction(context: Context, item: GenItem): Float {
+        val partial = partialCheckpoint(context, item.cacheKey)
+        if (!partial.exists() || item.durationMs <= 0) return 0f
+        val offsetMs = runCatching {
+            org.json.JSONObject(partial.readText()).optLong("offsetMs", 0L)
+        }.getOrDefault(0L)
+        if (offsetMs <= 0) return 0f
+        return (0.3f + 0.7f * (offsetMs.toFloat() / item.durationMs))
+            .coerceIn(0.3f, 0.95f)
+    }
+
     fun deleteCheckpoints(context: Context, cacheKey: String) {
         runCatching { wavCheckpoint(context, cacheKey).delete() }
         runCatching { partialCheckpoint(context, cacheKey).delete() }
@@ -310,6 +354,31 @@ class SubtitleGenWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
+    override fun onStopped() {
+        // The system stopped us mid-run (FGS timeout / MARs): the
+        // retry backoff grows with runAttemptCount (LINEAR 10s x
+        // attempts), so repeated stops stretched the wait to
+        // ~18 minutes of pure idle. Enqueue a FRESH request
+        // (attempt counter reset) so the checkpoint resumes in
+        // seconds instead of riding the backoff ladder.
+        val context = applicationContext
+        if (SubtitleGenQueue.loadQueue(context).isNotEmpty()) {
+            runCatching {
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    SubtitleGenQueue.WORK_NAME,
+                    ExistingWorkPolicy.REPLACE,
+                    OneTimeWorkRequestBuilder<SubtitleGenWorker>()
+                        .setBackoffCriteria(
+                            androidx.work.BackoffPolicy.LINEAR, 10,
+                            java.util.concurrent.TimeUnit.SECONDS
+                        )
+                        .build()
+                )
+            }
+        }
+        super.onStopped()
+    }
+
     override suspend fun doWork(): Result {
         val context = applicationContext
         // Subtitle decode needs the CPU and memory headroom:
@@ -335,6 +404,16 @@ class SubtitleGenWorker(
                 SubtitleGenQueue.markCancelled(context, item.cacheKey)
                 continue
             }
+            // Announce activity before any slow startup work
+            // (model/storage checks, checkpoint reads): a stray
+            // bookkeeping publish in this gap used to wash the
+            // item back to 排队中 0% while decoding was imminent.
+            SubtitleGenQueue.publish(
+                context,
+                activeKey = item.cacheKey,
+                stage = "正在准备",
+                fraction = SubtitleGenQueue.resumeFraction(context, item)
+            )
             val outcome = runCatching { processItem(context, item) }
             when {
                 outcome.isSuccess -> {
@@ -352,7 +431,25 @@ class SubtitleGenWorker(
                         continue
                     }
                     // WorkManager cancelled us (app force-stop etc.):
-                    // keep checkpoints, retry later.
+                    // keep checkpoints, retry later. After several
+                    // attempts the LINEAR backoff (10s x attempts)
+                    // idles for minutes, so hand off to a fresh
+                    // request with a reset counter instead.
+                    if (runAttemptCount >= 4) {
+                        runCatching {
+                            WorkManager.getInstance(context).enqueueUniqueWork(
+                                SubtitleGenQueue.WORK_NAME,
+                                ExistingWorkPolicy.REPLACE,
+                                OneTimeWorkRequestBuilder<SubtitleGenWorker>()
+                                    .setBackoffCriteria(
+                                        androidx.work.BackoffPolicy.LINEAR, 10,
+                                        java.util.concurrent.TimeUnit.SECONDS
+                                    )
+                                    .build()
+                            )
+                        }
+                        return Result.success()
+                    }
                     return Result.retry()
                 }
                 else -> {
@@ -381,9 +478,17 @@ class SubtitleGenWorker(
 
         lastNotifiedPct = -1
         lastNotifiedStage = ""
-        updateProgress(context, item, "提取音频", 0f)
-
         val wavFile = SubtitleGenQueue.wavCheckpoint(context, item.cacheKey)
+        if (wavFile.exists() && wavFile.length() > 44) {
+            // Resume: announce the real position instead of
+            // flashing back to 提取音频 0%.
+            updateProgress(
+                context, item, "识别字幕",
+                SubtitleGenQueue.resumeFraction(context, item)
+            )
+        } else {
+            updateProgress(context, item, "提取音频", 0f)
+        }
         val partialFile = SubtitleGenQueue.partialCheckpoint(context, item.cacheKey)
         var resumeFromMs = 0L
         var initialCues: List<SubtitleCue> = emptyList()
@@ -623,7 +728,14 @@ class SubtitleGenWorker(
     ): ForegroundInfo {
         val notification = buildNotification(context, item, stage, fraction)
         return if (Build.VERSION.SDK_INT >= 34) {
-            ForegroundInfo(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            ForegroundInfo(
+                NOTIF_ID, notification,
+                if (android.os.Build.VERSION.SDK_INT >= 35) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                }
+            )
         } else {
             ForegroundInfo(NOTIF_ID, notification)
         }

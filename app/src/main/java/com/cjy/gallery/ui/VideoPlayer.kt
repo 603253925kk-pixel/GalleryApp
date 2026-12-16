@@ -421,7 +421,8 @@ fun VideoPlayer(
     var showGenSheet by remember(uri) { mutableStateOf(false) }
     val genQueue by com.cjy.gallery.subtitle.SubtitleGenQueue.state
         .collectAsState()
-    val genState = genQueue.firstOrNull { it.item.cacheKey == cacheKey }
+    val genState = genQueue.firstOrNull { it.item.cacheKey == cacheKey && it.active }
+        ?: genQueue.firstOrNull { it.item.cacheKey == cacheKey }
     var genAttached by remember(uri) { mutableStateOf(false) }
     var showTrackMenu by remember(uri) { mutableStateOf(false) }
     var subtitleError by remember(uri) { mutableStateOf<String?>(null) }
