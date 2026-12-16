@@ -646,31 +646,98 @@ object MediaRepository {
     // above (build-44). Its API<30 branch permanently deleted —
     // removed so no trash path can ever degrade into a delete.
 
-    fun favoriteRequest(context: Context, uris: List<Uri>, favorite: Boolean): PendingIntent? {
-        val rows = sanitizeRequestUris(context, uris)
-        if (rows.isEmpty()) return null
-        val canonical = rows.map { it.uri }
+    // Verified favorite engine (mirrors the trash engine): the old
+    // createFavoriteRequest-only path could set a favorite but never
+    // clear it — approval granted access and the write was never
+    // retried (same failure family as build-44 trash).
+    data class PendingFavorite(
+        val requestId: Long,
+        val uris: List<Uri>,
+        val favorite: Boolean
+    )
+
+    private val favoriteSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    @Volatile
+    var pendingFavorite: PendingFavorite? = null
+        private set
+
+    fun clearPendingFavorite(requestId: Long) {
+        if (pendingFavorite?.requestId == requestId) pendingFavorite = null
+    }
+
+    private fun queryIsFavorite(context: Context, uri: Uri): Boolean? {
+        val cursor = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Files.FileColumns.IS_FAVORITE),
+                null, null, null
+            )
+        }.getOrNull() ?: return null
+        return cursor.use { c ->
+            if (!c.moveToFirst()) null else c.getInt(0) == 1
+        }
+    }
+
+    /** Returns a consent intent when approval is needed, else null. */
+    private fun applyFavorite(
+        context: Context,
+        uris: List<Uri>,
+        favorite: Boolean
+    ): PendingIntent? {
+        val values = ContentValues().apply {
+            put(MediaStore.Files.FileColumns.IS_FAVORITE, if (favorite) 1 else 0)
+        }
+        var consent: PendingIntent? = null
+        val deferred = mutableListOf<Uri>()
+        uris.forEach { uri ->
+            try {
+                context.contentResolver.update(uri, values, null, null)
+                if (queryIsFavorite(context, uri) != favorite) deferred += uri
+            } catch (e: Exception) {
+                val intent = recoverableIntent(e)
+                if (intent != null) {
+                    if (consent == null) consent = intent
+                    deferred += uri
+                } else {
+                    android.util.Log.w("MediaRepository", "favorite update failed", e)
+                    deferred += uri
+                }
+            }
+        }
+        if (deferred.isEmpty()) return null
+        if (consent != null) {
+            pendingFavorite = PendingFavorite(
+                favoriteSeq.incrementAndGet(), deferred, favorite
+            )
+            return consent
+        }
+        // Direct write failed without a consent path: fall back to the
+        // system request (applies the change itself on approval).
         if (Build.VERSION.SDK_INT >= 30) {
             runCatching {
                 return MediaStore.createFavoriteRequest(
-                    context.contentResolver, canonical, favorite
+                    context.contentResolver, deferred, favorite
                 )
             }.onFailure {
                 android.util.Log.w("MediaRepository", "createFavoriteRequest failed", it)
             }
         }
-        val values = ContentValues().apply {
-            put(MediaStore.Files.FileColumns.IS_FAVORITE, if (favorite) 1 else 0)
-        }
-        var consent: PendingIntent? = null
-        canonical.forEach { uri ->
-            try {
-                context.contentResolver.update(uri, values, null, null)
-            } catch (e: Exception) {
-                if (consent == null) consent = recoverableIntent(e)
-            }
-        }
-        return consent
+        return null
+    }
+
+    fun favoriteRequest(context: Context, uris: List<Uri>, favorite: Boolean): PendingIntent? {
+        val rows = sanitizeRequestUris(context, uris)
+        if (rows.isEmpty()) return null
+        return applyFavorite(context, rows.map { it.uri }, favorite)
+    }
+
+    /** Retry only if [requestId] is the staged favorite's id (consent approved). */
+    fun retryPendingFavorite(context: Context, requestId: Long) {
+        val pending = pendingFavorite
+        if (pending == null || pending.requestId != requestId) return
+        pendingFavorite = null
+        applyFavorite(context, pending.uris, pending.favorite)
     }
 
     fun deleteRequest(context: Context, uris: List<Uri>): PendingIntent? {

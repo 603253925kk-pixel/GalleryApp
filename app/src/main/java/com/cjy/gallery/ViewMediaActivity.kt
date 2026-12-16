@@ -134,6 +134,7 @@ private fun ExternalViewerHost(
     var consentRenameId by remember { mutableLongStateOf(-1L) }
     var consentTrashId by remember { mutableLongStateOf(-1L) }
     var consentDeleteId by remember { mutableLongStateOf(-1L) }
+    var consentFavoriteId by remember { mutableLongStateOf(-1L) }
     var chainedConsent by remember { mutableStateOf<android.app.PendingIntent?>(null) }
 
     val consentLauncher = rememberLauncherForActivityResult(
@@ -143,10 +144,12 @@ private fun ExternalViewerHost(
         val renameId = consentRenameId
         val trashId = consentTrashId
         val deleteId = consentDeleteId
+        val favoriteId = consentFavoriteId
         consentMoveId = -1L
         consentRenameId = -1L
         consentTrashId = -1L
         consentDeleteId = -1L
+        consentFavoriteId = -1L
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
                 if (moveId >= 0) MediaRepository.retryPendingMove(context, moveId)
@@ -175,6 +178,7 @@ private fun ExternalViewerHost(
                         ).show()
                     }
                 }
+                if (favoriteId >= 0) MediaRepository.retryPendingFavorite(context, favoriteId)
                 afterConsent?.invoke()
                 afterConsent = null
                 afterConsentCancelled = null
@@ -184,6 +188,7 @@ private fun ExternalViewerHost(
             if (renameId >= 0) MediaOps.clearPendingRename(renameId)
             if (trashId >= 0) MediaRepository.clearPendingTrash(trashId)
             if (deleteId >= 0) MediaRepository.clearPendingDelete(deleteId)
+            if (favoriteId >= 0) MediaRepository.clearPendingFavorite(favoriteId)
             afterConsentCancelled?.invoke()
             afterConsent = null
             afterConsentCancelled = null
@@ -204,6 +209,7 @@ private fun ExternalViewerHost(
             consentRenameId = MediaOps.pendingRename?.requestId ?: -1L
             consentTrashId = MediaRepository.pendingTrash?.requestId ?: -1L
             consentDeleteId = MediaRepository.pendingDelete?.requestId ?: -1L
+            consentFavoriteId = MediaRepository.pendingFavorite?.requestId ?: -1L
             consentLauncher.launch(
                 IntentSenderRequest.Builder(pending.intentSender).build()
             )
@@ -241,8 +247,8 @@ private fun ExternalViewerHost(
             GalleryPrefs.customAlbums(context).map { it.name to it.relativePath }
     }
 
-    val item = remember(uri, type) {
-        uri?.let { externalViewItem(context, it, type) }
+    var item by remember(uri, type) {
+        mutableStateOf(uri?.let { externalViewItem(context, it, type) })
     }
 
     MaterialTheme(colorScheme = colorScheme) {
@@ -272,10 +278,14 @@ private fun ExternalViewerHost(
                             onTrash = { trashWithFeedback(listOf(it), true) },
                             onRestore = { trashWithFeedback(listOf(it), false) },
                             onFavorite = {
+                                val target = !it.isFavorite
                                 launchConsent(
                                     MediaRepository.favoriteRequest(
-                                        context, listOf(it.uri), !it.isFavorite
-                                    )
+                                        context, listOf(it.uri), target
+                                    ),
+                                    after = {
+                                        item = item?.copy(isFavorite = target)
+                                    }
                                 )
                             },
                             onMove = { moved, path ->

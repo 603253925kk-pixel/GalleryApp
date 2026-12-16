@@ -34,6 +34,9 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -124,6 +127,12 @@ fun OrganizeMode(
     // Build-40: tap the card (or its expand icon) to open the full
     // viewer/player for the current item.
     onOpenItem: (MediaItem) -> Unit = {},
+    // Delete an album from the move picker: photos move to Pictures/
+    // root and the album entry is removed (same semantics as the
+    // album menu's 删除相册（照片保留）).
+    onDeleteAlbum: (path: String, name: String) -> Unit = { _, _ -> },
+    // Clear saved organize progress so every item is queued again.
+    onResetProgress: () -> Unit = {},
     // Inner screen: card in the center, album target rail on the right
     // (tap a target or drag the card onto it to move).
     expanded: Boolean = false
@@ -158,6 +167,15 @@ fun OrganizeMode(
     fun advance(action: OrganizeAction, toPath: String = "") {
         val item = current ?: return
         lastAction = LastAction(item, action, fromPath = item.relativePath, toPath = toPath)
+        // Persist progress: every reviewed card (keep included) is
+        // marked organized so the next session starts from unreviewed
+        // items instead of making the user re-swipe everything.
+        com.cjy.gallery.data.GalleryPrefs.markOrganized(
+            context,
+            com.cjy.gallery.data.GalleryPrefs.organizeKey(
+                item.id, item.sizeBytes, item.dateAddedSec
+            )
+        )
         when (action) {
             OrganizeAction.KEEP -> {}
             OrganizeAction.TRASH -> onTrash(item)
@@ -185,9 +203,39 @@ fun OrganizeMode(
                 color = Color.White,
                 fontSize = 15.sp
             )
+            var showResetConfirm by remember { mutableStateOf(false) }
+            IconButton(onClick = { showResetConfirm = true }) {
+                Icon(
+                    Icons.Filled.RestartAlt,
+                    contentDescription = "重置整理进度",
+                    tint = Color.White
+                )
+            }
+            if (showResetConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showResetConfirm = false },
+                    title = { Text("重置整理进度？") },
+                    text = { Text("已整理过的照片会重新出现在整理队列里，照片本身不受影响。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            showResetConfirm = false
+                            onResetProgress()
+                        }) { Text("重置") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showResetConfirm = false }) { Text("取消") }
+                    }
+                )
+            }
             IconButton(
                 onClick = {
                     val la = lastAction ?: return@IconButton
+                    com.cjy.gallery.data.GalleryPrefs.unmarkOrganized(
+                        context,
+                        com.cjy.gallery.data.GalleryPrefs.organizeKey(
+                            la.item.id, la.item.sizeBytes, la.item.dateAddedSec
+                        )
+                    )
                     onUndo(la)
                     lastAction = null
                     if (index > 0) index--
@@ -213,6 +261,10 @@ fun OrganizeMode(
                     Text("整理完了 🎉", color = Color.White, fontSize = 22.sp)
                     Spacer(Modifier.height(12.dp))
                     Button(onClick = onExit) { Text("返回相册") }
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = onResetProgress) {
+                        Text("重置进度，重新整理全部")
+                    }
                 }
             }
             return@Column
@@ -358,6 +410,7 @@ fun OrganizeMode(
                         ).show()
                         advance(OrganizeAction.MOVE, toPath = path)
                     },
+                    onDeleteAlbum = onDeleteAlbum,
                     currentId = current.id
                 )
             }
@@ -418,7 +471,8 @@ fun OrganizeMode(
                     context, "移动到「$albumName」", android.widget.Toast.LENGTH_SHORT
                 ).show()
                 advance(OrganizeAction.MOVE, toPath = path)
-            }
+            },
+            onDeleteAlbum = onDeleteAlbum
         )
     }
 }
@@ -436,9 +490,17 @@ private fun OrganizeAlbumRail(
     currentId: Long,
     onPick: (String, String) -> Unit,
     onNewAlbum: () -> Unit,
-    onDropCurrent: (String, String) -> Unit
+    onDropCurrent: (String, String) -> Unit,
+    onDeleteAlbum: (String, String) -> Unit = { _, _ -> }
 ) {
     var dropHighlight by remember { mutableStateOf<String?>(null) }
+    var query by remember { mutableStateOf("") }
+    var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val visible = remember(albumPaths, query) {
+        val q = query.trim()
+        if (q.isEmpty()) albumPaths
+        else albumPaths.filter { it.first.contains(q, ignoreCase = true) }
+    }
     Column(
         Modifier.width(260.dp).fillMaxHeight()
             .background(Color(0xFF101014))
@@ -455,8 +517,34 @@ private fun OrganizeAlbumRail(
             modifier = Modifier.padding(horizontal = 14.dp)
         )
         Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("搜索相册", color = Color.Gray, fontSize = 13.sp) },
+            leadingIcon = {
+                Icon(Icons.Filled.Search, contentDescription = "搜索相册", tint = Color.Gray, modifier = Modifier.size(18.dp))
+            },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }) {
+                        Icon(Icons.Filled.Close, contentDescription = "清空搜索", tint = Color.Gray, modifier = Modifier.size(18.dp))
+                    }
+                }
+            },
+            singleLine = true,
+            textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 14.sp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        if (visible.isEmpty()) {
+            Text(
+                "没有匹配的相册",
+                color = Color.Gray, fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+            )
+        }
         LazyColumn(Modifier.weight(1f)) {
-            items(albumPaths, key = { it.second }) { (name, path) ->
+            items(visible, key = { it.second }) { (name, path) ->
                 val isCurrent = path == currentPath
                 val highlighted = dropHighlight == path
                 Row(
@@ -508,6 +596,15 @@ private fun OrganizeAlbumRail(
                             "松手移动", color = MaterialTheme.colorScheme.primary,
                             fontSize = 11.sp
                         )
+                    } else {
+                        IconButton(onClick = { pendingDelete = name to path }) {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = "删除相册 $name",
+                                tint = Color(0xFFFF5252),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -520,6 +617,22 @@ private fun OrganizeAlbumRail(
             Spacer(Modifier.width(8.dp))
             Text("新建相册并移动")
         }
+    }
+    pendingDelete?.let { (delName, delPath) ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除相册？") },
+            text = { Text("相册「$delName」里的照片会移到「Pictures」根目录，不会被删除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteAlbum(delPath, delName)
+                    pendingDelete = null
+                }) { Text("删除相册", color = Color(0xFFFF5252)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            }
+        )
     }
 }
 
@@ -570,27 +683,60 @@ private fun AlbumPickerDialog(
     currentPath: String,
     isVideo: Boolean,
     onDismiss: () -> Unit,
-    onPick: (path: String, albumName: String) -> Unit
+    onPick: (path: String, albumName: String) -> Unit,
+    onDeleteAlbum: (path: String, albumName: String) -> Unit = { _, _ -> }
 ) {
     var showNameDialog by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val visible = remember(albums, query) {
+        val q = query.trim()
+        if (q.isEmpty()) albums
+        else albums.filter { it.first.contains(q, ignoreCase = true) }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("移动到相册") },
         text = {
             Column {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索相册") },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Search, contentDescription = "搜索相册")
+                    },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(Icons.Filled.Close, contentDescription = "清空搜索")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                if (visible.isEmpty()) {
+                    Text(
+                        "没有匹配的相册",
+                        color = Color.Gray,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+                }
                 // Scrollable, height-bounded list: with many albums the
                 // old plain Column pushed the new-album field off-screen
                 // and the confirm button stayed greyed forever.
                 androidx.compose.foundation.lazy.LazyColumn(
                     modifier = Modifier.heightIn(max = 320.dp)
                 ) {
-                    items(albums) { (name, path) ->
+                    items(visible) { (name, path) ->
                         val isCurrent = path == currentPath
                         Row(
                             Modifier
                                 .fillMaxWidth()
                                 .clickable(enabled = !isCurrent) { onPick(path, name) }
-                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                                .padding(vertical = 6.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -607,6 +753,15 @@ private fun AlbumPickerDialog(
                             )
                             if (isCurrent) {
                                 Text("当前", color = Color.Gray, fontSize = 12.sp)
+                            } else {
+                                IconButton(onClick = { pendingDelete = name to path }) {
+                                    Icon(
+                                        Icons.Filled.Delete,
+                                        contentDescription = "删除相册 $name",
+                                        tint = Color(0xFFFF5252),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -631,6 +786,22 @@ private fun AlbumPickerDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
+    pendingDelete?.let { (delName, delPath) ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除相册？") },
+            text = { Text("相册「$delName」里的照片会移到「Pictures」根目录，不会被删除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteAlbum(delPath, delName)
+                    pendingDelete = null
+                }) { Text("删除相册", color = Color(0xFFFF5252)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            }
+        )
+    }
     if (showNameDialog) {
         var newName by remember { mutableStateOf("") }
         val trimmed = newName.trim()

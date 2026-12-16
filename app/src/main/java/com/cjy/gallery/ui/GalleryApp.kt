@@ -359,8 +359,12 @@ fun GalleryApp(intentTick: Int = 0) {
     LaunchedEffect(tab, organizeFilter, organizeAlbum, organizeMonth, loading) {
         val key = listOf(organizeFilter, organizeAlbum, organizeMonth)
         if (tab == Tab.ORGANIZE && !loading && organizeSessionKey != key) {
+            val organized = GalleryPrefs.organizedKeys(context)
             organizeSession = OrganizeSessionState(
                 filterForOrganize(items, organizeFilter, organizeAlbum, organizeMonth)
+                    .filter {
+                        GalleryPrefs.organizeKey(it.id, it.sizeBytes, it.dateAddedSec) !in organized
+                    }
             )
             organizeSessionKey = key
         }
@@ -417,6 +421,7 @@ fun GalleryApp(intentTick: Int = 0) {
     var consentRenameId by remember { mutableLongStateOf(-1L) }
     var consentTrashId by remember { mutableLongStateOf(-1L) }
     var consentDeleteId by remember { mutableLongStateOf(-1L) }
+    var consentFavoriteId by remember { mutableLongStateOf(-1L) }
     var chainedConsent by remember { mutableStateOf<android.app.PendingIntent?>(null) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -425,10 +430,12 @@ fun GalleryApp(intentTick: Int = 0) {
         val renameId = consentRenameId
         val trashId = consentTrashId
         val deleteId = consentDeleteId
+        val favoriteId = consentFavoriteId
         consentMoveId = -1L
         consentRenameId = -1L
         consentTrashId = -1L
         consentDeleteId = -1L
+        consentFavoriteId = -1L
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
                 if (moveId >= 0) MediaRepository.retryPendingMove(context, moveId)
@@ -466,6 +473,7 @@ fun GalleryApp(intentTick: Int = 0) {
                         ).show()
                     }
                 }
+                if (favoriteId >= 0) MediaRepository.retryPendingFavorite(context, favoriteId)
                 afterConsent?.invoke()
                 afterConsent = null
                 afterConsentCancelled = null
@@ -477,6 +485,7 @@ fun GalleryApp(intentTick: Int = 0) {
             if (renameId >= 0) MediaOps.clearPendingRename(renameId)
             if (trashId >= 0) MediaRepository.clearPendingTrash(trashId)
             if (deleteId >= 0) MediaRepository.clearPendingDelete(deleteId)
+            if (favoriteId >= 0) MediaRepository.clearPendingFavorite(favoriteId)
             afterConsentCancelled?.invoke()
             afterConsent = null
             afterConsentCancelled = null
@@ -499,6 +508,7 @@ fun GalleryApp(intentTick: Int = 0) {
             consentRenameId = MediaOps.pendingRename?.requestId ?: -1L
             consentTrashId = MediaRepository.pendingTrash?.requestId ?: -1L
             consentDeleteId = MediaRepository.pendingDelete?.requestId ?: -1L
+            consentFavoriteId = MediaRepository.pendingFavorite?.requestId ?: -1L
             consentLauncher.launch(
                 IntentSenderRequest.Builder(pending.intentSender).build()
             )
@@ -908,7 +918,11 @@ fun GalleryApp(intentTick: Int = 0) {
         // M20: albums computed once per items change, reused everywhere.
         val albums = remember(items) { MediaRepository.albumsOf(items) }
         // H7: viewer items resolved live by id from the current library.
-        val itemsById = remember(items) { items.associateBy { it.id } }
+        // Trashed items are included so the trash grid can open the
+        // viewer too (they are not part of `items`).
+        val itemsById = remember(items, trashed) {
+            items.associateBy { it.id } + trashed.associateBy { it.id }
+        }
         val liveViewerItems = remember(viewerIds, itemsById) {
             viewerIds.mapNotNull { itemsById[it] }
         }
@@ -1783,7 +1797,35 @@ fun GalleryApp(intentTick: Int = 0) {
                                         OrganizeAction.KEEP -> {}
                                     }
                                 },
-                                onExit = { tab = Tab.PHOTOS }
+                                onExit = { tab = Tab.PHOTOS },
+                                onResetProgress = {
+                                    GalleryPrefs.clearOrganized(context)
+                                    organizeSessionKey = null
+                                    Toast.makeText(
+                                        context, "整理进度已重置",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onDeleteAlbum = { path, name ->
+                                    val albumItems = items.filter { it.relativePath == path }
+                                    if (albumItems.isNotEmpty()) {
+                                        scope.launch {
+                                            launchConsent(
+                                                MediaRepository.moveToAlbum(
+                                                    context, albumItems.map { it.uri }, "Pictures/"
+                                                )
+                                            )
+                                        }
+                                    }
+                                    GalleryPrefs.removeCustomAlbum(context, path)
+                                    // Rebuild the organize session so the
+                                    // deleted album leaves the picker.
+                                    organizeSessionKey = null
+                                    Toast.makeText(
+                                        context, "相册「$name」已删除，照片保留在 Pictures",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             )
                         }
                     }
@@ -1791,6 +1833,10 @@ fun GalleryApp(intentTick: Int = 0) {
                     Tab.TRASH -> TrashList(
                         items = trashed,
                         gridState = trashGridState,
+                        onOpen = { item ->
+                            viewerIds = trashed.map { it.id }
+                            viewerStartId = item.id
+                        },
                         onRestore = { item -> trashWithFeedback(listOf(item), false) },
                         onDeleteForever = { item ->
                             scope.launch {
@@ -1848,38 +1894,80 @@ fun GalleryApp(intentTick: Int = 0) {
         if (showMovePicker) {
             val moveTargets = albums.map { it.name to it.relativePath } +
                 GalleryPrefs.customAlbums(context).map { it.name to it.relativePath }
+            var moveQuery by remember { mutableStateOf("") }
+            var pendingDeleteAlbum by remember { mutableStateOf<Pair<String, String>?>(null) }
+            val visibleTargets = remember(moveTargets, moveQuery) {
+                val q = moveQuery.trim()
+                if (q.isEmpty()) moveTargets
+                else moveTargets.filter { it.first.contains(q, ignoreCase = true) }
+            }
             AlertDialog(
                 onDismissRequest = { showMovePicker = false },
                 title = { Text("移动到相册") },
                 text = {
-                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                        lazyItems(moveTargets, key = { it.second }) { (name, path) ->
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .clickable {
-                                        showMovePicker = false
-                                        val uris = items
-                                            .filter { it.id in selection }
-                                            .map { it.uri }
-                                        selection = emptySet()
-                                        scope.launch {
-                                            launchConsent(
-                                                MediaRepository.moveToAlbum(
-                                                    context, uris, path
-                                                )
-                                            )
-                                        }
+                    Column {
+                        OutlinedTextField(
+                            value = moveQuery,
+                            onValueChange = { moveQuery = it },
+                            placeholder = { Text("搜索相册") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.Search, contentDescription = "搜索相册")
+                            },
+                            trailingIcon = {
+                                if (moveQuery.isNotEmpty()) {
+                                    IconButton(onClick = { moveQuery = "" }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "清空搜索")
                                     }
-                                    .padding(vertical = 12.dp, horizontal = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Filled.PhotoLibrary,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Text(name, fontSize = 15.sp)
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        if (visibleTargets.isEmpty()) {
+                            Text(
+                                "没有匹配的相册",
+                                color = Color.Gray,
+                                modifier = Modifier.padding(vertical = 16.dp)
+                            )
+                        }
+                        LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                            lazyItems(visibleTargets, key = { it.second }) { (name, path) ->
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .clickable {
+                                            showMovePicker = false
+                                            val uris = items
+                                                .filter { it.id in selection }
+                                                .map { it.uri }
+                                            selection = emptySet()
+                                            scope.launch {
+                                                launchConsent(
+                                                    MediaRepository.moveToAlbum(
+                                                        context, uris, path
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        .padding(vertical = 6.dp, horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Filled.PhotoLibrary,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(name, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = { pendingDeleteAlbum = name to path }) {
+                                        Icon(
+                                            Icons.Filled.Delete,
+                                            contentDescription = "删除相册 $name",
+                                            tint = Color(0xFFFF5252),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1889,6 +1977,36 @@ fun GalleryApp(intentTick: Int = 0) {
                     TextButton(onClick = { showMovePicker = false }) { Text("取消") }
                 }
             )
+            pendingDeleteAlbum?.let { (delName, delPath) ->
+                AlertDialog(
+                    onDismissRequest = { pendingDeleteAlbum = null },
+                    title = { Text("删除相册？") },
+                    text = { Text("相册「$delName」里的照片会移到「Pictures」根目录，不会被删除。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val albumItems = items.filter { it.relativePath == delPath }
+                            if (albumItems.isNotEmpty()) {
+                                scope.launch {
+                                    launchConsent(
+                                        MediaRepository.moveToAlbum(
+                                            context, albumItems.map { it.uri }, "Pictures/"
+                                        )
+                                    )
+                                }
+                            }
+                            GalleryPrefs.removeCustomAlbum(context, delPath)
+                            pendingDeleteAlbum = null
+                            Toast.makeText(
+                                context, "相册「$delName」已删除，照片保留在 Pictures",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }) { Text("删除相册", color = Color(0xFFFF5252)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingDeleteAlbum = null }) { Text("取消") }
+                    }
+                )
+            }
         }
 
         if (showCreateAlbum) {
@@ -4094,7 +4212,7 @@ private fun ViewerThumbPlaceholder(item: MediaItem) {
 }
 
 @Composable
-private fun TrashThumb(item: MediaItem) {
+private fun TrashThumb(item: MediaItem, onOpen: (MediaItem) -> Unit = {}) {
     val context = LocalContext.current
     var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
     LaunchedEffect(item.cacheKey) {
@@ -4103,6 +4221,7 @@ private fun TrashThumb(item: MediaItem) {
     Box(
         Modifier.fillMaxWidth().aspectRatio(1f)
             .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable { onOpen(item) }
     ) {
         bmp?.let {
             Image(
@@ -4121,7 +4240,8 @@ private fun TrashList(
     gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     onRestore: (MediaItem) -> Unit,
     onDeleteForever: (MediaItem) -> Unit,
-    onEmptyTrash: () -> Unit = {}
+    onEmptyTrash: () -> Unit = {},
+    onOpen: (MediaItem) -> Unit = {}
 ) {
     // Build-40: permanent deletion always confirms first — this is
     // the only place in the app where delete is irreversible.
@@ -4157,7 +4277,7 @@ private fun TrashList(
         ) {
         items(items, key = { it.id }) { item ->
             Column {
-                TrashThumb(item)
+                TrashThumb(item, onOpen)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     IconButton(onClick = { onRestore(item) }) {
                         Icon(

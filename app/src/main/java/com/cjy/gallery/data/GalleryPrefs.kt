@@ -92,6 +92,33 @@ object GalleryPrefs {
         saveCustomAlbums(context, customAlbums(context).filter { it.relativePath != relativePath })
     }
 
+    // ---- Organize progress: items already reviewed in organize mode ----
+    // Keyed like thumbnails (id+size+date) so a MediaStore id reuse
+    // cannot hide a different photo.
+    fun organizeKey(id: Long, sizeBytes: Long, dateAddedSec: Long): String =
+        "${id}_${sizeBytes}_${dateAddedSec}"
+
+    fun organizedKeys(context: Context): Set<String> =
+        prefs(context).getStringSet("organized_keys", emptySet()) ?: emptySet()
+
+    fun markOrganized(context: Context, key: String) {
+        val cur = organizedKeys(context)
+        if (key !in cur) {
+            prefs(context).edit().putStringSet("organized_keys", cur + key).apply()
+        }
+    }
+
+    fun unmarkOrganized(context: Context, key: String) {
+        val cur = organizedKeys(context)
+        if (key in cur) {
+            prefs(context).edit().putStringSet("organized_keys", cur - key).apply()
+        }
+    }
+
+    fun clearOrganized(context: Context) {
+        prefs(context).edit().remove("organized_keys").apply()
+    }
+
     fun renameCustomAlbum(context: Context, relativePath: String, newName: String) {
         val clean = newName.trim().replace(Regex("[/\\\\]"), "_")
         saveCustomAlbums(
