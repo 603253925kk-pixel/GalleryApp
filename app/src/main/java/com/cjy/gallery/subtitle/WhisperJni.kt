@@ -16,4 +16,7 @@ object WhisperJni {
         nThreads: Int,
         language: String
     ): String
+
+    /** Frees the cached whisper context (model pages) when idle. */
+    external fun releaseContext()
 }

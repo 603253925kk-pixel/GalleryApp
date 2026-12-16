@@ -409,6 +409,9 @@ object Transcriber {
                 // wav checkpoint (keepWav) so a killed process resumes
                 // from recognition instead of re-extracting.
                 runCatching { senseRecognizer?.release() }
+                // Free the cached Whisper context too: its model
+                // pages are the largest resident chunk we hold.
+                if (!model.isSherpa) runCatching { WhisperJni.releaseContext() }
                 if (!keepWav) runCatching { wav?.delete() }
             }
         }

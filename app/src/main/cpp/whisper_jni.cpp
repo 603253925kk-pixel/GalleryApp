@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -32,6 +33,42 @@ static std::string jsonEscape(const std::string &s) {
     return out;
 }
 
+// The turbo model is ~574MB mmap'd. Reloading it for every 60s
+// slice re-pages the whole model each time; under swap pressure
+// the decode threads sit in D state re-reading pages and a slice
+// never finishes (build-69 field report: 16 minutes, no progress).
+// Keep one context alive across slices; releaseContext() frees it
+// when the generation queue drains.
+static std::mutex g_ctxMutex;
+static whisper_context *g_ctx = nullptr;
+static std::string g_ctxModelPath;
+
+static whisper_context *getContext(const std::string &modelPath) {
+    if (g_ctx != nullptr && g_ctxModelPath == modelPath) return g_ctx;
+    if (g_ctx != nullptr) {
+        whisper_free(g_ctx);
+        g_ctx = nullptr;
+        g_ctxModelPath.clear();
+    }
+    whisper_context_params cparams = whisper_context_default_params();
+    cparams.use_gpu = false;
+    cparams.flash_attn = true;
+    g_ctx = whisper_init_from_file_with_params(modelPath.c_str(), cparams);
+    if (g_ctx != nullptr) g_ctxModelPath = modelPath;
+    return g_ctx;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cjy_gallery_subtitle_WhisperJni_releaseContext(
+        JNIEnv * /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_ctxMutex);
+    if (g_ctx != nullptr) {
+        whisper_free(g_ctx);
+        g_ctx = nullptr;
+        g_ctxModelPath.clear();
+    }
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
         JNIEnv *env, jobject /*thiz*/,
@@ -47,11 +84,8 @@ Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
     std::vector<float> samples(n);
     env->GetFloatArrayRegion(pcm, 0, n, samples.data());
 
-    whisper_context_params cparams = whisper_context_default_params();
-    cparams.use_gpu = false;
-    cparams.flash_attn = true;
-
-    whisper_context *ctx = whisper_init_from_file_with_params(modelPathStr.c_str(), cparams);
+    std::lock_guard<std::mutex> lock(g_ctxMutex);
+    whisper_context *ctx = getContext(modelPathStr);
     if (ctx == nullptr) {
         LOGE("failed to init whisper context");
         return env->NewStringUTF("[]");
@@ -66,17 +100,22 @@ Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
     params.language = langStr.c_str();
     params.detect_language = (langStr == "auto");
     params.n_threads = nThreads;
-    params.no_context = false;
+    // Slices are independent 60s chunks with manually offset
+    // timestamps: carrying prompt context across slices only adds
+    // repetition loops on music/noise.
+    params.no_context = true;
     params.single_segment = false;
     params.max_len = 0;
     params.token_timestamps = false;
     params.temperature = 0.0f;
-    params.temperature_inc = 0.2f;
+    // No temperature fallback: on music/noise the fallback ladder
+    // re-decodes the same window up to 6 times, multiplying slice
+    // time for no subtitle benefit.
+    params.temperature_inc = 0.0f;
 
     int rc = whisper_full(ctx, params, samples.data(), (int) samples.size());
     if (rc != 0) {
         LOGE("whisper_full failed rc=%d", rc);
-        whisper_free(ctx);
         return env->NewStringUTF("[]");
     }
 
@@ -93,6 +132,5 @@ Java_com_cjy_gallery_subtitle_WhisperJni_transcribe(
             << ",\"text\":\"" << jsonEscape(text ? text : "") << "\"}";
     }
     oss << "]";
-    whisper_free(ctx);
     return env->NewStringUTF(oss.str().c_str());
 }

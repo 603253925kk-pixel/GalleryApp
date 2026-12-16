@@ -289,9 +289,24 @@ class SubtitleGenWorker(
 
     override suspend fun doWork(): Result {
         val context = applicationContext
+        // Subtitle decode needs the CPU and memory headroom:
+        // cancel the analysis pass outright instead of letting it
+        // retry-loop against us (its deferral retry kept waking
+        // and competing for the same cores/swap). Re-enqueued
+        // when the subtitle queue drains.
+        runCatching {
+            WorkManager.getInstance(context).cancelUniqueWork(
+                com.cjy.gallery.data.AnalysisWorker.UNIQUE_NAME
+            )
+        }
         while (true) {
             val item = SubtitleGenQueue.loadQueue(context).firstOrNull()
-                ?: return Result.success()
+                ?: run {
+                    runCatching {
+                        com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
+                    }
+                    return Result.success()
+                }
             if (SubtitleGenQueue.isCancelled(context, item.cacheKey)) {
                 SubtitleGenQueue.deleteCheckpoints(context, item.cacheKey)
                 SubtitleGenQueue.markDone(context, item.cacheKey)
