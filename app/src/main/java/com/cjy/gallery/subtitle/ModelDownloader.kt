@@ -194,7 +194,30 @@ object DownloadController {
                 val info = infos?.firstOrNull()
                 if (info == null) {
                     // Work may not be visible for a moment after enqueue.
-                    if (++emptyPolls > 20) break
+                    if (++emptyPolls > 20) {
+                        // No work exists but state may still claim
+                        // RUNNING (finished+pruned, or lost): reconcile
+                        // with disk reality instead of freezing.
+                        if (ModelManager.isDownloaded(context, model)) {
+                            update(
+                                DlState(
+                                    model.id, DlStatus.DONE,
+                                    model.sizeBytes, model.sizeBytes
+                                )
+                            )
+                        } else if (state(model).status == DlStatus.RUNNING) {
+                            val partial = BlockDownloader.partialProgress(context, model)
+                            updateState(model) {
+                                it.copy(
+                                    status = DlStatus.PAUSED, speedBps = 0,
+                                    etaSec = -1,
+                                    downloadedBytes = partial?.first
+                                        ?: it.downloadedBytes
+                                )
+                            }
+                        }
+                        break
+                    }
                     delay(500)
                     continue
                 }
@@ -247,7 +270,14 @@ object DownloadController {
         AsrModel.entries.forEach { model ->
             if (ModelManager.isDownloaded(context, model)) return@forEach
             val cur = _states.value[model.id]
-            if (cur?.status == DlStatus.RUNNING) return@forEach
+            if (cur?.status == DlStatus.RUNNING) {
+                // A RUNNING state whose observer died (or whose work
+                // finished while nobody watched) froze the UI at
+                // 100% forever. Re-attach the observer: it reads
+                // real WorkInfo and corrects the state.
+                observeWork(context, model)
+                return@forEach
+            }
             val partial = BlockDownloader.partialProgress(context, model)
             if (partial != null) {
                 update(

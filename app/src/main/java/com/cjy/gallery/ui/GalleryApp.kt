@@ -386,9 +386,11 @@ fun GalleryApp(intentTick: Int = 0) {
             .sortedByDescending { it.displayDateMs }
         trashStale = false
     }
-    suspend fun reload() {
-        if (reloading) return
+    /** Returns true when the library id-set actually changed. */
+    suspend fun reload(): Boolean {
+        if (reloading) return false
         reloading = true
+        var changed = false
         try {
             MediaRepository.loadMediaResult(context, trashedOnly = false)
                 .onSuccess { loaded ->
@@ -416,15 +418,23 @@ fun GalleryApp(intentTick: Int = 0) {
                         .sortedByDescending { it.displayDateMs }
                     // App-local favorites overlay for unindexed files.
                     val localFavs = GalleryPrefs.localFavoritePaths(context)
-                    items = merged.map { item ->
+                    val newItems = merged.map { item ->
                         if (item.uri.scheme == "file" && item.filePath != null) {
                             item.copy(isFavorite = item.filePath in localFavs)
                         } else item
                     }
+                    changed = newItems.mapTo(HashSet()) { it.id } !=
+                        items.mapTo(HashSet()) { it.id }
+                    items = newItems
                     loadError = null
-                    // Persist for instant next cold start.
-                    scope.launch(Dispatchers.IO) {
-                        com.cjy.gallery.data.LibrarySnapshot.save(context, merged)
+                    // Persist for instant next cold start — only
+                    // when something actually changed; rewriting a
+                    // multi-thousand-item JSON on every MediaStore
+                    // blip is pure IO churn.
+                    if (changed) {
+                        scope.launch(Dispatchers.IO) {
+                            com.cjy.gallery.data.LibrarySnapshot.save(context, merged)
+                        }
                     }
                     // H9: prune selection to ids that still exist.
                     val ids = merged.mapTo(HashSet()) { it.id }
@@ -437,6 +447,7 @@ fun GalleryApp(intentTick: Int = 0) {
             reloading = false
             loading = false
         }
+        return changed
     }
 
     // PendingIntent (consent) launcher for trash/favorite/delete/write requests.
@@ -701,22 +712,26 @@ fun GalleryApp(intentTick: Int = 0) {
                 pending?.let { handler.removeCallbacks(it) }
                 val r = Runnable {
                     scope.launch {
-                        reload()
-                        // New/changed media: analyze incrementally
-                        // in the background right away (build-47),
-                        // so 查重 picks up new duplicates without
-                        // waiting for a folder walk or manual scan.
-                        com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
-                        // Incremental: MediaStore reload covers new
-                        // media; walk only if the fingerprint moved.
-                        if (GallerySettings.autoScan(context) &&
-                            com.cjy.gallery.data.LibrarySnapshot
-                                .shouldWalk(context, items)
-                        ) runFolderScan()
+                        // MediaStore fires onChange for all kinds of
+                        // noise (its own metadata updates, other
+                        // apps' writes). Only when the library
+                        // id-set truly changed is there anything
+                        // new to analyze or walk for — otherwise
+                        // this observer made the gallery look like
+                        // it rescanned constantly.
+                        val changed = reload()
+                        if (changed) {
+                            com.cjy.gallery.data.AnalysisWorker
+                                .enqueueIncremental(context)
+                            if (GallerySettings.autoScan(context) &&
+                                com.cjy.gallery.data.LibrarySnapshot
+                                    .shouldWalk(context, items)
+                            ) runFolderScan()
+                        }
                     }
                 }
                 pending = r
-                handler.postDelayed(r, 1_500)
+                handler.postDelayed(r, 4_000)
             }
         }
         val uris = listOf(

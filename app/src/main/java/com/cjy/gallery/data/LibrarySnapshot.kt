@@ -108,12 +108,18 @@ object LibrarySnapshot {
         // fingerprint mismatch every launch and re-ran the full walk.
         // Identify MediaStore items by content://media uri, NOT by
         // id sign: secondary volumes get negative synthetic ids.
+        // Deliberately NOT total size: MediaStore revises SIZE as
+        // its own metadata extraction completes, so a size-based
+        // fingerprint drifted on its own and re-triggered full
+        // walks while the user just sat in the gallery. Count +
+        // newest dateAdded changes exactly when files arrive or
+        // leave, which is what the walk exists to catch.
         val mediaStore = items.filter {
             it.uri.scheme == "content" && it.uri.authority == "media"
         }
         val maxAdded = mediaStore.maxOfOrNull { it.dateAddedSec } ?: 0L
-        val totalSize = mediaStore.sumOf { it.sizeBytes }
-        return "${mediaStore.size}|$maxAdded|$totalSize"
+        val maxId = mediaStore.maxOfOrNull { it.id } ?: 0L
+        return "${mediaStore.size}|$maxAdded|$maxId"
     }
 
     fun shouldWalk(context: Context, items: List<MediaItem>): Boolean {
@@ -121,6 +127,10 @@ object LibrarySnapshot {
         val lastWalk = p.getLong("last_walk_ms", 0L)
         if (lastWalk == 0L) return true // first launch
         val ageMs = System.currentTimeMillis() - lastWalk
+        // Minimum interval: a burst of MediaStore changes (a batch
+        // download, MediaStore indexing walked files) must not
+        // chain walk after walk.
+        if (ageMs < 30 * 60 * 1000L) return false
         if (ageMs > 6 * 60 * 60 * 1000L) return true
         return p.getString("walk_fingerprint", null) != fingerprint(items)
     }
