@@ -614,6 +614,10 @@ fun GalleryApp(intentTick: Int = 0) {
         scope.launch {
             scanning = true
             scannedCount = 0
+            // Stamp walk start so a cancelled walk (Activity
+            // recreation on fold/unfold) cannot leave
+            // shouldWalk permanently true.
+            com.cjy.gallery.data.LibrarySnapshot.markWalkStarted(context)
             com.cjy.gallery.data.ScanReport.setProgress(true, 0, 0)
             val index = com.cjy.gallery.data.IndexDb(context)
             var walkFound = 0

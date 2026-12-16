@@ -584,6 +584,17 @@ object MediaRepository {
                 continue
             }
             val uri = row.uri
+            // Already in the desired state? After the user approves
+            // the system createTrashRequest dialog, Android has
+            // ALREADY trashed/un-trashed the item; the consent
+            // retry then re-wrote IS_TRASHED, got 0 rows back,
+            // and reported failure for a restore that had in
+            // fact succeeded ("回收站恢复全部失败").
+            if (queryTrashed(context, uri) == trash) {
+                done += item.id
+                trashLog(context, "trash already-applied ok ${item.name}")
+                continue
+            }
             var settled = false
             try {
                 val rows = writeTrashed(context, uri, trash)

@@ -943,8 +943,14 @@ fun VideoPlayer(
     // 32MB fine frames).
     DisposableEffect(uri) {
         onDispose {
-            filmFrames.forEach { it?.recycle() }
-            fineFrames.values.forEach { it.recycle() }
+            // Defer recycling briefly: on a fast video switch
+            // the outgoing composition may still draw these
+            // bitmaps for a frame or two, and drawing a
+            // recycled bitmap crashes. 400ms later nothing
+            // references them.
+            val doomed = filmFrames.filterNotNull() + fineFrames.values
+            android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed({ doomed.forEach { it.recycle() } }, 400)
         }
     }
     var fineGen by remember(uri) { mutableIntStateOf(0) }
@@ -3225,43 +3231,45 @@ private suspend fun loadFilmstrip(
                 currentCoroutineContext().ensureActive()
                 if (frames[i] != null) continue
                 val tMs = if (count == 1) 0L else durationMs * i / (count - 1)
-                var bmp = try {
-                    retriever.getScaledFrameAtTime(
-                        tMs * 1000,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        162, 192
-                    ) ?: retriever.getFrameAtTime(
-                        tMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                    )?.let { raw ->
-                        val ratio = 162f / raw.width.coerceAtLeast(1)
-                        if (raw.width > 162) {
-                            val scaled = Bitmap.createScaledBitmap(
-                                raw, 162,
-                                (raw.height * ratio).roundToInt().coerceAtLeast(1), true
-                            )
-                            // Recycle the full-res raw after scaling (L6):
-                            // a 4K frame is ~33MB transient.
-                            if (scaled !== raw) raw.recycle()
-                            scaled
-                        } else raw
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    null
-                }
-                if (bmp == null) {
-                    // A busy decoder (playback + background work)
-                    // can transiently return no frame; one retry
-                    // after a breather instead of a permanent hole.
-                    kotlinx.coroutines.delay(300)
-                    bmp = runCatching {
+                // getScaledFrameAtTime THROWS on aspect-ratio
+                // mismatch (landscape video into a 162x192 box)
+                // instead of returning null — with both calls in
+                // one try, the throw skipped the getFrameAtTime
+                // fallback entirely and every frame stayed null
+                // (permanently gray strip). Each attempt gets
+                // its own runCatching now.
+                fun grabFrame(): Bitmap? {
+                    runCatching {
                         retriever.getScaledFrameAtTime(
                             tMs * 1000,
                             MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                             162, 192
                         )
-                    }.getOrNull()
+                    }.getOrNull()?.let { return it }
+                    val raw = runCatching {
+                        retriever.getFrameAtTime(
+                            tMs * 1000,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                        )
+                    }.getOrNull() ?: return null
+                    val ratio = 162f / raw.width.coerceAtLeast(1)
+                    if (raw.width <= 162) return raw
+                    val scaled = Bitmap.createScaledBitmap(
+                        raw, 162,
+                        (raw.height * ratio).roundToInt().coerceAtLeast(1), true
+                    )
+                    // Recycle the full-res raw after scaling (L6):
+                    // a 4K frame is ~33MB transient.
+                    if (scaled !== raw) raw.recycle()
+                    return scaled
+                }
+                var bmp = grabFrame()
+                if (bmp == null) {
+                    // A busy decoder (playback + background work)
+                    // can transiently return no frame; one retry
+                    // after a breather instead of a permanent hole.
+                    kotlinx.coroutines.delay(300)
+                    bmp = grabFrame()
                 }
                 currentCoroutineContext().ensureActive()
                 if (bmp != null) {
@@ -3366,32 +3374,35 @@ private suspend fun loadFineWindow(
             for (s in missing) {
                 // Cooperative cancellation every iteration (H3).
                 currentCoroutineContext().ensureActive()
-                val bmp = try {
-                    // OPTION_CLOSEST (not CLOSEST_SYNC): fine frames must
-                    // land on the requested second, not snap to a keyframe
-                    // 5-10s away on long-GOP video (L3).
-                    retriever.getScaledFrameAtTime(
-                        s * 1_000_000L,
-                        MediaMetadataRetriever.OPTION_CLOSEST,
-                        320, 320
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    null
+                // OPTION_CLOSEST (not CLOSEST_SYNC): fine frames must
+                // land on the requested second, not snap to a keyframe
+                // 5-10s away on long-GOP video (L3). Each attempt is
+                // runCatching-wrapped: getScaledFrameAtTime throws on
+                // some aspect ratios, and the throw must not skip
+                // the full-frame fallback.
+                fun grabFine(): Bitmap? {
+                    runCatching {
+                        retriever.getScaledFrameAtTime(
+                            s * 1_000_000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST,
+                            320, 320
+                        )
+                    }.getOrNull()?.let { return it }
+                    val raw = runCatching {
+                        retriever.getFrameAtTime(
+                            s * 1_000_000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST
+                        )
+                    }.getOrNull() ?: return null
+                    return scaleDown(raw)
                 }
+                var bmp = grabFine()
                 if (bmp == null) {
                     // A busy decoder (playback + background work)
                     // can transiently return no frame; one retry
                     // after a breather instead of a permanent hole.
                     kotlinx.coroutines.delay(300)
-                    bmp = runCatching {
-                        retriever.getScaledFrameAtTime(
-                            tMs * 1000,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            162, 192
-                        )
-                    }.getOrNull()
+                    bmp = grabFine()
                 }
                 currentCoroutineContext().ensureActive()
                 if (bmp != null) {

@@ -148,6 +148,12 @@ fun OrganizeMode(
     val history = session.history
     val lastAction = history.lastOrNull()
     var showAlbumPicker by remember { mutableStateOf(false) }
+    // Item currently being un-done: its restore (trash/favorite/
+    // move reversal) lands asynchronously, so for a few frames
+    // the card is not live yet. The external-delete effect below
+    // must not mistake that gap for a fresh deletion and
+    // instantly re-trash the card the user just restored.
+    var undoingId by remember { mutableStateOf<Long?>(null) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var offsetY by remember { mutableFloatStateOf(0f) }
@@ -161,6 +167,12 @@ fun OrganizeMode(
     LaunchedEffect(liveById, index) {
         val snapItem = snapshot.getOrNull(index) ?: return@LaunchedEffect
         val live = liveById[snapItem.id]
+        if (snapItem.id == undoingId) {
+            // Undo in flight: wait for the restore to land
+            // instead of treating the card as externally deleted.
+            if (live != null && !live.isTrashed) undoingId = null
+            return@LaunchedEffect
+        }
         if (live == null || live.isTrashed) {
             history.add(
                 LastAction(
@@ -246,6 +258,7 @@ fun OrganizeMode(
                             la.item.id, la.item.sizeBytes, la.item.dateAddedSec
                         )
                     )
+                    undoingId = la.item.id
                     onUndo(la)
                     history.removeAt(history.lastIndex)
                     if (index > 0) index--

@@ -135,6 +135,20 @@ object LibrarySnapshot {
         return p.getString("walk_fingerprint", null) != fingerprint(items)
     }
 
+    /**
+     * Stamp the walk START. markWalked only ran at walk end, so
+     * a walk cancelled midway (fold/unfold recreates the
+     * Activity and kills the coroutine) left last_walk_ms at 0
+     * and shouldWalk true forever — a full rescan on every
+     * entry. Stamping at start bounds rescans to the normal
+     * 30-minute minimum interval even when a walk dies young.
+     */
+    fun markWalkStarted(context: Context) {
+        prefs(context).edit()
+            .putLong("last_walk_ms", System.currentTimeMillis())
+            .apply()
+    }
+
     fun markWalked(context: Context, items: List<MediaItem>) {
         prefs(context).edit()
             .putLong("last_walk_ms", System.currentTimeMillis())
