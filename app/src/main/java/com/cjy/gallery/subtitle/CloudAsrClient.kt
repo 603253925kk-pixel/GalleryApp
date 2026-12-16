@@ -158,10 +158,10 @@ object CloudAsrClient {
         pauseGate: (suspend () -> Unit)?,
         onProgress: (Float) -> Unit
     ): List<SubtitleCue> {
-        var jobId = existingJobId
-        if (jobId.isNullOrEmpty()) {
-            jobId = submit(wav, engine, translate)
-            onJobId?.invoke(jobId)
+        var jobId: String = if (existingJobId.isNullOrEmpty()) {
+            submit(wav, engine, translate).also { onJobId?.invoke(it) }
+        } else {
+            existingJobId
         }
         var resubmitted = false
         var pollFailures = 0
