@@ -1145,6 +1145,28 @@ fun GalleryApp(intentTick: Int = 0) {
                         },
                         onTrash = { item -> trashWithFeedback(listOf(item), true) },
                         onRestore = { item -> trashWithFeedback(listOf(item), false) },
+                        onDeleteForever = { item ->
+                            scope.launch {
+                                val appTrash = withContext(Dispatchers.IO) {
+                                    com.cjy.gallery.data.AppTrash.isAppTrashItem(context, item)
+                                }
+                                if (appTrash) {
+                                    val ok = withContext(Dispatchers.IO) {
+                                        com.cjy.gallery.data.AppTrash.deleteForever(context, item)
+                                    }
+                                    if (!ok) {
+                                        Toast.makeText(
+                                            context,
+                                            "「${item.name}」删除失败，请重试",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                    reloadTrash()
+                                } else {
+                                    deleteForeverWithFeedback(listOf(item))
+                                }
+                            }
+                        },
                         onFavorite = { item ->
                             launchConsent(
                                 MediaRepository.favoriteRequest(
@@ -3194,6 +3216,7 @@ internal fun ViewerScreen(
     onClose: () -> Unit,
     onTrash: (MediaItem) -> Unit,
     onRestore: (MediaItem) -> Unit,
+    onDeleteForever: (MediaItem) -> Unit = {},
     onFavorite: (MediaItem) -> Unit,
     onMove: (MediaItem, String) -> Unit,
     onHide: (MediaItem) -> Unit,
@@ -3223,6 +3246,7 @@ internal fun ViewerScreen(
     var backProgress by remember { mutableFloatStateOf(0f) }
     var showMediaStrip by remember { mutableStateOf(false) }
     var shareTarget by remember { mutableStateOf<MediaItem?>(null) }
+    var pendingDeleteForever by remember { mutableStateOf<MediaItem?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     // L12: measured height of whichever bottom chrome is showing, used to
     // anchor the snackbar instead of hardcoded dp offsets.
@@ -3572,27 +3596,41 @@ internal fun ViewerScreen(
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            ViewerAction(
-                                icon = if (current.isFavorite) Icons.Filled.Favorite
-                                else Icons.Filled.FavoriteBorder,
-                                label = "收藏",
-                                tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White,
-                                showLabel = showLabels
-                            ) { onFavorite(current) }
-                            ViewerAction(
-                                Icons.Filled.AutoAwesome, "增强", showLabel = showLabels
-                            ) { showEditor = true }
-                            ViewerAction(
-                                Icons.Filled.Edit, "编辑", showLabel = showLabels
-                            ) { showEditor = true }
-                            ViewerAction(
-                                Icons.Filled.Share, "分享", showLabel = showLabels
-                            ) {
-                                shareTarget = current
+                            if (current.isTrashed) {
+                                ViewerAction(
+                                    Icons.Filled.RestoreFromTrash, "恢复",
+                                    showLabel = showLabels
+                                ) { onRestore(current) }
+                                ViewerAction(
+                                    Icons.Filled.Info, "详情", showLabel = showLabels
+                                ) { showDetails = true }
+                                ViewerAction(
+                                    Icons.Filled.Delete, "彻底删除",
+                                    tint = Color(0xFFFF5252), showLabel = showLabels
+                                ) { pendingDeleteForever = current }
+                            } else {
+                                ViewerAction(
+                                    icon = if (current.isFavorite) Icons.Filled.Favorite
+                                    else Icons.Filled.FavoriteBorder,
+                                    label = "收藏",
+                                    tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White,
+                                    showLabel = showLabels
+                                ) { onFavorite(current) }
+                                ViewerAction(
+                                    Icons.Filled.AutoAwesome, "增强", showLabel = showLabels
+                                ) { showEditor = true }
+                                ViewerAction(
+                                    Icons.Filled.Edit, "编辑", showLabel = showLabels
+                                ) { showEditor = true }
+                                ViewerAction(
+                                    Icons.Filled.Share, "分享", showLabel = showLabels
+                                ) {
+                                    shareTarget = current
+                                }
+                                ViewerAction(
+                                    Icons.Filled.Delete, "删除", showLabel = showLabels
+                                ) { deleteWithUndo(current) }
                             }
-                            ViewerAction(
-                                Icons.Filled.Delete, "删除", showLabel = showLabels
-                            ) { deleteWithUndo(current) }
                         }
                     }
                 }
@@ -3724,17 +3762,25 @@ internal fun ViewerScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ViewerAction(
-                        icon = if (current.isFavorite) Icons.Filled.Favorite
-                        else Icons.Filled.FavoriteBorder,
-                        label = "收藏",
-                        tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White
-                    ) { onFavorite(current) }
-                    ViewerAction(Icons.Filled.AutoAwesome, "增强") { showEditor = true }
-                    ViewerAction(Icons.Filled.Edit, "编辑") { showEditor = true }
-                    ViewerAction(Icons.Filled.Share, "分享") { shareTarget = current }
-                    ViewerAction(Icons.Filled.Info, "详情") { showDetails = true }
-                    ViewerAction(Icons.Filled.Delete, "删除") { deleteWithUndo(current) }
+                    if (current.isTrashed) {
+                        ViewerAction(Icons.Filled.RestoreFromTrash, "恢复") { onRestore(current) }
+                        ViewerAction(Icons.Filled.Info, "详情") { showDetails = true }
+                        ViewerAction(
+                            Icons.Filled.Delete, "彻底删除", tint = Color(0xFFFF5252)
+                        ) { pendingDeleteForever = current }
+                    } else {
+                        ViewerAction(
+                            icon = if (current.isFavorite) Icons.Filled.Favorite
+                            else Icons.Filled.FavoriteBorder,
+                            label = "收藏",
+                            tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White
+                        ) { onFavorite(current) }
+                        ViewerAction(Icons.Filled.AutoAwesome, "增强") { showEditor = true }
+                        ViewerAction(Icons.Filled.Edit, "编辑") { showEditor = true }
+                        ViewerAction(Icons.Filled.Share, "分享") { shareTarget = current }
+                        ViewerAction(Icons.Filled.Info, "详情") { showDetails = true }
+                        ViewerAction(Icons.Filled.Delete, "删除") { deleteWithUndo(current) }
+                    }
                 }
                 Text(
                     "半折模式：上半屏看图，下半屏操作 · 展开可切双栏",
@@ -3778,6 +3824,22 @@ internal fun ViewerScreen(
 
     if (showDetails && current != null) {
         DetailsSheet(item = current, onDismiss = { showDetails = false })
+    }
+    pendingDeleteForever?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteForever = null },
+            title = { Text("彻底删除") },
+            text = { Text("「${item.name}」彻底删除后无法恢复，确定删除吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteForever = null
+                    onDeleteForever(item)
+                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteForever = null }) { Text("取消") }
+            }
+        )
     }
     if (showOcr && current != null) {
         OcrDialog(item = current, onDismiss = { showOcr = false })
