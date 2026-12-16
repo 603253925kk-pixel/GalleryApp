@@ -280,12 +280,14 @@ private fun ExternalViewerHost(
                             onRestore = { trashWithFeedback(listOf(it), false) },
                             onFavorite = {
                                 val target = !it.isFavorite
+                                val previous = it.isFavorite
+                                item = item?.copy(isFavorite = target)
                                 launchConsent(
                                     MediaRepository.favoriteRequest(
                                         context, listOf(it.uri), target
                                     ),
-                                    after = {
-                                        item = item?.copy(isFavorite = target)
+                                    onCancelled = {
+                                        item = item?.copy(isFavorite = previous)
                                     }
                                 )
                             },

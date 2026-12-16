@@ -184,12 +184,29 @@ object MediaOps {
         // IllegalArgumentException on URIs MediaStore cannot validate
         // (file:// scanned items, vanished rows) — never let a rename
         // crash the UI; degrade to "no consent available" instead.
+        // Scanned items carry file:// uris: resolve to the canonical
+        // MediaStore row when indexed; rename the physical file when
+        // not (update() on a file:// uri throws).
+        val canonical = MediaRepository.resolveCanonicalUri(context, item.uri)
+        if (canonical == null) {
+            if (item.uri.scheme == "file") {
+                runCatching {
+                    val src = java.io.File(item.uri.path ?: return@runCatching)
+                    val dest = java.io.File(src.parentFile, finalName)
+                    if (src.exists() && !dest.exists() && src.renameTo(dest)) {
+                        android.media.MediaScannerConnection.scanFile(
+                            context, arrayOf(dest.absolutePath), null, null
+                        )
+                    }
+                }
+            }
+            return@withContext null
+        }
         fun writeConsent(): PendingIntent? {
             if (Build.VERSION.SDK_INT < 30) return null
-            if (item.uri.scheme != "content" || item.uri.authority != "media") return null
-            pendingRename = PendingRename(renameSeq.incrementAndGet(), item.uri, finalName)
+            pendingRename = PendingRename(renameSeq.incrementAndGet(), canonical, finalName)
             return runCatching {
-                MediaStore.createWriteRequest(context.contentResolver, listOf(item.uri))
+                MediaStore.createWriteRequest(context.contentResolver, listOf(canonical))
             }.onFailure {
                 android.util.Log.w("MediaOps", "createWriteRequest failed", it)
                 pendingRename = null
@@ -199,7 +216,7 @@ object MediaOps {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
             }
-            val rows = context.contentResolver.update(item.uri, values, null, null)
+            val rows = context.contentResolver.update(canonical, values, null, null)
             if (rows > 0) null else writeConsent()
         } catch (e: Exception) {
             writeConsent()

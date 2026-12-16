@@ -398,13 +398,18 @@ fun GalleryApp(intentTick: Int = 0) {
                     // forced a full rescan to bring them back.
                     val loadedPaths = loaded.mapNotNull { it.filePath }.toHashSet()
                     val loadedIds = loaded.mapTo(HashSet()) { it.id }
+                    val loadedPaths = loaded.mapNotNull { it.filePath }.toSet()
                     val scannedOnly = items.filter { item ->
                         // Scanned (unindexed) items carry file://
                         // uris; secondary-volume MediaStore items
                         // have negative ids too, so id sign cannot
-                        // tell them apart.
+                        // tell them apart. A scanned copy whose path
+                        // is now indexed must drop out — keeping it
+                        // duplicates the photo and pins stale state
+                        // (e.g. a favorite heart that never clears).
                         val scanned = item.uri.scheme == "file"
                         scanned && item.id !in loadedIds &&
+                            item.filePath !in loadedPaths &&
                             (item.filePath == null || java.io.File(item.filePath).exists())
                     }
                     val merged = if (scannedOnly.isEmpty()) loaded
@@ -412,7 +417,7 @@ fun GalleryApp(intentTick: Int = 0) {
                         .sortedByDescending { it.displayDateMs }
                     // App-local favorites overlay for unindexed files.
                     val localFavs = GalleryPrefs.localFavoritePaths(context)
-                    items = if (localFavs.isEmpty()) merged else merged.map { item ->
+                    items = merged.map { item ->
                         if (item.uri.scheme == "file" && item.filePath != null) {
                             item.copy(isFavorite = item.filePath in localFavs)
                         } else item
@@ -625,8 +630,7 @@ fun GalleryApp(intentTick: Int = 0) {
                         if (toMerge.isNotEmpty()) {
                             val localFavs = GalleryPrefs.localFavoritePaths(context)
                             val mergedBatch = MediaRepository.mergeScannedBatch(items, toMerge)
-                            items = if (localFavs.isEmpty()) mergedBatch
-                            else mergedBatch.map { item ->
+                            items = mergedBatch.map { item ->
                                 if (item.uri.scheme == "file" && item.filePath != null) {
                                     item.copy(isFavorite = item.filePath in localFavs)
                                 } else item
@@ -1184,9 +1188,13 @@ fun GalleryApp(intentTick: Int = 0) {
                             }
                         },
                         onFavorite = { item ->
+                            val target = !item.isFavorite
+                            items = items.map {
+                                if (it.id == item.id) it.copy(isFavorite = target) else it
+                            }
                             launchConsent(
                                 MediaRepository.favoriteRequest(
-                                    context, listOf(item.uri), !item.isFavorite
+                                    context, listOf(item.uri), target
                                 )
                             )
                         },
@@ -1790,6 +1798,9 @@ fun GalleryApp(intentTick: Int = 0) {
                                 albumPaths = albums.map { it.name to it.relativePath },
                                 onTrash = { item -> trashWithFeedback(listOf(item), true) },
                                 onFavorite = { item ->
+                                    items = items.map {
+                                        if (it.id == item.id) it.copy(isFavorite = true) else it
+                                    }
                                     launchConsent(
                                         MediaRepository.favoriteRequest(
                                             context, listOf(item.uri), true
@@ -3631,7 +3642,8 @@ internal fun ViewerScreen(
                                     else Icons.Filled.FavoriteBorder,
                                     label = "收藏",
                                     tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White,
-                                    showLabel = showLabels
+                                    showLabel = showLabels,
+                                    pulseKey = current.isFavorite
                                 ) { onFavorite(current) }
                                 ViewerAction(
                                     Icons.Filled.AutoAwesome, "增强", showLabel = showLabels
@@ -3951,8 +3963,23 @@ private fun ViewerAction(
     label: String,
     tint: Color = Color.White,
     showLabel: Boolean = true,
+    pulseKey: Any? = null,
     onClick: () -> Unit
 ) {
+    // Favorite heart pop: scale bounce + color crossfade whenever
+    // pulseKey flips, so a tap always shows visible feedback.
+    val pulse = remember { androidx.compose.animation.core.Animatable(1f) }
+    var firstPulse by remember { mutableStateOf(true) }
+    LaunchedEffect(pulseKey) {
+        if (pulseKey == null) return@LaunchedEffect
+        if (firstPulse) { firstPulse = false; return@LaunchedEffect }
+        pulse.snapTo(1f)
+        pulse.animateTo(1.45f, spring(dampingRatio = 0.35f, stiffness = Spring.StiffnessMedium))
+        pulse.animateTo(1f, spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium))
+    }
+    val animatedTint by androidx.compose.animation.animateColorAsState(
+        tint, label = "viewerActionTint"
+    )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -3962,7 +3989,13 @@ private fun ViewerAction(
             .clickable { onClick() }
             .padding(horizontal = 6.dp, vertical = 4.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(24.dp))
+        Icon(
+            icon, contentDescription = label, tint = animatedTint,
+            modifier = Modifier.size(24.dp)
+                .androidx.compose.ui.graphics.graphicsLayer {
+                    scaleX = pulse.value; scaleY = pulse.value
+                }
+        )
         if (showLabel) {
             Text(label, color = Color.White, fontSize = 11.sp, maxLines = 1)
         }

@@ -285,6 +285,10 @@ object MediaRepository {
 
     private data class ResolvedRow(val uri: Uri, val isTrashed: Boolean)
 
+    /** Canonical MediaStore uri for [uri], or null when unindexed. */
+    fun resolveCanonicalUri(context: Context, uri: Uri): Uri? =
+        resolveRow(context, uri)?.uri
+
     /** Resolves [uri] to a canonical MediaStore item URI, or null. */
     private fun resolveRow(context: Context, uri: Uri): ResolvedRow? {
         val resolver = context.contentResolver
@@ -744,7 +748,13 @@ object MediaRepository {
             val path = uri.path ?: return@forEach
             val indexed = rows.any { it.uri.path == path } ||
                 lookupUriByPath(context, path) != null
-            if (!indexed) GalleryPrefs.setLocalFavorite(context, path, favorite)
+            if (!indexed) {
+                GalleryPrefs.setLocalFavorite(context, path, favorite)
+            } else {
+                // MediaStore row exists: it is the source of truth,
+                // drop any stale local entry for this path.
+                GalleryPrefs.setLocalFavorite(context, path, false)
+            }
         }
         if (rows.isEmpty()) return null
         return applyFavorite(context, rows.map { it.uri }, favorite)
@@ -1012,29 +1022,77 @@ object MediaRepository {
             put(MediaStore.Files.FileColumns.RELATIVE_PATH, relativePath)
         }
         var needsConsent = false
+        val consentUris = mutableListOf<Uri>()
         uris.forEach { uri ->
+            // Scanned items carry file:// uris: ContentResolver.update
+            // on one throws IllegalArgumentException (crash, build-65).
+            // Resolve to the canonical MediaStore row first; truly
+            // unindexed files move physically + get scanned in.
+            val row = resolveRow(context, uri)
+            if (row == null) {
+                if (uri.scheme == "file") moveFilePhysically(context, uri, relativePath)
+                return@forEach
+            }
             try {
-                val rows = context.contentResolver.update(uri, values, null, null)
-                if (rows == 0) needsConsent = true
+                val rows = context.contentResolver.update(row.uri, values, null, null)
+                if (rows == 0) {
+                    needsConsent = true
+                    consentUris += row.uri
+                }
             } catch (e: SecurityException) {
                 needsConsent = true
+                consentUris += row.uri
+            } catch (e: IllegalArgumentException) {
+                android.util.Log.w("MediaRepository", "move update bad uri", e)
             }
         }
         if (!needsConsent) return@withContext null
         if (Build.VERSION.SDK_INT >= 30) {
-            // Same hardening as the other requests: canonical URIs only,
-            // and a failed request degrades to "no consent" instead of
-            // crashing the caller (build-39).
-            val canonical = sanitizeRequestUris(context, uris).map { it.uri }
-            if (canonical.isEmpty()) return@withContext null
-            pendingMove = PendingMove(moveSeq.incrementAndGet(), canonical, relativePath)
+            if (consentUris.isEmpty()) return@withContext null
+            pendingMove = PendingMove(moveSeq.incrementAndGet(), consentUris, relativePath)
             runCatching {
-                MediaStore.createWriteRequest(context.contentResolver, canonical)
+                MediaStore.createWriteRequest(context.contentResolver, consentUris)
             }.onFailure {
                 android.util.Log.w("MediaRepository", "createWriteRequest failed", it)
                 pendingMove = null
             }.getOrNull()
         } else null
+    }
+
+    /** Move an unindexed file into [relativePath] and scan it in. */
+    private fun moveFilePhysically(context: Context, uri: Uri, relativePath: String) {
+        runCatching {
+            val srcPath = uri.path ?: return
+            val src = java.io.File(srcPath)
+            if (!src.exists()) return
+            val destDir = java.io.File(
+                android.os.Environment.getExternalStorageDirectory(), relativePath
+            )
+            destDir.mkdirs()
+            var dest = java.io.File(destDir, src.name)
+            if (dest.absolutePath == src.absolutePath) return
+            var n = 1
+            while (dest.exists()) {
+                val base = src.nameWithoutExtension
+                val ext = src.extension
+                dest = java.io.File(
+                    destDir, if (ext.isEmpty()) "$base ($n)" else "$base ($n).$ext"
+                )
+                n++
+            }
+            val moved = src.renameTo(dest) || run {
+                src.copyTo(dest, overwrite = false)
+                src.delete()
+                dest.exists()
+            }
+            if (moved) {
+                android.media.MediaScannerConnection.scanFile(
+                    context, arrayOf(dest.absolutePath), null, null
+                )
+            }
+        }.onFailure {
+            android.util.Log.w("MediaRepository", "physical move failed", it)
+        }
     }
 
     /** Retry only if [requestId] is the staged move's id (consent approved). */
