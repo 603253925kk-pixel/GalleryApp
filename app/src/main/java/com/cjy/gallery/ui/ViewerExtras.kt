@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -56,14 +57,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.cjy.gallery.data.GalleryPrefs
@@ -113,12 +112,16 @@ fun DetailsSheet(item: MediaItem, onDismiss: () -> Unit) {
             exif = MediaOps.readExif(context, item)
         }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Color(0xFF1C1C1E)) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    ) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            Text("详情", color = Color.White, fontSize = 18.sp)
+            Text("详情", color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
             DetailRow("文件名", item.name)
             DetailRow("大小", formatBytes(item.sizeBytes))
@@ -161,9 +164,22 @@ fun DetailsSheet(item: MediaItem, onDismiss: () -> Unit) {
 
 @Composable
 private fun DetailRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
-        Text(label, color = Color.Gray, fontSize = 14.sp, modifier = Modifier.size(width = 84.dp, height = 20.dp))
-        Text(value, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(0.35f)
+        )
+        Text(
+            value,
+            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(0.65f)
+        )
     }
 }
 
@@ -199,7 +215,7 @@ fun OcrDialog(item: MediaItem, onDismiss: () -> Unit) {
                     failed -> Text("识别失败")
                     text == null -> Text("识别中…")
                     text!!.isBlank() -> Text("没有识别到文字")
-                    else -> Text(text!!, fontSize = 15.sp)
+                    else -> Text(text!!, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         },
@@ -226,16 +242,20 @@ fun AlbumPickerSheet(
     onDismiss: () -> Unit,
     onPick: (String) -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Color(0xFF1C1C1E)) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
-            Text(title, color = Color.White, fontSize = 17.sp)
+            Text(title, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
             LazyColumn(Modifier.height(360.dp)) {
                 items(albums) { (name, path) ->
                     Text(
                         name,
-                        color = Color.White,
-                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.fillMaxWidth()
                             .clickable { onPick(path) }
                             .padding(vertical = 12.dp)
@@ -302,12 +322,12 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().background(Color.Black)) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = MaterialTheme.colorScheme.onBackground)
             }
-            Text("隐藏相册", color = Color.White, fontSize = 18.sp)
+            Text("隐藏相册", color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.titleLarge)
         }
         if (!unlocked) {
             Column(
@@ -315,12 +335,13 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
+                Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(48.dp))
                 Spacer(Modifier.height(16.dp))
                 if (needsPinSetup) {
                     Text(
                         "首次使用隐藏相册，请先设置一个 PIN",
-                        color = Color.White, fontSize = 15.sp
+                        color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
@@ -372,9 +393,12 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                 }
             }
         } else if (entries.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("隐藏相册是空的\n在查看照片时从菜单选择「隐藏」即可移入", color = Color.Gray)
-            }
+            EmptyState(
+                icon = Icons.Filled.Lock,
+                title = "还没有隐藏的照片",
+                description = "在查看器里点「隐藏」后，照片会出现在这里",
+                modifier = Modifier.fillMaxSize()
+            )
         } else {
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
@@ -424,8 +448,9 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                 }
                 Column {
                     Box(
-                        Modifier.fillMaxWidth().aspectRatio(1f).background(Color.DarkGray)
-                            .clip(RoundedCornerShape(2.dp))
+                        Modifier.fillMaxWidth().aspectRatio(1f)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clip(RoundedCornerShape(8.dp))
                     ) {
                         bmp?.let {
                             Image(
@@ -446,7 +471,7 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                                 }
                             }
                         }) {
-                            Icon(Icons.Filled.RestoreFromTrash, contentDescription = "恢复", tint = Color.White)
+                            Icon(Icons.Filled.RestoreFromTrash, contentDescription = "恢复", tint = MaterialTheme.colorScheme.onSurface)
                         }
                         IconButton(onClick = { pendingDelete = entry }) {
                             Icon(Icons.Filled.Delete, contentDescription = "彻底删除", tint = MaterialTheme.colorScheme.error)

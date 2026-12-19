@@ -22,13 +22,16 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -95,6 +98,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.ContentCopy
@@ -111,6 +116,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -180,7 +186,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -976,7 +981,7 @@ fun GalleryApp(intentTick: Int = 0) {
     } ?: layoutModeForWidth(configForLayout.screenWidthDp)
     val twoPane = layoutMode.twoPane
 
-    MaterialTheme(colorScheme = colorScheme) {
+    MaterialTheme(colorScheme = colorScheme, typography = GalleryTypography) {
       CompositionLocalProvider(
         LocalImageLoader provides imageLoader,
         LocalFoldState provides foldState,
@@ -1112,6 +1117,13 @@ fun GalleryApp(intentTick: Int = 0) {
                 ) {
                     PhotoGrid(
                         items = shown,
+                        searchQuery = searchQuery,
+                        onRescan = {
+                            scope.launch {
+                                reload()
+                                runFolderScan()
+                            }
+                        },
                         gridState = photosGridState,
                         // Inner screen fits more columns; pinch still
                         // adjusts the base count.
@@ -1319,7 +1331,7 @@ fun GalleryApp(intentTick: Int = 0) {
                     ) { sel ->
                     if (sel) {
                         TopAppBar(
-                            title = { Text("已选 ${selection.size} 项") },
+                            title = { Text("已选 ${selection.size} 项", style = MaterialTheme.typography.titleMedium) },
                             navigationIcon = {
                                 IconButton(onClick = { selection = emptySet() }) {
                                     Icon(Icons.Filled.Close, contentDescription = "取消选择")
@@ -1448,12 +1460,12 @@ fun GalleryApp(intentTick: Int = 0) {
                                     // Non-blocking progress chip: the
                                     // grid stays fully usable meanwhile.
                                     Surface(
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = RoundedCornerShape(8.dp),
                                         color = MaterialTheme.colorScheme.secondaryContainer
                                     ) {
                                         Text(
                                             "后台扫描中 · 已发现 $scannedCount",
-                                            fontSize = 12.sp,
+                                            style = MaterialTheme.typography.labelSmall,
                                             modifier = Modifier.padding(
                                                 horizontal = 10.dp, vertical = 4.dp
                                             )
@@ -1586,7 +1598,7 @@ fun GalleryApp(intentTick: Int = 0) {
                             Text(
                                 "已选 ${selection.size} 项 · 共 " +
                                     formatBytes(selectedItems.sumOf { it.sizeBytes }),
-                                fontSize = 13.sp,
+                                style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f)
                             )
                             TextButton(onClick = {
@@ -1728,10 +1740,15 @@ fun GalleryApp(intentTick: Int = 0) {
                         Modifier.align(Alignment.Center).padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text("照片加载失败", fontSize = 17.sp)
+                        Text(
+                            "照片加载失败",
+                            style = MaterialTheme.typography.titleLarge
+                        )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            loadError ?: "", color = Color.Gray, fontSize = 13.sp
+                            loadError ?: "",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
                         )
                         Spacer(Modifier.height(16.dp))
                         Button(onClick = { scope.launch { loading = true; reload() } }) {
@@ -2055,7 +2072,7 @@ fun GalleryApp(intentTick: Int = 0) {
             }
             AlertDialog(
                 onDismissRequest = { showMovePicker = false },
-                title = { Text("移动到相册") },
+                title = { Text("移动到相册", style = MaterialTheme.typography.titleMedium) },
                 text = {
                     Column {
                         OutlinedTextField(
@@ -2084,14 +2101,16 @@ fun GalleryApp(intentTick: Int = 0) {
                         if (visibleTargets.isEmpty()) {
                             Text(
                                 "没有匹配的相册",
-                                color = Color.Gray,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.padding(vertical = 16.dp)
                             )
                         }
                         if (visibleTargets.isNotEmpty()) {
                             Text(
                                 "长按相册可删除",
-                                color = Color.Gray, fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.padding(bottom = 4.dp)
                             )
                         }
@@ -2113,7 +2132,11 @@ fun GalleryApp(intentTick: Int = 0) {
                                         modifier = Modifier.size(24.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
-                                    Text(name, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                                    Text(
+                                        name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
                             }
                         }
@@ -2127,7 +2150,7 @@ fun GalleryApp(intentTick: Int = 0) {
             pendingDeleteAlbum?.let { (delName, delPath) ->
                 AlertDialog(
                     onDismissRequest = { pendingDeleteAlbum = null },
-                    title = { Text("删除相册？") },
+                    title = { Text("删除相册？", style = MaterialTheme.typography.titleMedium) },
                     text = { Text("相册「$delName」里的照片会移到「Pictures」根目录，不会被删除。") },
                     confirmButton = {
                         TextButton(onClick = {
@@ -2160,7 +2183,7 @@ fun GalleryApp(intentTick: Int = 0) {
             var albumName by remember { mutableStateOf("") }
             AlertDialog(
                 onDismissRequest = { showCreateAlbum = false },
-                title = { Text("新建相册") },
+                title = { Text("新建相册", style = MaterialTheme.typography.titleMedium) },
                 text = {
                     OutlinedTextField(
                         value = albumName,
@@ -2190,7 +2213,7 @@ fun GalleryApp(intentTick: Int = 0) {
             var showDelete by remember { mutableStateOf(false) }
             AlertDialog(
                 onDismissRequest = { albumMenuTarget = null },
-                title = { Text(album.name) },
+                title = { Text(album.name, style = MaterialTheme.typography.titleMedium) },
                 text = {
                     Column {
                         TextButton(onClick = { showRename = true }) { Text("重命名相册") }
@@ -2221,7 +2244,7 @@ fun GalleryApp(intentTick: Int = 0) {
             if (showRename) {
                 AlertDialog(
                     onDismissRequest = { showRename = false },
-                    title = { Text("重命名相册") },
+                    title = { Text("重命名相册", style = MaterialTheme.typography.titleMedium) },
                     text = {
                         OutlinedTextField(
                             value = renameText,
@@ -2255,7 +2278,7 @@ fun GalleryApp(intentTick: Int = 0) {
             if (showDelete) {
                 AlertDialog(
                     onDismissRequest = { showDelete = false },
-                    title = { Text("删除相册？") },
+                    title = { Text("删除相册？", style = MaterialTheme.typography.titleMedium) },
                     text = { Text("相册里的照片会移到「Pictures」根目录，不会被删除。") },
                     confirmButton = {
                         TextButton(onClick = {
@@ -2424,7 +2447,7 @@ fun GalleryApp(intentTick: Int = 0) {
                     Text(
                         if (pickMultiple) "已选 ${selection.size} 项"
                         else "点一张照片即可",
-                        fontSize = 14.sp
+                        style = MaterialTheme.typography.bodyMedium
                     )
                     if (pickMultiple) {
                         Button(
@@ -2472,7 +2495,10 @@ fun GalleryApp(intentTick: Int = 0) {
                 spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
             ) { it / 10 } + fadeOut(tween(150))
         ) {
-            Box(Modifier.fillMaxSize().background(Color.Black)) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
                 HiddenAlbumScreen(
                     onClose = { showHidden = false },
                     onRestored = {
@@ -2486,7 +2512,7 @@ fun GalleryApp(intentTick: Int = 0) {
         if (showManageMediaTip) {
             AlertDialog(
                 onDismissRequest = { showManageMediaTip = false },
-                title = { Text("开启无弹窗整理") },
+                title = { Text("开启无弹窗整理", style = MaterialTheme.typography.titleMedium) },
                 text = {
                     Text(
                         "开启「媒体管理」权限后，删除/收藏/移动照片时不用每张都点确认，" +
@@ -2526,7 +2552,7 @@ private fun AccessBanner(text: String, actionLabel: String, onAction: () -> Unit
         Text(
             text,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 12.sp,
+            style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.weight(1f)
         )
         TextButton(onClick = onAction) { Text(actionLabel) }
@@ -2567,12 +2593,17 @@ internal fun externalViewItem(
 
 @Composable
 private fun PermissionScreen(onRequest: () -> Unit) {
-    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("拉画相册需要读取照片和视频", color = Color.White, fontSize = 18.sp)
-            Spacer(Modifier.height(16.dp))
-            Button(onClick = onRequest) { Text("授权") }
-        }
+    Box(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+        contentAlignment = Alignment.Center
+    ) {
+        EmptyState(
+            icon = Icons.Filled.PhotoLibrary,
+            title = "需要照片权限",
+            description = "拉画相册需要读取照片和视频，才能显示你的相册",
+            actionLabel = "去设置授权",
+            onAction = onRequest
+        )
     }
 }
 
@@ -2580,6 +2611,8 @@ private fun PermissionScreen(onRequest: () -> Unit) {
 @Composable
 private fun PhotoGrid(
     items: List<MediaItem>,
+    searchQuery: String = "",
+    onRescan: (() -> Unit)? = null,
     gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
     columns: Int,
     groupMode: GroupMode,
@@ -2596,7 +2629,21 @@ private fun PhotoGrid(
 ) {
     if (items.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (searchQuery.isNotBlank()) {
+                EmptyState(
+                    icon = Icons.Filled.SearchOff,
+                    title = "没有找到「${searchQuery.trim()}」",
+                    description = "换个关键词试试，或清空搜索看全部照片"
+                )
+            } else {
+                EmptyState(
+                    icon = Icons.Filled.PhotoLibrary,
+                    title = "还没有照片",
+                    description = "没有扫描到照片和视频，重新扫描一次试试",
+                    actionLabel = if (onRescan != null) "重新扫描" else null,
+                    onAction = onRescan
+                )
+            }
         }
         return
     }
@@ -2634,8 +2681,7 @@ private fun PhotoGrid(
                     Text(
                         label,
                         color = MaterialTheme.colorScheme.onBackground,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
+                        style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                     )
                 }
@@ -2735,7 +2781,7 @@ private fun GridThumb(
                             com.cjy.gallery.data.FormatSupport
                                 .extOf(item.name).uppercase(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -2745,7 +2791,7 @@ private fun GridThumb(
         if (item.isVideo) {
             Row(
                 Modifier.align(Alignment.BottomEnd).padding(4.dp)
-                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2755,7 +2801,11 @@ private fun GridThumb(
                     tint = Color.White,
                     modifier = Modifier.size(14.dp)
                 )
-                Text(formatTime(item.durationMs), color = Color.White, fontSize = 11.sp)
+                Text(
+                    formatTime(item.durationMs),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
         }
         if (item.isFavorite) {
@@ -2776,11 +2826,11 @@ private fun GridThumb(
             Text(
                 badge,
                 color = Color.White,
-                fontSize = 10.sp,
+                style = MaterialTheme.typography.labelSmall,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(4.dp)
-                    .background(Color(0xCCB71C1C))
+                    .background(Color(0xCCB71C1C), RoundedCornerShape(8.dp))
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             )
         }
@@ -2986,7 +3036,10 @@ private fun BatchSubtitleSheet(
     val canStart = selected != null && selected.missing.isNotEmpty() &&
         modelReady && !enqueuing
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    ) {
         Column(
             Modifier
                 .fillMaxWidth()
@@ -2994,12 +3047,12 @@ private fun BatchSubtitleSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
         ) {
-            Text("批量生成字幕", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("批量生成字幕", style = MaterialTheme.typography.titleMedium)
             Text(
                 "选一个相册，把里面还没有字幕的视频加入后台生成队列；" +
                     "已有字幕的会自动跳过。",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
             )
             if (loaded == null) {
@@ -3009,7 +3062,10 @@ private fun BatchSubtitleSheet(
                 ) {
                     CircularProgressIndicator(Modifier.size(20.dp))
                     Spacer(Modifier.width(12.dp))
-                    Text("正在统计各相册的字幕情况…", fontSize = 14.sp)
+                    Text(
+                        "正在统计各相册的字幕情况…",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
             } else {
                 OutlinedTextField(
@@ -3028,7 +3084,7 @@ private fun BatchSubtitleSheet(
                         if (query.isBlank()) "没有带视频的相册"
                         else "没有匹配的相册",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(vertical = 16.dp)
                     )
                 }
@@ -3054,7 +3110,7 @@ private fun BatchSubtitleSheet(
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     opt.name,
-                                    fontSize = 15.sp,
+                                    style = MaterialTheme.typography.bodyMedium,
                                     color = if (selectable) {
                                         MaterialTheme.colorScheme.onSurface
                                     } else {
@@ -3073,7 +3129,7 @@ private fun BatchSubtitleSheet(
                                                 "未生成 0 · 无法生成 ${opt.unusable} 个"
                                         else -> "都有字幕了"
                                     },
-                                    fontSize = 12.sp,
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -3086,7 +3142,7 @@ private fun BatchSubtitleSheet(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                Text("生成档位", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("生成档位", style = MaterialTheme.typography.titleMedium)
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(top = 6.dp)
@@ -3129,7 +3185,7 @@ private fun BatchSubtitleSheet(
                     ) {
                         Text(
                             "当前档位模型还没下载",
-                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.weight(1f)
                         )
@@ -3141,10 +3197,13 @@ private fun BatchSubtitleSheet(
                     modifier = Modifier.padding(top = 10.dp)
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("同时翻译（中文）", fontSize = 14.sp)
+                        Text(
+                            "同时翻译（中文）",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
                         Text(
                             "关掉只生成原文字幕",
-                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -3161,7 +3220,7 @@ private fun BatchSubtitleSheet(
                             } else {
                                 ""
                             },
-                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -3171,15 +3230,13 @@ private fun BatchSubtitleSheet(
                         val target = selected ?: return@Button
                         enqueuing = true
                         scope.launch {
-                            var queued = 0
-                            var alreadyQueued = 0
-                            kotlinx.coroutines.withContext(
+                            val result = kotlinx.coroutines.withContext(
                                 kotlinx.coroutines.Dispatchers.IO
                             ) {
-                                target.missing.forEach { v ->
-                                    val ok = com.cjy.gallery.subtitle.SubtitleGenQueue
-                                        .enqueue(
-                                            context,
+                                com.cjy.gallery.subtitle.SubtitleGenQueue
+                                    .enqueueBatch(
+                                        context,
+                                        items = target.missing.map { v ->
                                             com.cjy.gallery.subtitle.SubtitleGenQueue
                                                 .GenItem(
                                                     cacheKey = v.cacheKey,
@@ -3187,17 +3244,21 @@ private fun BatchSubtitleSheet(
                                                     name = v.name,
                                                     modelId = model.id,
                                                     translate = translate,
-                                                    durationMs = v.durationMs
+                                                    durationMs = v.durationMs,
+                                                    batchId = null
                                                 )
-                                        )
-                                    if (ok) queued++ else alreadyQueued++
-                                }
+                                        },
+                                        batchName = target.name,
+                                        skipped = target.skippedHasSubtitle
+                                    )
                             }
                             val msg = buildString {
-                                append("已加入队列 $queued 个")
+                                append(
+                                    "已加入队列 ${result.queued + result.adopted} 个"
+                                )
                                 append(" · 跳过已有 ${target.skippedHasSubtitle} 个")
-                                if (alreadyQueued > 0) {
-                                    append(" · 已在队列 $alreadyQueued 个")
+                                if (result.activeSkipped > 0) {
+                                    append(" · 正在生成 ${result.activeSkipped} 个")
                                 }
                                 if (target.unusable > 0) {
                                     append(" · 无法生成 ${target.unusable} 个")
@@ -3275,7 +3336,17 @@ private fun AlbumRail(
     var customMenu by remember {
         mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
     }
-    val custom = remember(items) { GalleryPrefs.customAlbums(context) }
+    // Bumped after rename/delete so the registry re-reads at once.
+    var customRefresh by remember { mutableIntStateOf(0) }
+    var renameCustom by remember {
+        mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
+    }
+    var deleteCustom by remember {
+        mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
+    }
+    val custom = remember(items, customRefresh) {
+        GalleryPrefs.customAlbums(context)
+    }
     var dropHighlight by remember { mutableStateOf<String?>(null) }
     val allSelected = albumFilter == null && albumPathFilter == null &&
         collectionFilter == null
@@ -3361,17 +3432,19 @@ private fun AlbumRail(
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    name, fontSize = 14.sp, maxLines = 1,
+                    name, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    subtitle, fontSize = 11.sp, maxLines = 1,
+                    subtitle, style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             if (highlighted) {
                 Text(
-                    "松手移动", fontSize = 11.sp,
+                    "松手移动", style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
@@ -3381,7 +3454,8 @@ private fun AlbumRail(
     @Composable
     fun RailHeader(text: String) {
         Text(
-            text, fontWeight = FontWeight.Bold, fontSize = 13.sp,
+            text, fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         )
@@ -3521,7 +3595,7 @@ private fun AlbumRail(
         }
         Text(
             "长按照片拖到相册上即可移动；多选后拖动移动整批",
-            fontSize = 11.sp,
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         )
@@ -3529,7 +3603,7 @@ private fun AlbumRail(
     collectionMenu?.let { kind ->
         AlertDialog(
             onDismissRequest = { collectionMenu = null },
-            title = { Text(collectionLabel(kind)) },
+            title = { Text(collectionLabel(kind), style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column {
                     TextButton(onClick = {
@@ -3551,7 +3625,7 @@ private fun AlbumRail(
     customMenu?.let { c ->
         AlertDialog(
             onDismissRequest = { customMenu = null },
-            title = { Text(c.name) },
+            title = { Text(c.name, style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column {
                     TextButton(onClick = {
@@ -3560,13 +3634,87 @@ private fun AlbumRail(
                     }) { Text("打开") }
                     TextButton(onClick = {
                         customMenu = null
+                        renameCustom = c
+                    }) { Text("重命名") }
+                    TextButton(onClick = {
+                        customMenu = null
                         onBatchSubtitles("path:${c.relativePath}")
                     }) { Text("批量生成字幕") }
+                    TextButton(onClick = {
+                        customMenu = null
+                        deleteCustom = c
+                    }) {
+                        Text(
+                            "删除",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             },
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { customMenu = null }) { Text("关闭") }
+            }
+        )
+    }
+    renameCustom?.let { c ->
+        var renameText by remember(c.relativePath) { mutableStateOf(c.name) }
+        AlertDialog(
+            onDismissRequest = { renameCustom = null },
+            title = {
+                Text("重命名相册", style = MaterialTheme.typography.titleMedium)
+            },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (renameText.isNotBlank()) {
+                        GalleryPrefs.renameCustomAlbum(
+                            context, c.relativePath, renameText
+                        )
+                        customRefresh++
+                        Toast.makeText(
+                            context, "相册已重命名", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    renameCustom = null
+                }) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameCustom = null }) { Text("取消") }
+            }
+        )
+    }
+    deleteCustom?.let { c ->
+        AlertDialog(
+            onDismissRequest = { deleteCustom = null },
+            title = {
+                Text("删除相册？", style = MaterialTheme.typography.titleMedium)
+            },
+            text = { Text("只删除相册记录，照片文件保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    GalleryPrefs.removeCustomAlbum(context, c.relativePath)
+                    customRefresh++
+                    if (albumPathFilter == c.relativePath) onSelectAll()
+                    deleteCustom = null
+                    Toast.makeText(
+                        context, "相册已删除，照片文件保留", Toast.LENGTH_SHORT
+                    ).show()
+                }) {
+                    Text(
+                        "删除相册",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCustom = null }) { Text("取消") }
             }
         )
     }
@@ -3587,16 +3735,26 @@ private fun AlbumList(
 ) {
     val context = LocalContext.current
     // Long-press menus for smart collections / custom albums
-    // (system albums use the host menu). Full rename/delete for
-    // custom albums stays a later batch; the batch-subtitle
-    // entry ships now.
+    // (system albums use the host menu). Custom albums get
+    // rename/delete here (audit item 15); smart collections keep
+    // open/batch-subtitles only.
     var collectionMenu by remember { mutableStateOf<CollectionKind?>(null) }
     var customMenu by remember {
         mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
     }
+    // Bumped after rename/delete so the registry re-reads at once.
+    var customRefresh by remember { mutableIntStateOf(0) }
+    var renameCustom by remember {
+        mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
+    }
+    var deleteCustom by remember {
+        mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
+    }
     // Re-read custom albums whenever items change so a just-created album
     // appears without leaving the tab.
-    val custom = remember(items) { GalleryPrefs.customAlbums(context) }
+    val custom = remember(items, customRefresh) {
+        GalleryPrefs.customAlbums(context)
+    }
     val collections = listOf(
         CollectionKind.FAVORITES to items.count { it.isFavorite },
         CollectionKind.SCREENSHOTS to items.count { isScreenshot(it) },
@@ -3615,24 +3773,30 @@ private fun AlbumList(
         item(span = { GridItemSpan(2) }) {
             Text(
                 "智能相册",
-                fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
             )
         }
         items(collections, key = { it.first.name }) { (kind, count) ->
-            val cover = when (kind) {
-                CollectionKind.FAVORITES -> items.firstOrNull { it.isFavorite }
-                CollectionKind.SCREENSHOTS -> items.firstOrNull { isScreenshot(it) }
-                CollectionKind.DOWNLOADS -> items.firstOrNull { isDownload(it) }
-                CollectionKind.VIDEOS -> items.firstOrNull { it.isVideo }
-                CollectionKind.GIF -> items.firstOrNull { isGif(it) }
-                CollectionKind.LARGE -> items.maxByOrNull { it.sizeBytes }
+            val kindItems = when (kind) {
+                CollectionKind.FAVORITES -> items.filter { it.isFavorite }
+                CollectionKind.SCREENSHOTS -> items.filter { isScreenshot(it) }
+                CollectionKind.DOWNLOADS -> items.filter { isDownload(it) }
+                CollectionKind.VIDEOS -> items.filter { it.isVideo }
+                CollectionKind.GIF -> items.filter { isGif(it) }
+                CollectionKind.LARGE ->
+                    items.sortedByDescending { it.sizeBytes }.take(100)
             }
             AlbumCard(
                 name = collectionLabel(kind),
-                subtitle = "$count 项",
-                coverItem = cover,
+                subtitle = if (count == 0) {
+                    "暂无"
+                } else {
+                    formatBytes(kindItems.sumOf { it.sizeBytes })
+                },
+                coverItem = kindItems.firstOrNull(),
+                count = count,
                 onClick = { onOpenCollection(kind) },
                 onLongClick = { collectionMenu = kind }
             )
@@ -3650,10 +3814,20 @@ private fun AlbumList(
         item(span = { GridItemSpan(2) }) {
             Text(
                 "我的相册",
-                fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
             )
+        }
+        if (custom.isEmpty() && albums.isEmpty()) {
+            item(span = { GridItemSpan(2) }, key = "albums-empty") {
+                EmptyState(
+                    icon = Icons.Filled.Collections,
+                    title = "还没有相册",
+                    description = "新建相册后会显示在这里",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
         // M20: custom albums always render, with live count/cover — they
         // used to vanish from "我的相册" as soon as photos moved in.
@@ -3664,11 +3838,12 @@ private fun AlbumList(
             AlbumCard(
                 name = c.name,
                 subtitle = if (albumItems.isEmpty()) {
-                    "0 项 · 把照片移进来"
+                    "把照片移进来"
                 } else {
-                    "${albumItems.size} 项"
+                    formatBytes(albumItems.sumOf { it.sizeBytes })
                 },
                 coverItem = albumItems.firstOrNull(),
+                count = albumItems.size,
                 onClick = { onOpenPath(c.relativePath) },
                 onLongClick = { customMenu = c }
             )
@@ -3679,8 +3854,9 @@ private fun AlbumList(
             val cover = albumItems.firstOrNull { it.id == coverId } ?: albumItems.firstOrNull()
             AlbumCard(
                 name = album.name,
-                subtitle = "${album.count} 项 · ${formatBytes(albumItems.sumOf { it.sizeBytes })}",
+                subtitle = formatBytes(albumItems.sumOf { it.sizeBytes }),
                 coverItem = cover,
+                count = album.count,
                 onClick = { onOpenAlbum(album.bucketId) },
                 onLongClick = { onAlbumMenu(album) }
             )
@@ -3689,7 +3865,7 @@ private fun AlbumList(
     collectionMenu?.let { kind ->
         AlertDialog(
             onDismissRequest = { collectionMenu = null },
-            title = { Text(collectionLabel(kind)) },
+            title = { Text(collectionLabel(kind), style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column {
                     TextButton(onClick = {
@@ -3711,7 +3887,7 @@ private fun AlbumList(
     customMenu?.let { c ->
         AlertDialog(
             onDismissRequest = { customMenu = null },
-            title = { Text(c.name) },
+            title = { Text(c.name, style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column {
                     TextButton(onClick = {
@@ -3720,13 +3896,86 @@ private fun AlbumList(
                     }) { Text("打开") }
                     TextButton(onClick = {
                         customMenu = null
+                        renameCustom = c
+                    }) { Text("重命名") }
+                    TextButton(onClick = {
+                        customMenu = null
                         onBatchSubtitles("path:${c.relativePath}")
                     }) { Text("批量生成字幕") }
+                    TextButton(onClick = {
+                        customMenu = null
+                        deleteCustom = c
+                    }) {
+                        Text(
+                            "删除",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             },
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { customMenu = null }) { Text("关闭") }
+            }
+        )
+    }
+    renameCustom?.let { c ->
+        var renameText by remember(c.relativePath) { mutableStateOf(c.name) }
+        AlertDialog(
+            onDismissRequest = { renameCustom = null },
+            title = {
+                Text("重命名相册", style = MaterialTheme.typography.titleMedium)
+            },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (renameText.isNotBlank()) {
+                        GalleryPrefs.renameCustomAlbum(
+                            context, c.relativePath, renameText
+                        )
+                        customRefresh++
+                        Toast.makeText(
+                            context, "相册已重命名", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    renameCustom = null
+                }) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameCustom = null }) { Text("取消") }
+            }
+        )
+    }
+    deleteCustom?.let { c ->
+        AlertDialog(
+            onDismissRequest = { deleteCustom = null },
+            title = {
+                Text("删除相册？", style = MaterialTheme.typography.titleMedium)
+            },
+            text = { Text("只删除相册记录，照片文件保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    GalleryPrefs.removeCustomAlbum(context, c.relativePath)
+                    customRefresh++
+                    deleteCustom = null
+                    Toast.makeText(
+                        context, "相册已删除，照片文件保留", Toast.LENGTH_SHORT
+                    ).show()
+                }) {
+                    Text(
+                        "删除相册",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCustom = null }) { Text("取消") }
             }
         )
     }
@@ -3739,12 +3988,14 @@ private fun AlbumCard(
     subtitle: String,
     coverItem: MediaItem?,
     lockIcon: Boolean = false,
+    count: Int? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     Column(
         Modifier
             .padding(4.dp)
+            .clip(RoundedCornerShape(12.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         Box(
@@ -3793,10 +4044,33 @@ private fun AlbumCard(
                     )
                 }
             }
+            if (count != null && count > 0) {
+                Text(
+                    "$count",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .background(
+                            Color.Black.copy(alpha = 0.45f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
         }
         Spacer(Modifier.height(4.dp))
-        Text(name, color = MaterialTheme.colorScheme.onBackground, fontSize = 15.sp)
-        Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+        Text(
+            name,
+            color = MaterialTheme.colorScheme.onBackground,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Text(
+            subtitle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium
+        )
     }
 }
 
@@ -3837,7 +4111,8 @@ private fun ViewerRail(
             }
             Text(
                 "全部媒体 · ${items.size}",
-                color = Color.White, fontSize = 14.sp,
+                color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -3865,7 +4140,7 @@ private fun ViewerRail(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
-                        Modifier.size(52.dp).clip(RoundedCornerShape(6.dp))
+                        Modifier.size(52.dp).clip(RoundedCornerShape(8.dp))
                             .background(Color.DarkGray),
                         contentAlignment = Alignment.Center
                     ) {
@@ -3895,7 +4170,8 @@ private fun ViewerRail(
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            item.name, color = Color.White, fontSize = 13.sp,
+                            item.name, color = Color.White,
+                            style = MaterialTheme.typography.bodySmall,
                             maxLines = 1
                         )
                         Text(
@@ -3904,7 +4180,9 @@ private fun ViewerRail(
                             } else {
                                 monthLabel(item.displayDateMs)
                             },
-                            color = Color.Gray, fontSize = 11.sp, maxLines = 1
+                            color = Color.Gray,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
                         )
                     }
                     if (item.isFavorite) {
@@ -3918,7 +4196,8 @@ private fun ViewerRail(
         }
         Text(
             "点缩略图切换 · 右侧大图可左右滑",
-            color = Color.Gray, fontSize = 11.sp,
+            color = Color.Gray,
+            style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         )
     }
@@ -3963,7 +4242,14 @@ internal fun ViewerScreen(
     var showWallpaper by remember { mutableStateOf(false) }
     var moveMode by remember { mutableStateOf<String?>(null) } // "move" | "copy"
     var slideshow by remember { mutableStateOf(false) }
-    var dragY by remember { mutableFloatStateOf(0f) }
+    // Swipe-down-to-close offset. Animatable so release springs
+    // back (or flies out) instead of snapping (audit item 9).
+    // dragAccum is the synchronous gesture truth; the Animatable
+    // mirrors it via snapTo (launching snapTo per drag event can
+    // otherwise read a not-yet-applied value and lose increments).
+    val dragY = remember { Animatable(0f) }
+    var dragAccum by remember { mutableFloatStateOf(0f) }
+    var swipeClosing by remember { mutableStateOf(false) }
     var backProgress by remember { mutableFloatStateOf(0f) }
     var showMediaStrip by remember { mutableStateOf(false) }
     var shareTarget by remember { mutableStateOf<MediaItem?>(null) }
@@ -3978,6 +4264,9 @@ internal fun ViewerScreen(
     val config = LocalConfiguration.current
     val landscape = config.screenWidthDp > config.screenHeightDp
     val showLabels = LocalDensity.current.fontScale <= 1.3f && !landscape
+    // Swipe-down close travel: 60% of the screen height, alpha
+    // fading to 0 over the same distance (linked to dragY below).
+    val screenHeightPx = config.screenHeightDp * LocalDensity.current.density
 
     fun deleteWithUndo(item: MediaItem) {
         if (item.filePath == null && item.uri.scheme != "content") {
@@ -4065,20 +4354,62 @@ internal fun ViewerScreen(
             .graphicsLayer {
                 scaleX = dismissScale
                 scaleY = dismissScale
-                alpha = 1f - 0.35f * backProgress
-                translationY = dragY
+                // Fade is linked to dragY: fully transparent once
+                // the stage has travelled 60% of the screen.
+                val dragFade = 1f - (dragY.value / (screenHeightPx * 0.6f))
+                    .coerceIn(0f, 1f)
+                alpha = (1f - 0.35f * backProgress) * dragFade
+                translationY = dragY.value
             }
             .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragEnd = {
-                        if (dragY > 220f) onClose()
-                        dragY = 0f
+                        if (!swipeClosing) {
+                            if (dragAccum > 220f) {
+                                swipeClosing = true
+                                scope.launch {
+                                    dragY.snapTo(dragAccum)
+                                    dragY.animateTo(
+                                        screenHeightPx * 0.6f, tween(240)
+                                    )
+                                    onClose()
+                                }
+                            } else {
+                                dragAccum = 0f
+                                scope.launch {
+                                    dragY.animateTo(
+                                        0f,
+                                        spring(
+                                            dampingRatio = 0.8f,
+                                            stiffness = 300f
+                                        )
+                                    )
+                                }
+                            }
+                        }
                     },
-                    onDragCancel = { dragY = 0f }
+                    onDragCancel = {
+                        if (!swipeClosing) {
+                            dragAccum = 0f
+                            scope.launch {
+                                dragY.animateTo(
+                                    0f,
+                                    spring(
+                                        dampingRatio = 0.8f,
+                                        stiffness = 300f
+                                    )
+                                )
+                            }
+                        }
+                    }
                 ) { change, dragAmount ->
-                    if (dragAmount > 0) {
+                    // Downward-only accumulation, as before: upward
+                    // movement is left to the pager/photo gestures.
+                    if (dragAmount > 0 && !swipeClosing) {
                         change.consume()
-                        dragY += dragAmount
+                        dragAccum += dragAmount
+                        val target = dragAccum
+                        scope.launch { dragY.snapTo(target) }
                     }
                 }
             }
@@ -4200,7 +4531,7 @@ internal fun ViewerScreen(
                 Text(
                     current?.name ?: "",
                     color = Color.White,
-                    fontSize = 14.sp,
+                    style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
                     modifier = Modifier.weight(1f)
                 )
@@ -4405,7 +4736,7 @@ internal fun ViewerScreen(
                         Text(
                             "全部媒体",
                             color = Color.White,
-                            fontSize = 13.sp,
+                            style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f).padding(start = 8.dp)
                         )
                         IconButton(onClick = { showMediaStrip = false }) {
@@ -4457,9 +4788,10 @@ internal fun ViewerScreen(
         if (slideshow) {
             Text(
                 "幻灯片播放中 · 点按任意处停止",
-                color = Color.White, fontSize = 12.sp,
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 64.dp)
-                    .background(Color.Black.copy(alpha = 0.5f))
+                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 10.dp, vertical = 4.dp)
                     .clickable { slideshow = false }
             )
@@ -4514,7 +4846,8 @@ internal fun ViewerScreen(
                 }
                 Text(
                     "半折模式：上半屏看图，下半屏操作 · 展开可切双栏",
-                    color = Color.Gray, fontSize = 11.sp,
+                    color = Color.Gray,
+                    style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.align(Alignment.CenterHorizontally)
                 )
             }
@@ -4558,7 +4891,7 @@ internal fun ViewerScreen(
     pendingDeleteForever?.let { item ->
         AlertDialog(
             onDismissRequest = { pendingDeleteForever = null },
-            title = { Text("彻底删除") },
+            title = { Text("彻底删除", style = MaterialTheme.typography.titleMedium) },
             text = { Text("「${item.name}」彻底删除后无法恢复，确定删除吗？") },
             confirmButton = {
                 TextButton(onClick = {
@@ -4580,7 +4913,7 @@ internal fun ViewerScreen(
         }
         AlertDialog(
             onDismissRequest = { showRename = false },
-            title = { Text("重命名") },
+            title = { Text("重命名", style = MaterialTheme.typography.titleMedium) },
             text = {
                 OutlinedTextField(
                     value = newName,
@@ -4602,7 +4935,7 @@ internal fun ViewerScreen(
     if (showWallpaper && current != null) {
         AlertDialog(
             onDismissRequest = { showWallpaper = false },
-            title = { Text("设为壁纸") },
+            title = { Text("设为壁纸", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column {
                     listOf(
@@ -4699,7 +5032,10 @@ private fun ViewerAction(
                 }
         )
         if (showLabel) {
-            Text(label, color = Color.White, fontSize = 11.sp, maxLines = 1)
+            Text(
+                label, color = Color.White,
+                style = MaterialTheme.typography.labelSmall, maxLines = 1
+            )
         }
     }
 }
@@ -4743,7 +5079,7 @@ private fun Filmstrip(
             )
             Box(
                 Modifier.size(size.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(Color.DarkGray)
                     .clickable { onJump(idx) }
             ) {
@@ -4818,7 +5154,7 @@ private fun BackupButton(item: MediaItem) {
     if (showPicker) {
         AlertDialog(
             onDismissRequest = { showPicker = false },
-            title = { Text("备份到哪个云盘？") },
+            title = { Text("备份到哪个云盘？", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column {
                     TextButton(onClick = {
@@ -4866,7 +5202,22 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
+    // Pan offset: `offset` is the synchronous gesture truth;
+    // offsetAnim mirrors it so double-tap zoom can animate the
+    // offset with the same spring as the scale (audit item 9),
+    // while pinch/pan snapTo it and stay glued to the fingers.
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+    val offsetAnim = remember(item.id) {
+        Animatable(
+            Offset.Zero,
+            androidx.compose.animation.core.TwoWayConverter(
+                convertToVector = {
+                    androidx.compose.animation.core.AnimationVector2D(it.x, it.y)
+                },
+                convertFromVector = { Offset(it.v1, it.v2) }
+            )
+        )
+    }
     var containerSize by remember(item.id) {
         mutableStateOf(androidx.compose.ui.unit.IntSize.Zero)
     }
@@ -4933,7 +5284,11 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
                             if (pressed.size >= 2 && prevDistance > 0f && distance > 0f) {
                                 scale = (scale * (distance / prevDistance)).coerceIn(1f, 5f)
                             }
-                            offset = clampOffset(offset + (centroid - prevC), scale)
+                            offset = clampOffset(
+                                offset + (centroid - prevC), scale
+                            )
+                            val target = offset
+                            scope.launch { offsetAnim.snapTo(target) }
                         }
                         prevCentroid = centroid
                         prevDistance = distance
@@ -4945,9 +5300,21 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
                 detectTapGestures(
                     onTap = { onTap() },
                     onDoubleTap = { tapOffset ->
+                        // Offset animates with the same spring as
+                        // animatedScale so the zoom centre does not
+                        // jump while scaling.
                         if (scale > 1f) {
                             scale = 1f
                             offset = Offset.Zero
+                            scope.launch {
+                                offsetAnim.animateTo(
+                                    Offset.Zero,
+                                    spring(
+                                        Spring.DampingRatioNoBouncy,
+                                        Spring.StiffnessMediumLow
+                                    )
+                                )
+                            }
                         } else {
                             scale = 2.5f
                             offset = clampOffset(
@@ -4957,6 +5324,16 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
                                 ),
                                 2.5f
                             )
+                            val target = offset
+                            scope.launch {
+                                offsetAnim.animateTo(
+                                    target,
+                                    spring(
+                                        Spring.DampingRatioNoBouncy,
+                                        Spring.StiffnessMediumLow
+                                    )
+                                )
+                            }
                         }
                     },
                     onLongPress = {
@@ -4994,8 +5371,8 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
                 .graphicsLayer {
                     scaleX = animatedScale
                     scaleY = animatedScale
-                    translationX = offset.x
-                    translationY = offset.y
+                    translationX = offsetAnim.value.x
+                    translationY = offsetAnim.value.y
                 }
         )
         if (motionPlaying && motionFile != null) {
@@ -5010,7 +5387,8 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
         if (motionFile != null && !motionPlaying) {
             Text(
                 "动态照片 · 长按播放",
-                color = Color.White, fontSize = 12.sp,
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 120.dp)
                     .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -5078,7 +5456,7 @@ private fun TrashThumb(item: MediaItem, onOpen: (MediaItem) -> Unit = {}) {
         if (item.isVideo) {
             Row(
                 Modifier.align(Alignment.BottomEnd).padding(4.dp)
-                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -5088,7 +5466,11 @@ private fun TrashThumb(item: MediaItem, onOpen: (MediaItem) -> Unit = {}) {
                     tint = Color.White,
                     modifier = Modifier.size(14.dp)
                 )
-                Text(formatTime(item.durationMs), color = Color.White, fontSize = 11.sp)
+                Text(
+                    formatTime(item.durationMs),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
         }
     }
@@ -5109,7 +5491,13 @@ private fun TrashList(
     var showEmptyConfirm by remember { mutableStateOf(false) }
     if (items.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("回收站是空的", color = Color.Gray)
+            EmptyState(
+                icon = Icons.Outlined.DeleteOutline,
+                title = "回收站是空的",
+                description = "删除的照片会在这里保留 " +
+                    "${GalleryPrefs.trashRetentionDays(LocalContext.current)} 天，" +
+                    "过期自动清理"
+            )
         }
         return
     }
@@ -5121,7 +5509,7 @@ private fun TrashList(
             Text(
                 "回收站保留 ${GalleryPrefs.trashRetentionDays(LocalContext.current)} 天，过期自动清理（系统回收站由安卓管理）",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f)
             )
             TextButton(onClick = { showEmptyConfirm = true }) {
@@ -5136,7 +5524,7 @@ private fun TrashList(
         Text(
             "共 ${items.size} 项未彻底删除（照片 $photoCount · 视频 $videoCount）· 占用 ${formatTrashSize(totalBytes)}",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 13.sp,
+            style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
         )
         LazyVerticalGrid(
@@ -5174,7 +5562,7 @@ private fun TrashList(
     pendingDelete?.let { item ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
-            title = { Text("彻底删除") },
+            title = { Text("彻底删除", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Text("「${item.name}」彻底删除后无法恢复，确定删除吗？")
             },
@@ -5192,7 +5580,7 @@ private fun TrashList(
     if (showEmptyConfirm) {
         AlertDialog(
             onDismissRequest = { showEmptyConfirm = false },
-            title = { Text("清空回收站") },
+            title = { Text("清空回收站", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Text("回收站里的 ${items.size} 个文件将全部彻底删除，删除后无法恢复，确定清空吗？")
             },
@@ -5220,7 +5608,47 @@ private fun OrganizeFilterBar(
     selectedMonth: String?,
     onMonth: (String?) -> Unit
 ) {
+    // Collapsed by default (audit item 16): one summary row, the
+    // three chip rows expand on demand. The expanded state is
+    // remembered across tab switches and process recreation.
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val typeText = when (filter) {
+        OrganizeFilter.ALL -> "全部类型"
+        OrganizeFilter.SCREENSHOTS -> "截图"
+        OrganizeFilter.VIDEOS -> "视频"
+        OrganizeFilter.PHOTOS -> "照片"
+    }
+    val albumText = selectedAlbum
+        ?.let { id -> albums.firstOrNull { it.bucketId == id }?.name }
+        ?: "全部相册"
+    val monthText = selectedMonth ?: "全部月份"
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "$typeText · $albumText · $monthText",
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = { expanded = !expanded }) {
+                Text("筛选")
+                Icon(
+                    if (expanded) Icons.Filled.ExpandLess
+                    else Icons.Filled.ExpandMore,
+                    contentDescription = if (expanded) "收起筛选" else "展开筛选",
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(200)) + fadeIn(tween(200)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+        ) {
+        Column {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             rowItems(
                 listOf(
@@ -5270,6 +5698,8 @@ private fun OrganizeFilterBar(
                     label = { Text(month) }
                 )
             }
+        }
+        }
         }
     }
 }

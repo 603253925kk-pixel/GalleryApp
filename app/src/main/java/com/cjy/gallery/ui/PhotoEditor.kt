@@ -9,6 +9,8 @@ import android.graphics.Paint
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,21 +27,31 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Redo
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,9 +75,10 @@ import com.cjy.gallery.data.MediaOps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class EditorTool { ENHANCE, FILTER, ADJUST, CROP }
+private enum class EditorTool { ENHANCE, FILTER, ADJUST, CROP, DRAW, STICKER, TEXT }
 
 private data class FilterPreset(val name: String, val matrix: FloatArray?)
 
@@ -159,9 +172,18 @@ private fun cropBitmap(src: Bitmap, rect: Rect): Bitmap {
     return Bitmap.createBitmap(src, x, y, w, h)
 }
 
+private sealed interface TextEditTarget {
+    data object NewText : TextEditTarget
+    data class EditText(val id: Long) : TextEditTarget
+    data class EditSticker(val id: Long) : TextEditTarget
+}
+
 /**
- * Photo editor: enhance （增强）, filters, adjustments, crop/rotate/flip.
- * Always saves as a copy (original untouched).
+ * Photo editor: enhance （增强）, filters, adjustments, crop/rotate/flip/
+ * straighten, draw, stickers, text. Always saves as a copy (original
+ * untouched). Overlay elements live in source-image normalized coordinates
+ * (see EditorOverlays.kt) so preview and saved output agree under every
+ * rotate/flip/straighten/crop combination.
  */
 @Composable
 fun PhotoEditor(
@@ -182,10 +204,21 @@ fun PhotoEditor(
     var enhanced by remember { mutableStateOf(false) }
     var cropRect by remember { mutableStateOf(Rect(0f, 0f, 1f, 1f)) }
     var cropRatio by remember { mutableStateOf<Float?>(null) }
+    var straighten by remember { mutableFloatStateOf(0f) }
     var saving by remember { mutableStateOf(false) }
+    val overlays = remember { OverlayState() }
+    var showResetConfirm by remember { mutableStateOf(false) }
+    var textEditTarget by remember { mutableStateOf<TextEditTarget?>(null) }
+    var textInput by remember { mutableStateOf("") }
+    var stickerCategory by remember { mutableIntStateOf(0) }
+    var sliderActive by remember { mutableStateOf(false) }
 
     LaunchedEffect(item.id) {
         source = MediaOps.loadBitmap(context, item, 2048)
+    }
+
+    val transform = remember(source, rotation, flipH, straighten) {
+        source?.let { EditorTransform(it.width, it.height, rotation, flipH, straighten) }
     }
 
     fun currentMatrix(): ColorMatrix {
@@ -201,10 +234,55 @@ fun PhotoEditor(
     fun renderFinal(): Bitmap? {
         val src = source ?: return null
         var bmp = rotateBitmap(src, rotation, flipH)
-        if (cropRect != Rect(0f, 0f, 1f, 1f)) {
+        bmp = straightenBitmap(bmp, straighten)
+        val preCropW = bmp.width
+        val preCropH = bmp.height
+        val full = Rect(0f, 0f, 1f, 1f)
+        if (cropRect != full) {
             bmp = cropBitmap(bmp, cropRect)
         }
-        return applyMatrix(bmp, currentMatrix())
+        bmp = applyMatrix(bmp, currentMatrix())
+        if (overlays.elements.isNotEmpty()) {
+            val t = EditorTransform(src.width, src.height, rotation, flipH, straighten)
+            val origin = if (cropRect == full) {
+                Offset.Zero
+            } else {
+                Offset(
+                    (cropRect.left * preCropW).roundToInt().coerceIn(0, preCropW - 1).toFloat(),
+                    (cropRect.top * preCropH).roundToInt().coerceIn(0, preCropH - 1).toFloat()
+                )
+            }
+            drawOverlaysOnBitmap(bmp, overlays.elements, t, origin)
+        }
+        return bmp
+    }
+
+    fun viewCenterSrc(): Offset {
+        val t = transform ?: return Offset(0.5f, 0.5f)
+        val c = Offset(
+            (cropRect.left + cropRect.right) / 2f,
+            (cropRect.top + cropRect.bottom) / 2f
+        )
+        return t.outNormToSrc(c)
+    }
+
+    fun openTextDialog(target: TextEditTarget, initial: String) {
+        textInput = initial
+        textEditTarget = target
+    }
+
+    fun resetAll() {
+        filterIdx = 0
+        brightness = 0f
+        contrast = 1f
+        saturation = 1f
+        rotation = 0f
+        flipH = false
+        enhanced = false
+        cropRect = Rect(0f, 0f, 1f, 1f)
+        cropRatio = null
+        straighten = 0f
+        overlays.resetAll()
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
@@ -216,6 +294,24 @@ fun PhotoEditor(
                 Icon(Icons.Filled.Close, contentDescription = "取消", tint = Color.White)
             }
             Text("编辑", color = Color.White, fontSize = 17.sp, modifier = Modifier.weight(1f))
+            // Read historyVersion so undo/redo enablement recomposes.
+            val canUndo = overlays.historyVersion.let { overlays.canUndo }
+            val canRedo = overlays.historyVersion.let { overlays.canRedo }
+            IconButton(onClick = { overlays.undo() }, enabled = canUndo) {
+                Icon(
+                    Icons.Filled.Undo, contentDescription = "撤销",
+                    tint = if (canUndo) Color.White else Color.Gray
+                )
+            }
+            IconButton(onClick = { overlays.redo() }, enabled = canRedo) {
+                Icon(
+                    Icons.Filled.Redo, contentDescription = "重做",
+                    tint = if (canRedo) Color.White else Color.Gray
+                )
+            }
+            IconButton(onClick = { showResetConfirm = true }) {
+                Icon(Icons.Filled.RestartAlt, contentDescription = "恢复", tint = Color.White)
+            }
             TextButton(
                 enabled = source != null && !saving,
                 onClick = {
@@ -244,22 +340,56 @@ fun PhotoEditor(
             if (src == null) {
                 Text("加载中…", color = Color.Gray)
             } else {
-                val preview = remember(src, filterIdx, brightness, contrast, saturation, rotation, flipH, enhanced) {
-                    applyMatrix(rotateBitmap(src, rotation, flipH), currentMatrix())
+                val preview = remember(
+                    src, filterIdx, brightness, contrast, saturation,
+                    rotation, flipH, enhanced, straighten
+                ) {
+                    applyMatrix(
+                        straightenBitmap(rotateBitmap(src, rotation, flipH), straighten),
+                        currentMatrix()
+                    )
                 }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    Image(
-                        bitmap = preview.asImageBitmap(),
-                        contentDescription = item.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    if (tool == EditorTool.CROP) {
-                        CropOverlay(
-                            rect = cropRect,
-                            ratio = cropRatio,
-                            onRect = { cropRect = it }
+                    // Fitted image rect: overlays and the crop frame map onto
+                    // this rect (not the whole box), so coordinates line up
+                    // with the picture under letterboxing.
+                    val imgAspect = preview.width.toFloat() / preview.height
+                    val boxAspect = maxWidth / maxHeight
+                    val dispW = if (imgAspect > boxAspect) maxWidth else maxHeight * imgAspect
+                    val dispH = if (imgAspect > boxAspect) maxWidth / imgAspect else maxHeight
+                    Box(Modifier.size(dispW, dispH).align(Alignment.Center)) {
+                        Image(
+                            bitmap = preview.asImageBitmap(),
+                            contentDescription = item.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
+                        val t = transform
+                        if (t != null) {
+                            OverlayLayer(
+                                state = overlays,
+                                transform = t,
+                                cropRect = cropRect,
+                                mode = when (tool) {
+                                    EditorTool.DRAW -> OverlayMode.DRAW
+                                    EditorTool.STICKER -> OverlayMode.STICKER
+                                    EditorTool.TEXT -> OverlayMode.TEXT
+                                    else -> OverlayMode.NONE
+                                },
+                                onEditText = { openTextDialog(TextEditTarget.EditText(it.id), it.text) },
+                                onEditStickerText = {
+                                    openTextDialog(TextEditTarget.EditSticker(it.id), it.textPayload ?: "")
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        if (tool == EditorTool.CROP) {
+                            CropOverlay(
+                                rect = cropRect,
+                                ratio = cropRatio,
+                                onRect = { cropRect = it }
+                            )
+                        }
                     }
                 }
             }
@@ -332,17 +462,230 @@ fun PhotoEditor(
                             )
                         }
                     }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "拉直 ${"%.1f".format(straighten)}°",
+                            color = Color.White, fontSize = 13.sp,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        Slider(
+                            value = straighten,
+                            onValueChange = { straighten = if (abs(it) < 0.3f) 0f else it },
+                            valueRange = -15f..15f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     Text("拖动边框调整裁剪范围", color = Color.Gray, fontSize = 12.sp)
+                }
+                EditorTool.DRAW -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = overlays.penKind == PenKind.PEN,
+                            onClick = { overlays.penKind = PenKind.PEN },
+                            label = { Text("画笔") }
+                        )
+                        FilterChip(
+                            selected = overlays.penKind == PenKind.MARKER,
+                            onClick = { overlays.penKind = PenKind.MARKER },
+                            label = { Text("马克笔") }
+                        )
+                        FilterChip(
+                            selected = overlays.penKind == PenKind.ERASER,
+                            onClick = { overlays.penKind = PenKind.ERASER },
+                            label = { Text("橡皮") }
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    ColorRow(selected = overlays.penColor) { overlays.penColor = it }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("粗细", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
+                        Slider(
+                            value = overlays.penWidthRel,
+                            onValueChange = { overlays.penWidthRel = it },
+                            valueRange = 0.002f..0.03f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Text("在图片上拖动绘制，橡皮擦过整条笔画", color = Color.Gray, fontSize = 12.sp)
+                }
+                EditorTool.STICKER -> {
+                    val selectedSticker = overlays.selected as? StickerElement
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("形状", "日期", "地点", "表情").forEachIndexed { idx, label ->
+                            FilterChip(
+                                selected = stickerCategory == idx,
+                                onClick = { stickerCategory = idx },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        when (stickerCategory) {
+                            0 -> items(SHAPE_STICKERS) { kind ->
+                                StickerChoice(kind, overlays.stickerColor, null) {
+                                    overlays.addSticker(kind, viewCenterSrc(), null)
+                                }
+                            }
+                            1 -> item {
+                                StickerChoice(StickerKind.DATE, overlays.stickerColor, dateStickerPayload()) {
+                                    overlays.addSticker(StickerKind.DATE, viewCenterSrc(), dateStickerPayload())
+                                }
+                            }
+                            2 -> item {
+                                StickerChoice(StickerKind.LOCATION, overlays.stickerColor, LOCATION_STICKER_DEFAULT) {
+                                    overlays.addSticker(
+                                        StickerKind.LOCATION, viewCenterSrc(), LOCATION_STICKER_DEFAULT
+                                    )
+                                }
+                            }
+                            else -> items(EMOJI_STICKERS) { emoji ->
+                                StickerChoice(StickerKind.EMOJI, overlays.stickerColor, emoji) {
+                                    overlays.addSticker(StickerKind.EMOJI, viewCenterSrc(), emoji)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    ColorRow(selected = overlays.stickerColor) { c ->
+                        overlays.stickerColor = c
+                        selectedSticker?.let { sel ->
+                            if (sel.kind != StickerKind.EMOJI) {
+                                overlays.commitUpdate(sel.id) { (it as StickerElement).copy(color = c) }
+                            }
+                        }
+                    }
+                    if (selectedSticker != null) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("大小", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
+                            Slider(
+                                value = selectedSticker.sizeRel,
+                                onValueChange = { v ->
+                                    if (!sliderActive) {
+                                        overlays.beginGesture()
+                                        sliderActive = true
+                                    }
+                                    overlays.updateElement(selectedSticker.id) {
+                                        (it as StickerElement).copy(sizeRel = v)
+                                    }
+                                },
+                                onValueChangeFinished = {
+                                    overlays.endGesture()
+                                    sliderActive = false
+                                },
+                                valueRange = 0.02f..0.6f,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (selectedSticker.kind == StickerKind.LOCATION) {
+                                TextButton(onClick = {
+                                    openTextDialog(
+                                        TextEditTarget.EditSticker(selectedSticker.id),
+                                        selectedSticker.textPayload ?: ""
+                                    )
+                                }) {
+                                    Icon(Icons.Filled.Edit, contentDescription = null, tint = Color.White)
+                                    Text(" 编辑文字", color = Color.White)
+                                }
+                            }
+                            TextButton(onClick = { overlays.deleteSelected() }) {
+                                Icon(Icons.Filled.Delete, contentDescription = null, tint = Color.White)
+                                Text(" 删除", color = Color.White)
+                            }
+                        }
+                    }
+                    Text("点选贴纸后拖动移动，双指缩放旋转", color = Color.Gray, fontSize = 12.sp)
+                }
+                EditorTool.TEXT -> {
+                    val selectedText = overlays.selected as? TextElement
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { openTextDialog(TextEditTarget.NewText, "") }) {
+                            Icon(Icons.Filled.Add, contentDescription = null, tint = Color.White)
+                            Text(" 添加文本", color = Color.White)
+                        }
+                        listOf(
+                            TextStyleKind.FILL to "填充",
+                            TextStyleKind.OUTLINE to "描边",
+                            TextStyleKind.SHADOW to "阴影"
+                        ).forEach { (style, label) ->
+                            FilterChip(
+                                selected = (selectedText?.style ?: overlays.textStyle) == style,
+                                onClick = {
+                                    overlays.textStyle = style
+                                    selectedText?.let { sel ->
+                                        overlays.commitUpdate(sel.id) { (it as TextElement).copy(style = style) }
+                                    }
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    ColorRow(selected = selectedText?.color ?: overlays.textColor) { c ->
+                        overlays.textColor = c
+                        selectedText?.let { sel ->
+                            overlays.commitUpdate(sel.id) { (it as TextElement).copy(color = c) }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("字号", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
+                        Slider(
+                            value = selectedText?.sizeRel ?: overlays.textSizeRel,
+                            onValueChange = { v ->
+                                if (selectedText != null) {
+                                    if (!sliderActive) {
+                                        overlays.beginGesture()
+                                        sliderActive = true
+                                    }
+                                    overlays.updateElement(selectedText.id) {
+                                        (it as TextElement).copy(sizeRel = v)
+                                    }
+                                } else {
+                                    overlays.textSizeRel = v
+                                }
+                            },
+                            onValueChangeFinished = {
+                                overlays.endGesture()
+                                sliderActive = false
+                            },
+                            valueRange = 0.02f..0.25f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (selectedText != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = {
+                                openTextDialog(TextEditTarget.EditText(selectedText.id), selectedText.text)
+                            }) {
+                                Icon(Icons.Filled.Edit, contentDescription = null, tint = Color.White)
+                                Text(" 编辑", color = Color.White)
+                            }
+                            TextButton(onClick = { overlays.deleteSelected() }) {
+                                Icon(Icons.Filled.Delete, contentDescription = null, tint = Color.White)
+                                Text(" 删除", color = Color.White)
+                            }
+                        }
+                    }
+                    Text("点选文本后拖动移动，双指缩放旋转，再点一次重新编辑", color = Color.Gray, fontSize = 12.sp)
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                listOf(
-                    EditorTool.ENHANCE to "增强",
-                    EditorTool.FILTER to "滤镜",
-                    EditorTool.ADJUST to "调整",
-                    EditorTool.CROP to "裁剪"
-                ).forEach { (t, label) ->
+            LazyRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(
+                    listOf(
+                        EditorTool.ENHANCE to "增强",
+                        EditorTool.FILTER to "滤镜",
+                        EditorTool.ADJUST to "调整",
+                        EditorTool.CROP to "裁剪",
+                        EditorTool.DRAW to "绘图",
+                        EditorTool.STICKER to "贴纸",
+                        EditorTool.TEXT to "文本"
+                    )
+                ) { (t, label) ->
                     FilterChip(
                         selected = tool == t,
                         onClick = { tool = t },
@@ -351,6 +694,113 @@ fun PhotoEditor(
                 }
             }
         }
+    }
+
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text("恢复原图？") },
+            text = { Text("将清空全部调整、裁剪和绘制内容，此操作不可撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    resetAll()
+                    showResetConfirm = false
+                }) { Text("恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    textEditTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { textEditTarget = null },
+            title = {
+                Text(
+                    when (target) {
+                        is TextEditTarget.NewText -> "添加文本"
+                        is TextEditTarget.EditText -> "编辑文本"
+                        is TextEditTarget.EditSticker -> "地点名称"
+                    }
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = textInput,
+                    onValueChange = { textInput = it },
+                    singleLine = target is TextEditTarget.EditSticker,
+                    placeholder = { Text("输入文字") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    when (target) {
+                        is TextEditTarget.NewText -> {
+                            if (textInput.isNotBlank()) overlays.addText(textInput, viewCenterSrc())
+                        }
+                        is TextEditTarget.EditText -> {
+                            if (textInput.isBlank()) {
+                                overlays.commit(overlays.elements.filterNot { it.id == target.id })
+                                overlays.selectedId = null
+                            } else {
+                                overlays.commitUpdate(target.id) { (it as TextElement).copy(text = textInput) }
+                            }
+                        }
+                        is TextEditTarget.EditSticker -> {
+                            overlays.commitUpdate(target.id) {
+                                (it as StickerElement).copy(
+                                    textPayload = textInput.ifBlank { LOCATION_STICKER_DEFAULT }
+                                )
+                            }
+                        }
+                    }
+                    textEditTarget = null
+                }) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { textEditTarget = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ColorRow(selected: Color, onPick: (Color) -> Unit) {
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(EDITOR_PALETTE) { c ->
+            Box(
+                Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(c)
+                    .border(
+                        width = if (c == selected) 2.dp else 1.dp,
+                        color = if (c == selected) MaterialTheme.colorScheme.primary else Color.Gray,
+                        shape = CircleShape
+                    )
+                    .clickable { onPick(c) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun StickerChoice(
+    kind: StickerKind,
+    color: Color,
+    payload: String?,
+    onClick: () -> Unit
+) {
+    Box(
+        Modifier
+            .size(52.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color.DarkGray)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        StickerPreview(kind, color, payload, Modifier.fillMaxSize().padding(5.dp))
     }
 }
 
@@ -383,7 +833,7 @@ private fun CropOverlay(rect: Rect, ratio: Float?, onRect: (Rect) -> Unit) {
             Modifier
                 .offset { IntOffset(left, top) }
                 .size(with(density) { w.toDp() }, with(density) { h.toDp() })
-                .clip(RoundedCornerShape(2.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .background(Color.White.copy(alpha = 0.08f))
         )
         // Border + corner handles (drag corners to resize, drag inside to move)
@@ -409,7 +859,7 @@ private fun CropOverlay(rect: Rect, ratio: Float?, onRect: (Rect) -> Unit) {
             Modifier
                 .offset { IntOffset(left + w - 14, top + h - 14) }
                 .size(28.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color.White)
                 .pointerInput(rect) {
                     detectDragGestures { change, drag ->
@@ -429,7 +879,7 @@ private fun CropOverlay(rect: Rect, ratio: Float?, onRect: (Rect) -> Unit) {
             Modifier
                 .offset { IntOffset(left - 14, top - 14) }
                 .size(28.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color.White)
                 .pointerInput(rect) {
                     detectDragGestures { change, drag ->

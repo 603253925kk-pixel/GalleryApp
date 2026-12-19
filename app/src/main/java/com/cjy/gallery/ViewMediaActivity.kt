@@ -48,6 +48,7 @@ import com.cjy.gallery.ui.ViewerScreen
 import com.cjy.gallery.ui.externalViewItem
 import com.cjy.gallery.ui.layoutModeForWidth
 import com.cjy.gallery.ui.rememberFoldState
+import com.cjy.gallery.ui.GalleryTypography
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -251,7 +252,7 @@ private fun ExternalViewerHost(
         mutableStateOf(uri?.let { externalViewItem(context, it, type) })
     }
 
-    MaterialTheme(colorScheme = colorScheme) {
+    MaterialTheme(colorScheme = colorScheme, typography = GalleryTypography) {
         CompositionLocalProvider(
             LocalImageLoader provides imageLoader,
             LocalFoldState provides foldState,

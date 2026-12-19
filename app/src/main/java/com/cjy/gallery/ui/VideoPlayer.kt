@@ -1437,7 +1437,7 @@ fun VideoPlayer(
                         ) {
                             Column(
                                 Modifier.fillMaxWidth().padding(top = 6.dp)
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .clip(RoundedCornerShape(16.dp))
                                     .background(Color.Black.copy(alpha = 0.35f))
                                     .padding(horizontal = 4.dp, vertical = 2.dp)
                             ) {
@@ -1523,7 +1523,7 @@ fun VideoPlayer(
                         ) {
                             Column(
                                 Modifier.fillMaxWidth().padding(top = 6.dp)
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .clip(RoundedCornerShape(16.dp))
                                     .background(Color.Black.copy(alpha = 0.45f))
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1534,7 +1534,7 @@ fun VideoPlayer(
                                 ) {
                                     Text(
                                         "AI增强", color = Color.White,
-                                        fontSize = 14.sp, fontWeight = FontWeight.Bold
+                                        style = MaterialTheme.typography.titleMedium
                                     )
                                     com.cjy.gallery.player.EnhanceMode.entries.forEach { mode ->
                                         val selected = enhanceMode == mode
@@ -1553,7 +1553,7 @@ fun VideoPlayer(
                                                 mode.label,
                                                 color = if (selected) MaterialTheme.colorScheme.onPrimary
                                                 else Color.White,
-                                                fontSize = 13.sp
+                                                style = MaterialTheme.typography.bodySmall
                                             )
                                         }
                                     }
@@ -1582,7 +1582,7 @@ fun VideoPlayer(
                                             }
                                         }
                                     },
-                                    color = Color(0xFFB0BEC5), fontSize = 11.sp
+                                    color = Color(0xFFB0BEC5), style = MaterialTheme.typography.labelSmall
                                 )
                                 if (enhanceMode !=
                                     com.cjy.gallery.player.EnhanceMode.OFF
@@ -1593,7 +1593,7 @@ fun VideoPlayer(
                                     ) {
                                         Text(
                                             "原画对比（左原画右增强）",
-                                            color = Color.White, fontSize = 13.sp,
+                                            color = Color.White, style = MaterialTheme.typography.bodySmall,
                                             modifier = Modifier.weight(1f)
                                         )
                                         androidx.compose.material3.Switch(
@@ -1610,7 +1610,7 @@ fun VideoPlayer(
                                     }
                                     Text(
                                         "长按画面可临时看原画；增强开启时截帧保存增强后的画面。",
-                                        color = Color(0xFFB0BEC5), fontSize = 11.sp
+                                        color = Color(0xFFB0BEC5), style = MaterialTheme.typography.labelSmall
                                     )
                                 }
                             }
@@ -1786,7 +1786,7 @@ fun VideoPlayer(
                 Text(
                     err,
                     color = Color.White,
-                    fontSize = 14.sp,
+                    style = MaterialTheme.typography.bodyMedium,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
                 Spacer(Modifier.height(12.dp))
@@ -1795,7 +1795,10 @@ fun VideoPlayer(
                     player.prepare()
                     player.playWhenReady = true
                 }) {
-                    Text("重试", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
+                    Text(
+                        "重试", color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
             }
         }
@@ -1959,11 +1962,11 @@ fun VideoPlayer(
             Text(
                 "直播流：拉画面预览不可用",
                 color = Color.White,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 12.dp)
-                    .background(Color.Black.copy(alpha = 0.5f))
+                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 8.dp, vertical = 2.dp)
             )
         }
@@ -1972,7 +1975,8 @@ fun VideoPlayer(
         // Closing it (swipe/back/后台生成) does NOT stop generation.
         if (showGenSheet && genState != null && !genState.done) {
             androidx.compose.material3.ModalBottomSheet(
-                onDismissRequest = { showGenSheet = false }
+                onDismissRequest = { showGenSheet = false },
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             ) {
                 Column(
                     Modifier
@@ -2092,7 +2096,7 @@ fun VideoPlayer(
         subtitleError?.let { err ->
             AlertDialog(
                 onDismissRequest = { subtitleError = null },
-                title = { Text("字幕") },
+                title = { Text("字幕", style = MaterialTheme.typography.titleMedium) },
                 text = { Text(err) },
                 confirmButton = {
                     TextButton(onClick = { subtitleError = null }) { Text("知道了") }
@@ -2151,7 +2155,8 @@ fun VideoPlayer(
         // Bookmarks sheet
         if (showBookmarks) {
             androidx.compose.material3.ModalBottomSheet(
-                onDismissRequest = { showBookmarks = false }
+                onDismissRequest = { showBookmarks = false },
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             ) {
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp)
@@ -2232,7 +2237,7 @@ fun VideoPlayer(
             if (chaptersLoading) {
                 AlertDialog(
                     onDismissRequest = { showChapters = false },
-                    title = { Text("章节") },
+                    title = { Text("章节", style = MaterialTheme.typography.titleMedium) },
                     text = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.material3.CircularProgressIndicator(
@@ -2311,7 +2316,7 @@ fun VideoPlayer(
         if (showTrim && mediaItem != null) {
             AlertDialog(
                 onDismissRequest = { if (!trimming) showTrim = false },
-                title = { Text("剪辑视频") },
+                title = { Text("剪辑视频", style = MaterialTheme.typography.titleMedium) },
                 text = {
                     Column {
                         Text(
@@ -2387,7 +2392,7 @@ fun VideoPlayer(
                         androidx.compose.material3.Tab(
                             selected = panelTab == idx,
                             onClick = { panelTab = idx },
-                            text = { Text(label, fontSize = 13.sp) }
+                            text = { Text(label, style = MaterialTheme.typography.bodySmall) }
                         )
                     }
                 }
@@ -2398,16 +2403,16 @@ fun VideoPlayer(
                     ) {
                         Text(
                             displayName.ifEmpty { mediaItem?.name ?: "视频" },
-                            color = Color.White, fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleMedium
                         )
                         @Composable
                         fun infoRow(label: String, value: String) {
                             Row(Modifier.fillMaxWidth()) {
-                                Text(label, color = Color.Gray, fontSize = 13.sp)
+                                Text(label, color = Color.Gray, style = MaterialTheme.typography.bodySmall)
                                 Spacer(Modifier.width(12.dp))
                                 Text(
-                                    value, color = Color.White, fontSize = 13.sp,
+                                    value, color = Color.White, style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -2450,14 +2455,14 @@ fun VideoPlayer(
                         if (mediaItem == null) {
                             Text(
                                 "云端/网络视频暂不支持章节",
-                                color = Color.Gray, fontSize = 13.sp,
+                                color = Color.Gray, style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.padding(16.dp)
                             )
                         } else if (chapters.isEmpty()) {
                             Column(Modifier.padding(16.dp)) {
                                 Text(
                                     "按画面切换和字幕停顿自动分章，点章节直接跳播。",
-                                    color = Color.Gray, fontSize = 13.sp
+                                    color = Color.Gray, style = MaterialTheme.typography.bodySmall
                                 )
                                 Spacer(Modifier.height(12.dp))
                                 androidx.compose.material3.Button(
@@ -2506,12 +2511,12 @@ fun VideoPlayer(
                                             formatTime(chapter.startMs),
                                             color = if (active) MaterialTheme.colorScheme.primary
                                             else Color.Gray,
-                                            fontSize = 12.sp
+                                            style = MaterialTheme.typography.labelMedium
                                         )
                                         Spacer(Modifier.width(12.dp))
                                         Text(
                                             chapter.title,
-                                            color = Color.White, fontSize = 13.sp,
+                                            color = Color.White, style = MaterialTheme.typography.bodySmall,
                                             maxLines = 2,
                                             modifier = Modifier.weight(1f)
                                         )
@@ -2524,7 +2529,10 @@ fun VideoPlayer(
                         Modifier.weight(1f).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("字幕轨道", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "字幕轨道", color = Color.White,
+                            style = MaterialTheme.typography.titleMedium
+                        )
                         androidx.compose.material3.TextButton(
                             onClick = {
                                 activeTrack = -1
@@ -2582,7 +2590,10 @@ fun VideoPlayer(
                             }
                         }
                         HorizontalDivider(color = Color.DarkGray)
-                        Text("显示模式", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "显示模式", color = Color.White,
+                            style = MaterialTheme.typography.titleMedium
+                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
                                 com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL to "原文",
@@ -2621,7 +2632,7 @@ fun VideoPlayer(
                                     Text(
                                         label,
                                         color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
-                                        fontSize = 13.sp
+                                        style = MaterialTheme.typography.bodySmall
                                     )
                                 }
                             }
@@ -2629,7 +2640,7 @@ fun VideoPlayer(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 "偏移 ${if (subOffsetMs >= 0) "+" else ""}${subOffsetMs / 1000.0}s",
-                                color = Color.White, fontSize = 13.sp,
+                                color = Color.White, style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f)
                             )
                             androidx.compose.material3.TextButton(
@@ -2646,7 +2657,7 @@ fun VideoPlayer(
                         if (genState != null && !genState.done) {
                             Text(
                                 "字幕生成中 ${(genState.fraction * 100).toInt()}% · ${genState.stage}",
-                                color = MaterialTheme.colorScheme.primary, fontSize = 13.sp
+                                color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall
                             )
                             LinearProgressIndicator(
                                 progress = { genState.fraction.coerceIn(0f, 1f) },
@@ -2676,7 +2687,10 @@ fun VideoPlayer(
                         Modifier.weight(1f).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("AI增强", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "AI增强", color = Color.White,
+                            style = MaterialTheme.typography.titleMedium
+                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             com.cjy.gallery.player.EnhanceMode.entries.forEach { mode ->
                                 val selected = enhanceMode == mode
@@ -2693,7 +2707,7 @@ fun VideoPlayer(
                                     Text(
                                         mode.label,
                                         color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
-                                        fontSize = 13.sp
+                                        style = MaterialTheme.typography.bodySmall
                                     )
                                 }
                             }
@@ -2712,13 +2726,13 @@ fun VideoPlayer(
                                     }
                                 }
                             },
-                            color = Color(0xFFB0BEC5), fontSize = 12.sp
+                            color = Color(0xFFB0BEC5), style = MaterialTheme.typography.labelMedium
                         )
                         if (enhanceMode != com.cjy.gallery.player.EnhanceMode.OFF) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     "原画对比（左原画右增强）",
-                                    color = Color.White, fontSize = 13.sp,
+                                    color = Color.White, style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.weight(1f)
                                 )
                                 androidx.compose.material3.Switch(
@@ -2735,7 +2749,7 @@ fun VideoPlayer(
                             }
                             Text(
                                 "长按画面可临时看原画；增强开启时截帧保存增强后的画面。",
-                                color = Color(0xFFB0BEC5), fontSize = 11.sp
+                                color = Color(0xFFB0BEC5), style = MaterialTheme.typography.labelSmall
                             )
                         }
                     }
@@ -2755,12 +2769,12 @@ fun VideoPlayer(
                 ) {
                     Text(
                         displayName.ifEmpty { mediaItem?.name ?: "视频" },
-                        color = Color.White, fontSize = 14.sp, maxLines = 1,
+                        color = Color.White, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
                         modifier = Modifier.weight(1f)
                     )
                     Text(
                         "半折模式 · 控制台",
-                        color = Color.Gray, fontSize = 11.sp
+                        color = Color.Gray, style = MaterialTheme.typography.labelSmall
                     )
                 }
                 Box(Modifier.weight(1f)) { BottomChrome() }
@@ -2860,7 +2874,7 @@ private data class SubtitleLine(val text: String, val main: Boolean)
 private fun SubtitleBlock(lines: List<SubtitleLine>, fontSize: Float, bgAlpha: Float) {
     Column(
         Modifier
-            .background(Color.Black.copy(alpha = bgAlpha), RoundedCornerShape(10.dp))
+            .background(Color.Black.copy(alpha = bgAlpha), RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -2904,7 +2918,7 @@ private fun VideoAction(
             Text(
                 textLabel ?: label,
                 color = tint,
-                fontSize = 14.sp,
+                style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 modifier = Modifier.height(24.dp)
             )
@@ -2913,7 +2927,7 @@ private fun VideoAction(
             Text(
                 label,
                 color = Color.White.copy(alpha = labelAlpha),
-                fontSize = 11.sp,
+                style = MaterialTheme.typography.labelSmall,
                 maxLines = 1
             )
         }
@@ -3083,7 +3097,7 @@ private fun FilmstripScrubber(
                 Row(
                     Modifier
                         .height(40.dp)
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(24.dp))
                         .background(Color.Black.copy(alpha = 0.65f))
                         .clickable { onTogglePlay() }
                         .padding(horizontal = 12.dp),
@@ -3099,7 +3113,7 @@ private fun FilmstripScrubber(
                     Text(
                         "${formatTime(pillSec * 1000)} / ${formatTime(durationMs)}",
                         color = Color.White,
-                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.bodySmall,
                         maxLines = 1
                     )
                 }
@@ -3121,7 +3135,7 @@ private fun FilmstripScrubber(
                         items(12) {
                             Box(
                                 Modifier.size(cellW, cellH)
-                                    .clip(RoundedCornerShape(4.dp))
+                                    .clip(RoundedCornerShape(8.dp))
                                     .background(Color.DarkGray)
                             )
                         }
@@ -3130,7 +3144,7 @@ private fun FilmstripScrubber(
                             val bmp = frames[idx]
                             Box(
                                 Modifier.size(cellW, cellH)
-                                    .clip(RoundedCornerShape(4.dp))
+                                    .clip(RoundedCornerShape(8.dp))
                                     .background(Color.DarkGray)
                                     .pointerInput(idx, cellPx, totalPx, durationMs, count) {
                                         detectTapGestures {
@@ -3184,7 +3198,7 @@ private fun FilmstripScrubber(
                         .align(Alignment.Center)
                         .width(3.dp)
                         .height(cellH + 8.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(Color.White)
                 )
                 Box(

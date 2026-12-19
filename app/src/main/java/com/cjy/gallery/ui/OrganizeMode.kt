@@ -84,7 +84,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -373,12 +372,15 @@ fun OrganizeMode(
             IconButton(onClick = onExit) {
                 Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
             }
-            Text("整理模式", color = Color.White, fontSize = 18.sp)
+            Text(
+                "整理模式", color = Color.White,
+                style = MaterialTheme.typography.titleLarge
+            )
             Spacer(Modifier.weight(1f))
             Text(
                 if (total == 0) "0/0" else "${(index + 1).coerceAtMost(total)}/$total",
                 color = Color.White,
-                fontSize = 15.sp
+                style = MaterialTheme.typography.bodyMedium
             )
             var showResetConfirm by remember { mutableStateOf(false) }
             IconButton(onClick = { showResetConfirm = true }) {
@@ -391,7 +393,7 @@ fun OrganizeMode(
             if (showResetConfirm) {
                 AlertDialog(
                     onDismissRequest = { showResetConfirm = false },
-                    title = { Text("重置整理进度？") },
+                    title = { Text("重置整理进度？", style = MaterialTheme.typography.titleMedium) },
                     text = { Text("已整理过的照片会重新出现在整理队列里，照片本身不受影响。") },
                     confirmButton = {
                         TextButton(onClick = {
@@ -447,7 +449,10 @@ fun OrganizeMode(
         if (current == null) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("整理完了 🎉", color = Color.White, fontSize = 22.sp)
+                    Text(
+                        "整理完了 🎉", color = Color.White,
+                        style = MaterialTheme.typography.titleLarge
+                    )
                     Spacer(Modifier.height(12.dp))
                     Button(onClick = onExit) { Text("返回相册") }
                     Spacer(Modifier.height(8.dp))
@@ -541,8 +546,8 @@ fun OrganizeMode(
                             alpha = 0.5f + 0.5f * p
                             translationY = backdropShiftPx * (1f - p)
                         }
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.DarkGray)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black)
                 ) {
                     CardContent(next)
                 }
@@ -557,8 +562,8 @@ fun OrganizeMode(
                         scaleX = exitScale.value * enterScale.value
                         scaleY = scaleX
                     }
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.DarkGray)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black)
                     // Build-40: tap opens the full viewer/player.
                     // detectTapGestures cancels once movement passes
                     // touch slop, so swipe-to-organize (parent drag
@@ -608,7 +613,7 @@ fun OrganizeMode(
                             Text(
                                 "恢复中…",
                                 color = Color.White,
-                                fontSize = 14.sp
+                                style = MaterialTheme.typography.bodyMedium
                             )
                         }
                     }
@@ -671,7 +676,7 @@ fun OrganizeMode(
         Text(
             "${current.name} · ${current.bucketName}",
             color = Color.LightGray,
-            fontSize = 13.sp,
+            style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 16.dp)
         )
         Spacer(Modifier.height(8.dp))
@@ -734,7 +739,7 @@ fun OrganizeMode(
         Text(
             "点卡片打开查看 · 右滑保留 · 左滑删除 · 上滑收藏",
             color = Color.Gray,
-            fontSize = 12.sp,
+            style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 10.dp)
         )
     }
@@ -791,7 +796,8 @@ internal fun RecentMoveTargetsRow(
     Column {
         Text(
             "最近挪到",
-            color = Color.Gray, fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
         )
         Row(
@@ -821,7 +827,10 @@ internal fun RecentMoveTargetsRow(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(name, color = chipContent, fontSize = 13.sp, maxLines = 1)
+                    Text(
+                        name, color = chipContent,
+                        style = MaterialTheme.typography.bodySmall, maxLines = 1
+                    )
                 }
             }
         }
@@ -863,19 +872,26 @@ private fun OrganizeAlbumRail(
     ) {
         Text(
             "移动到相册",
-            color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+            color = Color.White,
+            style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
         )
         Text(
             "点相册直接移动 · 长按卡片拖过来 · 长按相册删除",
-            color = Color.Gray, fontSize = 11.sp,
+            color = Color.Gray,
+            style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 14.dp)
         )
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text("搜索相册", color = Color.Gray, fontSize = 13.sp) },
+            placeholder = {
+                Text(
+                    "搜索相册", color = Color.Gray,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
             leadingIcon = {
                 Icon(Icons.Filled.Search, contentDescription = "搜索相册", tint = Color.Gray, modifier = Modifier.size(18.dp))
             },
@@ -887,7 +903,7 @@ private fun OrganizeAlbumRail(
                 }
             },
             singleLine = true,
-            textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 14.sp),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.White),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
         )
         Spacer(Modifier.height(8.dp))
@@ -899,7 +915,8 @@ private fun OrganizeAlbumRail(
         if (visible.isEmpty()) {
             Text(
                 "没有匹配的相册",
-                color = Color.Gray, fontSize = 13.sp,
+                color = Color.Gray,
+                style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
             )
         }
@@ -950,15 +967,18 @@ private fun OrganizeAlbumRail(
                     Text(
                         name,
                         color = if (isCurrent) Color.Gray else Color.White,
-                        fontSize = 14.sp,
+                        style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.weight(1f)
                     )
                     if (isCurrent) {
-                        Text("当前", color = Color.Gray, fontSize = 11.sp)
+                        Text(
+                            "当前", color = Color.Gray,
+                            style = MaterialTheme.typography.labelSmall
+                        )
                     } else if (highlighted) {
                         Text(
                             "松手移动", color = MaterialTheme.colorScheme.primary,
-                            fontSize = 11.sp
+                            style = MaterialTheme.typography.labelSmall
                         )
                     }
                 }
@@ -978,7 +998,7 @@ private fun OrganizeAlbumRail(
     pendingDelete?.let { (delName, delPath) ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
-            title = { Text("删除相册？") },
+            title = { Text("删除相册？", style = MaterialTheme.typography.titleMedium) },
             text = { Text("相册「$delName」里的照片会移到「Pictures」根目录，不会被删除。") },
             confirmButton = {
                 TextButton(onClick = {
@@ -1000,7 +1020,7 @@ private fun OrganizeAlbumRail(
             albumPaths.none { it.first.equals(trimmed, ignoreCase = true) }
         AlertDialog(
             onDismissRequest = { showNameDialog = false },
-            title = { Text("新建相册") },
+            title = { Text("新建相册", style = MaterialTheme.typography.titleMedium) },
             text = {
                 OutlinedTextField(
                     value = newName,
@@ -1055,7 +1075,7 @@ private fun CardContent(item: MediaItem) {
                 Text(
                     "已在回收站",
                     color = Color.LightGray,
-                    fontSize = 13.sp
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }
@@ -1063,7 +1083,7 @@ private fun CardContent(item: MediaItem) {
         VideoThumb(item)
     } else {
         // Explicit load states: a bare AsyncImage over the
-        // DarkGray card background renders as an eternal gray
+        // black card background renders as an eternal gray
         // slab on decode failure (build-84 field report) —
         // indistinguishable from a hang. Show progress while
         // loading and a broken-image mark on failure, like the
@@ -1098,7 +1118,7 @@ private fun CardContent(item: MediaItem) {
                         Text(
                             "图片无法显示",
                             color = Color.LightGray,
-                            fontSize = 13.sp
+                            style = MaterialTheme.typography.bodySmall
                         )
                     }
                 }
@@ -1137,7 +1157,7 @@ private fun HintBadge(text: String, color: Color, alignment: Alignment, progress
                     scaleX = 0.8f + 0.2f * progress
                     scaleY = scaleX
                 }
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .background(color.copy(alpha = 0.92f))
                 .padding(horizontal = 14.dp, vertical = 6.dp)
         )
@@ -1185,7 +1205,7 @@ private fun ActionButton(
             label,
             color = if (enabled) MaterialTheme.colorScheme.onSurface
             else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-            fontSize = 12.sp
+            style = MaterialTheme.typography.labelMedium
         )
     }
 }
@@ -1213,7 +1233,7 @@ private fun AlbumPickerDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("移动到相册") },
+        title = { Text("移动到相册", style = MaterialTheme.typography.titleMedium) },
         text = {
             Column {
                 OutlinedTextField(
@@ -1240,7 +1260,8 @@ private fun AlbumPickerDialog(
                 if (visible.isEmpty()) {
                     Text(
                         "没有匹配的相册",
-                        color = Color.Gray,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.padding(vertical = 16.dp)
                     )
                 }
@@ -1250,7 +1271,8 @@ private fun AlbumPickerDialog(
                 if (visible.isNotEmpty()) {
                     Text(
                         "长按相册可删除",
-                        color = Color.Gray, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.padding(bottom = 4.dp)
                     )
                 }
@@ -1274,17 +1296,31 @@ private fun AlbumPickerDialog(
                             Icon(
                                 Icons.Filled.Folder,
                                 contentDescription = null,
-                                tint = if (isCurrent) Color.Gray else Color.White,
+                                tint = if (isCurrent) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
                                 modifier = Modifier.size(24.dp)
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 name,
-                                color = if (isCurrent) Color.Gray else Color.White,
+                                color = if (isCurrent) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.weight(1f)
                             )
                             if (isCurrent) {
-                                Text("当前", color = Color.Gray, fontSize = 12.sp)
+                                Text(
+                                    "当前",
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             }
                         }
                     }
@@ -1312,7 +1348,7 @@ private fun AlbumPickerDialog(
     pendingDelete?.let { (delName, delPath) ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
-            title = { Text("删除相册？") },
+            title = { Text("删除相册？", style = MaterialTheme.typography.titleMedium) },
             text = { Text("相册「$delName」里的照片会移到「Pictures」根目录，不会被删除。") },
             confirmButton = {
                 TextButton(onClick = {
@@ -1334,7 +1370,7 @@ private fun AlbumPickerDialog(
             albums.none { it.first.equals(trimmed, ignoreCase = true) }
         AlertDialog(
             onDismissRequest = { showNameDialog = false },
-            title = { Text("新建相册") },
+            title = { Text("新建相册", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column {
                     OutlinedTextField(
@@ -1426,7 +1462,10 @@ fun VideoThumb(item: MediaItem) {
                     modifier = Modifier.size(48.dp)
                 )
                 Spacer(Modifier.height(8.dp))
-                Text("封面无法显示", color = Color.LightGray, fontSize = 13.sp)
+                Text(
+                    "封面无法显示", color = Color.LightGray,
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         } else {
             CircularProgressIndicator(color = Color.White)
@@ -1452,11 +1491,11 @@ fun VideoThumb(item: MediaItem) {
         Text(
             formatTime(item.durationMs),
             color = Color.White,
-            fontSize = 13.sp,
+            style = MaterialTheme.typography.bodySmall,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(10.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .background(Color.Black.copy(alpha = 0.6f))
                 .padding(horizontal = 6.dp, vertical = 2.dp)
         )

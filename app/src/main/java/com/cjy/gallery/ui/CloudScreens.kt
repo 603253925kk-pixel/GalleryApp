@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -72,9 +73,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.cjy.gallery.data.BaiduClient
 import com.cjy.gallery.data.CloudItem
@@ -132,10 +131,11 @@ fun CloudTab() {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("云盘", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        Text("云盘", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onBackground)
         Text(
             "连接后可以浏览云盘里的照片视频，也可以把手机里的照片备份上去。不连接也不影响本地相册。",
-            color = Color.Gray, fontSize = 13.sp
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall
         )
 
         // Drive first: its connect button must be visible immediately,
@@ -172,18 +172,26 @@ private fun BaiduConnectCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        shape = RoundedCornerShape(20.dp)
+        shape = RoundedCornerShape(24.dp)
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Cloud, contentDescription = null, tint = Color(0xFF4FC3F7))
                 Spacer(Modifier.size(8.dp))
-                Text("百度网盘", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("百度网盘", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.weight(1f))
+                Box(
+                    Modifier.size(8.dp).clip(CircleShape).background(
+                        if (connected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                )
+                Spacer(Modifier.size(6.dp))
                 Text(
                     if (connected) "已连接" else "未连接",
-                    color = if (connected) StatusColors.SuccessGreen else Color.Gray,
-                    fontSize = 13.sp
+                    color = if (connected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
             if (connected) {
@@ -197,7 +205,7 @@ private fun BaiduConnectCard(
             } else if (!expanded) {
                 Text(
                     "连接需要先在百度开放平台免费注册一个应用，拿到 Client ID 和 Secret 后填进来。",
-                    color = Color.Gray, fontSize = 12.sp
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                 )
                 Button(onClick = { expanded = true }) { Text("连接百度网盘") }
             } else {
@@ -205,7 +213,7 @@ private fun BaiduConnectCard(
                     "第一次用需要先去百度开放平台注册一个应用（免费）：打开 openapi.baidu.com → " +
                         "登录 → 创建应用（类型选「移动应用」或「网站应用」）→ 拿到 API Key（Client ID）" +
                         "和 Secret Key，粘到下面两个框里。然后点「打开百度登录」，在百度页面登录后会显示一串授权码，粘回来点「连接」。",
-                    color = Color.Gray, fontSize = 12.sp
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                 )
                 OutlinedTextField(
                     value = clientId, onValueChange = { clientId = it },
@@ -277,18 +285,18 @@ private fun BaiduConnectCard(
 private fun PhotosConnectCard(onOpen: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        shape = RoundedCornerShape(20.dp)
+        shape = RoundedCornerShape(24.dp)
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.PhotoLibrary, contentDescription = null, tint = Color(0xFF81D4FA))
                 Spacer(Modifier.size(8.dp))
-                Text("Google 相册", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Google 相册", style = MaterialTheme.typography.titleMedium)
             }
             Text(
                 "从 Google 相册里挑选照片视频导入到本机，也可以把本机照片备份到 Google 相册。" +
                     "Google 不允许第三方 App 直接同步整个相册库，所以是「挑选导入」的方式。",
-                color = Color.Gray, fontSize = 12.sp
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
             )
             Button(onClick = onOpen) { Text("打开 Google 相册") }
         }
@@ -410,14 +418,24 @@ private fun DriveConnectCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        shape = RoundedCornerShape(20.dp)
+        shape = RoundedCornerShape(24.dp)
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Cloud, contentDescription = null, tint = Color(0xFFFFD54F))
                 Spacer(Modifier.size(8.dp))
-                Text("Google Drive", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Google Drive", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.weight(1f))
+                Box(
+                    Modifier.size(8.dp).clip(CircleShape).background(
+                        when {
+                            authExpired -> MaterialTheme.colorScheme.error
+                            connected -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                )
+                Spacer(Modifier.size(6.dp))
                 Text(
                     when {
                         authExpired -> "登录已过期"
@@ -425,17 +443,18 @@ private fun DriveConnectCard(
                         else -> "未连接"
                     },
                     color = when {
-                        authExpired -> Color(0xFFFFD54F)
-                        connected -> StatusColors.SuccessGreen
-                        else -> Color.Gray
+                        authExpired -> MaterialTheme.colorScheme.error
+                        connected -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
-                    fontSize = 13.sp
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
             if (authExpired && connected) {
                 Text(
                     "Google 登录已过期或授权被撤销，云盘功能暂时不可用。",
-                    color = Color(0xFFFFD54F), fontSize = 12.sp
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelMedium
                 )
                 Button(onClick = { startAuthorize() }, enabled = !busy) {
                     Text("点此重新连接")
@@ -445,14 +464,14 @@ private fun DriveConnectCard(
                 val email = quota?.accountEmail?.takeIf { it.isNotEmpty() }
                     ?: CloudStore.driveAccountEmail(context)
                 if (email.isNotEmpty()) {
-                    Text("账号：$email", color = Color.Gray, fontSize = 12.sp)
+                    Text("账号：$email", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                 }
                 quota?.let { q ->
                     if (q.limitBytes > 0) {
                         Text(
                             "云盘空间：已用 ${formatCloudBytes(q.usageBytes)} / " +
                                 formatCloudBytes(q.limitBytes),
-                            color = Color.Gray, fontSize = 12.sp
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                         )
                         LinearProgressIndicator(
                             progress = {
@@ -485,14 +504,14 @@ private fun DriveConnectCard(
                     ) { Text("切换账号") }
                 }
 
-                Text("备份", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("备份", style = MaterialTheme.typography.titleMedium)
                 Text(
                     "把手机照片视频备份到云盘的「拉画相册备份」文件夹，已备份过的不重复传。" +
                         "大文件断了能接着传。",
-                    color = Color.Gray, fontSize = 12.sp
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("自动备份", Modifier.weight(1f), fontSize = 14.sp)
+                    Text("自动备份", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     Switch(
                         checked = autoBackup,
                         onCheckedChange = {
@@ -503,7 +522,7 @@ private fun DriveConnectCard(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("只在 WiFi 下备份", Modifier.weight(1f), fontSize = 14.sp)
+                    Text("只在 WiFi 下备份", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     Switch(
                         checked = wifiOnly,
                         onCheckedChange = {
@@ -514,7 +533,7 @@ private fun DriveConnectCard(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("只在充电时备份", Modifier.weight(1f), fontSize = 14.sp)
+                    Text("只在充电时备份", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     Switch(
                         checked = chargingOnly,
                         onCheckedChange = {
@@ -530,7 +549,7 @@ private fun DriveConnectCard(
                         "上次备份：" + java.text.SimpleDateFormat(
                             "yyyy-MM-dd HH:mm", java.util.Locale.CHINA
                         ).format(java.util.Date(lastBackup)),
-                        color = Color.Gray, fontSize = 12.sp
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                     )
                 }
                 if (backupState.running) {
@@ -539,7 +558,7 @@ private fun DriveConnectCard(
                             if (backupState.currentName.isNotEmpty()) {
                                 " · 正在备份：${backupState.currentName}"
                             } else "",
-                        fontSize = 12.sp
+                        style = MaterialTheme.typography.labelMedium
                     )
                     LinearProgressIndicator(
                         progress = { backupState.fileProgress },
@@ -557,17 +576,17 @@ private fun DriveConnectCard(
                         }
                     ) { Text("立即备份全部照片视频") }
                     backupState.message?.let {
-                        Text(it, color = Color.Gray, fontSize = 12.sp)
+                        Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                     }
                     backupState.error?.let {
-                        Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp)
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
                     }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "云盘缓存：${formatCloudBytes(cacheBytes)}",
-                        Modifier.weight(1f), fontSize = 13.sp, color = Color.Gray
+                        Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     TextButton(onClick = {
                         scope.launch(Dispatchers.IO) {
@@ -582,7 +601,7 @@ private fun DriveConnectCard(
                         "不需要在本应用里输入密码）。授权范围只有两个：只读你云盘里的照片视频" +
                         "（drive.readonly），和把备份传进本应用建的「拉画相册备份」文件夹" +
                         "（drive.file）。本应用改不了、删不了你云盘里的其他文件。",
-                    color = Color.Gray, fontSize = 12.sp
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                 )
                 Button(onClick = { startAuthorize() }, enabled = !busy) {
                     Text(if (busy) "授权中…" else "连接 Google Drive")
@@ -779,7 +798,10 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                     }
                 }
             }) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+                Icon(
+                    Icons.Filled.ArrowBack, contentDescription = "返回",
+                    tint = MaterialTheme.colorScheme.onBackground
+                )
             }
             Text(
                 when (provider) {
@@ -787,14 +809,15 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                     CloudProvider.DRIVE ->
                         if (searching) "搜索结果" else driveStack.last().second
                 },
-                color = Color.White, fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onBackground,
+                style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f)
             )
             if (provider == CloudProvider.DRIVE) {
                 var sortMenuOpen by remember { mutableStateOf(false) }
                 Box {
                     TextButton(onClick = { sortMenuOpen = true }) {
-                        Text("排序：${sort.label}", color = Color.White, fontSize = 12.sp)
+                        Text("排序：${sort.label}", color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.labelMedium)
                     }
                     DropdownMenu(
                         expanded = sortMenuOpen,
@@ -843,7 +866,11 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
             }
             error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("加载失败：$error", color = Color(0xFFFF8A80), fontSize = 14.sp)
+                    Text(
+                        "加载失败：$error",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                     Spacer(Modifier.height(8.dp))
                     Button(onClick = { reloadTick++ }) { Text("重试") }
                 }
@@ -852,7 +879,11 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                 if (nextPageToken != null) {
                     LoadingIndicator()
                 } else {
-                    Text("这个文件夹里没有照片视频", color = Color.Gray)
+                    EmptyState(
+                        icon = Icons.Filled.FolderOpen,
+                        title = "文件夹是空的",
+                        description = "这个文件夹里没有照片或视频，换个文件夹看看"
+                    )
                 }
             }
             else -> {
@@ -910,7 +941,8 @@ private fun CloudBrowser(provider: CloudProvider, onExit: () -> Unit) {
                             ) {
                                 Text(
                                     "加载下一页失败：$pageError",
-                                    color = Color(0xFFFF8A80), fontSize = 12.sp
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.labelMedium
                                 )
                                 Spacer(Modifier.height(8.dp))
                                 Button(onClick = { scope.launch { load(false) } }) {
@@ -951,7 +983,7 @@ private fun CloudThumb(item: CloudItem, onClick: () -> Unit) {
                     Icons.Filled.Folder, contentDescription = null,
                     tint = Color(0xFFFFD54F), modifier = Modifier.size(40.dp)
                 )
-                Text(item.name, color = Color.White, fontSize = 11.sp, maxLines = 2)
+                Text(item.name, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelSmall, maxLines = 2)
             }
         } else {
             if (item.thumbUrl != null) {
@@ -962,7 +994,7 @@ private fun CloudThumb(item: CloudItem, onClick: () -> Unit) {
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                Text(item.name, color = Color.Gray, fontSize = 11.sp, maxLines = 3)
+                Text(item.name, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 3)
             }
             if (item.isVideo) {
                 Box(
@@ -991,7 +1023,7 @@ private fun CloudThumb(item: CloudItem, onClick: () -> Unit) {
                         append(item.name)
                         if (item.sizeBytes > 0) append(" · ${formatCloudBytes(item.sizeBytes)}")
                     },
-                    color = Color.White, fontSize = 9.sp, maxLines = 1
+                    color = Color.White, style = MaterialTheme.typography.labelSmall, maxLines = 1
                 )
             }
         }
@@ -1043,7 +1075,7 @@ private fun CloudViewer(
                         )
                     }
                 },
-                color = Color.White, fontSize = 13.sp,
+                color = Color.White, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.weight(1f)
             )
             if (current != null) {
@@ -1214,7 +1246,7 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
             ) {
                 Text(
                     "在线播放失败（网络或登录过期）。可以先把视频下载到手机缓存再播放。",
-                    color = Color.White, fontSize = 14.sp
+                    color = Color.White, style = MaterialTheme.typography.bodyMedium
                 )
                 if (downloading) {
                     LinearProgressIndicator(
@@ -1223,7 +1255,7 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                     )
                     Text(
                         "下载中 ${(downloadProgress * 100).toInt()}%",
-                        color = Color.Gray, fontSize = 12.sp
+                        color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelMedium
                     )
                 } else {
                     Button(onClick = {
@@ -1285,7 +1317,7 @@ private fun CloudVideoPage(provider: CloudProvider, item: CloudItem, active: Boo
                     }) { Text("重新在线播放") }
                 }
             }
-            else -> Text("正在获取播放链接…", color = Color.Gray)
+            else -> Text("正在获取播放链接…", color = Color.White.copy(alpha = 0.7f))
         }
     }
 }

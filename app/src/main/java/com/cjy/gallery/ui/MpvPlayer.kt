@@ -4,9 +4,17 @@ import android.net.Uri
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +31,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -37,8 +46,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
@@ -58,10 +67,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.cjy.gallery.player.MpvEngine
 import kotlinx.coroutines.delay
@@ -363,6 +372,29 @@ fun MpvPlayer(
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
+                // Scrub time pill (same shape as the ExoPlayer one):
+                // floats above the slider while dragging.
+                AnimatedVisibility(
+                    visible = scrubbing,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Box(
+                        Modifier
+                            .padding(bottom = 6.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            formatTime((scrubPos * durationMs).toLong()) +
+                                " / " + formatTime(durationMs),
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
                 Row(
                     Modifier.fillMaxWidth().widthIn(max = 720.dp)
                         .align(Alignment.CenterHorizontally),
@@ -372,7 +404,8 @@ fun MpvPlayer(
                     Text(
                         formatTime(if (scrubbing) (scrubPos * durationMs).toLong()
                         else positionMs),
-                        color = Color.White, fontSize = 13.sp
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall
                     )
                     Slider(
                         // L22: clamp to 0..1 — position can briefly exceed
@@ -392,9 +425,17 @@ fun MpvPlayer(
                             scrubbing = false
                         },
                         modifier = Modifier.weight(1f),
-                        enabled = durationMs > 0
+                        enabled = durationMs > 0,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary
+                        )
                     )
-                    Text(formatTime(durationMs), color = Color.White, fontSize = 13.sp)
+                    Text(
+                        formatTime(durationMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
                 Row(
                     Modifier.fillMaxWidth().widthIn(max = 720.dp)
@@ -402,10 +443,8 @@ fun MpvPlayer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    IconButton(onClick = {
+                    MpvAction(Icons.Filled.Replay10, "后退") {
                         engine.seekToMs((positionMs - 10_000).coerceAtLeast(0))
-                    }) {
-                        Icon(Icons.Filled.Replay10, "后退10秒", tint = Color.White)
                     }
                     Box(
                         Modifier.size(52.dp).clip(CircleShape)
@@ -422,24 +461,24 @@ fun MpvPlayer(
                             tint = Color.White, modifier = Modifier.size(30.dp)
                         )
                     }
-                    IconButton(onClick = {
+                    MpvAction(Icons.Filled.Forward10, "前进") {
                         engine.seekToMs(
                             (positionMs + 10_000).coerceAtMost(durationMs)
                         )
-                    }) {
-                        Icon(Icons.Filled.Forward10, "前进10秒", tint = Color.White)
                     }
-                    TextButton(onClick = {
+                    MpvAction(
+                        icon = null,
+                        label = "倍速",
+                        textLabel = "${speed}x"
+                    ) {
                         val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
                         val idx = speeds.indexOf(speed).let { if (it < 0) 2 else it }
                         speed = speeds[(idx + 1) % speeds.size]
                         engine.setSpeed(speed)
-                    }) {
-                        Text("${speed}x", color = Color.White, fontWeight = FontWeight.Bold)
                     }
                     Box {
-                        TextButton(onClick = { showAudioMenu = true }) {
-                            Text("音轨", color = Color.White)
+                        MpvAction(Icons.Filled.Audiotrack, "音轨") {
+                            showAudioMenu = true
                         }
                         DropdownMenu(
                             expanded = showAudioMenu,
@@ -470,8 +509,8 @@ fun MpvPlayer(
                         }
                     }
                     Box {
-                        IconButton(onClick = { showSubMenu = true }) {
-                            Icon(Icons.Filled.Subtitles, "字幕", tint = Color.White)
+                        MpvAction(Icons.Filled.Subtitles, "字幕") {
+                            showSubMenu = true
                         }
                         DropdownMenu(
                             expanded = showSubMenu,
@@ -503,23 +542,17 @@ fun MpvPlayer(
                             }
                         }
                     }
-                    IconButton(onClick = onFullscreen) {
-                        Icon(Icons.Filled.Fullscreen, "全屏", tint = Color.White)
-                    }
-                    IconButton(onClick = onFavorite) {
-                        Icon(
-                            if (isFavorite) Icons.Filled.Favorite
-                            else Icons.Filled.FavoriteBorder,
-                            "收藏",
-                            tint = if (isFavorite) StatusColors.FavoritePink else Color.White
-                        )
-                    }
-                    IconButton(onClick = onShare) {
-                        Icon(Icons.Filled.Share, "分享", tint = Color.White)
-                    }
-                    IconButton(onClick = onDelete) {
-                        Icon(Icons.Filled.Delete, "删除", tint = Color.White)
-                    }
+                    MpvAction(Icons.Filled.Fullscreen, "全屏", onClick = onFullscreen)
+                    MpvAction(
+                        icon = if (isFavorite) Icons.Filled.Favorite
+                        else Icons.Filled.FavoriteBorder,
+                        label = "收藏",
+                        tint = if (isFavorite) StatusColors.FavoritePink
+                        else Color.White,
+                        onClick = onFavorite
+                    )
+                    MpvAction(Icons.Filled.Share, "分享", onClick = onShare)
+                    MpvAction(Icons.Filled.Delete, "删除", onClick = onDelete)
                 }
             }
         }
@@ -563,24 +596,49 @@ fun MpvPlayer(
             Modifier.fillMaxSize().clickable { onToggleChrome() }
         )
 
-        // Engine badge + AI note
+        // Engine badge + AI note: top chrome, slides with the
+        // same spring as the ExoPlayer top bar.
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { -it } + fadeIn(),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { -it } + fadeOut(),
+            modifier = Modifier.align(Alignment.TopStart)
+        ) {
         Column(
-            Modifier.align(Alignment.TopStart).padding(10.dp),
+            Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Box(
+            Row(
                 Modifier.clip(RoundedCornerShape(50))
-                    .background(Color(0xFF6A1B9A).copy(alpha = 0.85f))
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("备用引擎 · mpv", color = Color.White, fontSize = 11.sp)
+                Box(
+                    Modifier.size(8.dp).clip(CircleShape)
+                        .background(Color(0xFF9C27B0))
+                )
+                Text(
+                    "备用引擎 · mpv",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
             if (videoInfo.isNotEmpty()) {
-                Text(videoInfo, color = Color(0xFFB0BEC5), fontSize = 11.sp)
+                Text(
+                    videoInfo, color = Color(0xFFB0BEC5),
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
             Text(
                 "此引擎不支持 AI 增强",
-                color = Color(0xFF90A4AE), fontSize = 11.sp
+                color = Color(0xFF90A4AE),
+                style = MaterialTheme.typography.labelSmall
             )
             if (silentNotice) {
                 Box(
@@ -588,9 +646,14 @@ fun MpvPlayer(
                         .background(Color(0xFFB71C1C).copy(alpha = 0.85f))
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Text("无声音（音频初始化失败）", color = Color.White, fontSize = 11.sp)
+                    Text(
+                        "无声音（音频初始化失败）",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
             }
+        }
         }
 
         if (errorText != null) {
@@ -600,7 +663,10 @@ fun MpvPlayer(
                     .padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text(errorText!!, color = Color.White, fontSize = 14.sp)
+                Text(
+                    errorText!!, color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium
+                )
                 Spacer(Modifier.size(12.dp))
                 TextButton(onClick = {
                     // L22: bump the attempt counter so the load effect
@@ -622,9 +688,16 @@ fun MpvPlayer(
             }
         }
 
-        if (showChrome && chromeVisible) {
-            Box(Modifier.align(Alignment.BottomCenter)) { MpvChrome() }
-        }
+        AnimatedVisibility(
+            visible = showChrome && chromeVisible,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it } + fadeIn(),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it } + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) { MpvChrome() }
         }
         }
 
@@ -638,28 +711,42 @@ fun MpvPlayer(
             ) {
                 Text(
                     displayName.ifEmpty { "视频" },
-                    color = Color.White, fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium
                 )
-                Text("备用引擎 · mpv", color = Color(0xFFCE93D8), fontSize = 12.sp)
+                Text(
+                    "备用引擎 · mpv", color = Color(0xFFCE93D8),
+                    style = MaterialTheme.typography.labelMedium
+                )
                 if (videoInfo.isNotEmpty()) {
-                    Text(videoInfo, color = Color(0xFFB0BEC5), fontSize = 12.sp)
+                    Text(
+                        videoInfo, color = Color(0xFFB0BEC5),
+                        style = MaterialTheme.typography.labelMedium
+                    )
                 }
                 if (durationMs > 0) {
                     Text(
                         "时长 ${formatTime(durationMs)}",
-                        color = Color.White, fontSize = 13.sp
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall
                     )
                 }
                 Text(
                     "此引擎不支持 AI 增强（主引擎支持）",
-                    color = Color(0xFF90A4AE), fontSize = 12.sp
+                    color = Color(0xFF90A4AE),
+                    style = MaterialTheme.typography.labelMedium
                 )
                 Spacer(Modifier.height(4.dp))
-                Text("音轨", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "音轨", color = Color.White,
+                    style = MaterialTheme.typography.titleMedium
+                )
                 val audioTracks = tracks.filter { it.type == "audio" }
                 if (audioTracks.isEmpty()) {
-                    Text("无可选音轨", color = Color.Gray, fontSize = 12.sp)
+                    Text(
+                        "无可选音轨", color = Color.Gray,
+                        style = MaterialTheme.typography.labelMedium
+                    )
                 }
                 audioTracks.forEach { t ->
                     TextButton(
@@ -675,7 +762,10 @@ fun MpvPlayer(
                         )
                     }
                 }
-                Text("字幕轨", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "字幕轨", color = Color.White,
+                    style = MaterialTheme.typography.titleMedium
+                )
                 TextButton(
                     onClick = {
                         engine.disableSubtitles()
@@ -723,10 +813,15 @@ fun MpvPlayer(
                 ) {
                     Text(
                         displayName.ifEmpty { "视频" },
-                        color = Color.White, fontSize = 14.sp, maxLines = 1,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
                         modifier = Modifier.weight(1f)
                     )
-                    Text("半折模式 · 控制台", color = Color.Gray, fontSize = 11.sp)
+                    Text(
+                        "半折模式 · 控制台", color = Color.Gray,
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
                 MpvChrome()
             }
@@ -746,6 +841,50 @@ fun MpvPlayer(
             }
             else -> Stage(Modifier.fillMaxSize(), showChrome = true)
         }
+    }
+}
+
+/** Chrome action in the same shape as VideoPlayer's VideoAction:
+ *  icon over an 11sp label (speed keeps its "1x" text form). */
+@Composable
+private fun MpvAction(
+    icon: ImageVector?,
+    label: String,
+    tint: Color = Color.White,
+    textLabel: String? = null,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .pressScale()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 2.dp, vertical = 2.dp)
+    ) {
+        if (icon != null) {
+            Icon(
+                icon, contentDescription = label, tint = tint,
+                modifier = Modifier.size(24.dp)
+            )
+        } else {
+            Text(
+                textLabel ?: label,
+                color = tint,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier.height(24.dp)
+            )
+        }
+        Text(
+            label,
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1
+        )
     }
 }
 

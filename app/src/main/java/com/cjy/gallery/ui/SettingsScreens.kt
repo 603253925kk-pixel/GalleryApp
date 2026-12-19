@@ -30,6 +30,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -49,11 +52,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -64,7 +67,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.cjy.gallery.data.DuplicateDetector
 import com.cjy.gallery.data.DuplicateGroup
@@ -269,13 +271,8 @@ fun SettingsScreen(
                         Icon(Icons.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Black, titleContentColor = Color.White,
-                    navigationIconContentColor = Color.White
-                )
             )
-        },
-        containerColor = Color.Black
+        }
     ) { padding ->
         LazyColumn(
             Modifier.padding(padding).fillMaxSize().padding(horizontal = 16.dp)
@@ -292,7 +289,7 @@ fun SettingsScreen(
                     mutableStateOf(com.cjy.gallery.data.GalleryPrefs.gridColumns(context).toFloat())
                 }
                 Column {
-                    Text("主题", color = Color.White)
+                    Text("主题", color = MaterialTheme.colorScheme.onSurface)
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(
@@ -316,7 +313,7 @@ fun SettingsScreen(
                         com.cjy.gallery.data.GalleryPrefs.setDynamicColor(context, it)
                         onThemeChanged()
                     }
-                    Text("网格列数 ${gridCols.toInt()}", color = Color.White)
+                    Text("网格列数 ${gridCols.toInt()}", color = MaterialTheme.colorScheme.onSurface)
                     Slider(
                         value = gridCols,
                         onValueChange = {
@@ -339,7 +336,7 @@ fun SettingsScreen(
                 }
                 var pinText by remember { mutableStateOf("") }
                 Column {
-                    Text("回收站保留 ${retention.toInt()} 天", color = Color.White)
+                    Text("回收站保留 ${retention.toInt()} 天", color = MaterialTheme.colorScheme.onSurface)
                     Slider(
                         value = retention,
                         onValueChange = {
@@ -352,7 +349,7 @@ fun SettingsScreen(
                     )
                     Text(
                         "隐藏相册 PIN（指纹/面容不可用时使用，留空清除）",
-                        color = Color.White
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.height(6.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -382,12 +379,12 @@ fun SettingsScreen(
                     mutableStateOf(com.cjy.gallery.data.GalleryPrefs.enhanceMode(context))
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("默认增强模式", color = Color.White)
+                    Text("默认增强模式", color = MaterialTheme.colorScheme.onSurface)
                     Text(
                         "播放视频时自动把画面放大到最高 1440p 并做去块、降噪、锐化和色彩增强。" +
                             "动画模式适合动漫（描线加深、色块更干净）。掉帧或发热时会自动降档。" +
                             "也可以在播放器的「AI增强」里随时切换、长按看原画对比。",
-                        color = Color.Gray, fontSize = 12.sp
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         com.cjy.gallery.player.EnhanceMode.entries.forEach { mode ->
@@ -397,7 +394,7 @@ fun SettingsScreen(
                                     .clip(RoundedCornerShape(50))
                                     .background(
                                         if (selected) MaterialTheme.colorScheme.primary
-                                        else Color.White.copy(alpha = 0.12f)
+                                        else MaterialTheme.colorScheme.surfaceContainerHigh
                                     )
                                     .clickable {
                                         enhanceDefault = mode
@@ -408,8 +405,8 @@ fun SettingsScreen(
                             ) {
                                 Text(
                                     mode.label,
-                                    color = if (selected) Color.Black else Color.White,
-                                    fontSize = 13.sp
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                    style = MaterialTheme.typography.bodySmall
                                 )
                             }
                         }
@@ -431,7 +428,7 @@ fun SettingsScreen(
                         "智能搜索会把照片里的文字、画面标签和视频台词建好索引，" +
                             "之后搜一句话就能找到对应照片，或者直接跳到视频里说这句话的那一秒。" +
                             "索引全在手机本地做，每天充电闲置时自动更新。",
-                        color = Color.Gray, fontSize = 12.sp
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                     )
                     Text(
                         when {
@@ -441,7 +438,7 @@ fun SettingsScreen(
                                 "已索引 ${indexState.done} 个文件"
                             else -> "还没建索引，点下面按钮开始"
                         },
-                        color = Color.White, fontSize = 13.sp
+                        color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall
                     )
                     if (indexState.running) {
                         LinearProgressIndicator(
@@ -474,15 +471,15 @@ fun SettingsScreen(
             item { SectionTitle("默认相册") }
             item {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                 ) {
                     Column(Modifier.padding(12.dp)) {
-                        Text("替换三星相册", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("替换三星相册", color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleMedium)
                         Text(
                             "把拉画相册设为默认打开图片视频的应用，还可以停用三星相册。" +
                                 "里面有「一键还原」，随时能恢复原样。",
-                            fontSize = 12.sp, color = Color.Gray
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Button(
                             onClick = onOpenDefaultPage,
@@ -500,8 +497,8 @@ fun SettingsScreen(
                     }.getOrNull() ?: "1.0"
                 }
                 Column {
-                    Text("拉画相册 ScrubGallery", color = Color.White)
-                    Text("版本 $version", color = Color.Gray, fontSize = 13.sp)
+                    Text("拉画相册 ScrubGallery", color = MaterialTheme.colorScheme.onSurface)
+                    Text("版本 $version", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     Text(
                         "Google Drive 权限说明：连接云盘时只申请两个权限——" +
                             "drive.readonly（只读你云盘里的照片视频，用于浏览和播放）和 " +
@@ -509,10 +506,10 @@ fun SettingsScreen(
                             "本应用不能修改或删除你云盘里的其他文件。登录在谷歌的页面完成，" +
                             "本应用不接触你的密码；登录过期会自动续期，续不上会提示重新连接。" +
                             "所有 AI 处理（字幕、增强、识别）都在手机本地完成，不上传云端。",
-                        color = Color.Gray, fontSize = 12.sp
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text("格式支持", color = Color.White)
+                    Text("格式支持", color = MaterialTheme.colorScheme.onSurface)
                     Text(
                         "视频（主引擎直接播）：MP4、MKV、MOV、WebM、TS/M2TS、3GP、M4V、F4V、" +
                             "FLV、HLS(m3u8)、DASH(mpd)、RTSP 直播流。\n" +
@@ -525,7 +522,7 @@ fun SettingsScreen(
                             "BMP、TIFF、SVG、ICO、HDR，以及相机 RAW（DNG/CR2/NEF/ARW/ORF/RW2，" +
                             "用内嵌预览图显示）。\n" +
                             "字幕：外挂 SRT/ASS/SSA/VTT 自动加载（同名文件），MKV 内嵌字幕轨可切换。",
-                        color = Color.Gray, fontSize = 12.sp
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                     )
                     TextButton(onClick = {
                         runCatching {
@@ -584,12 +581,12 @@ fun SettingsScreen(
                         Text(
                             "扫描中：已扫 ${scanProgress.dirsScanned} 个文件夹，" +
                                 "找到 ${scanProgress.filesFound} 个媒体文件",
-                            color = Color.White, fontSize = 13.sp
+                            color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall
                         )
                         if (scanProgress.currentDir.isNotEmpty()) {
                             Text(
                                 scanProgress.currentDir,
-                                color = Color.Gray, fontSize = 11.sp, maxLines = 1
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1
                             )
                         }
                         Spacer(Modifier.height(6.dp))
@@ -597,16 +594,16 @@ fun SettingsScreen(
                     }
                 }
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                 ) {
                     Column(Modifier.padding(12.dp)) {
-                        Text("扫描报告", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("扫描报告", color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(4.dp))
                         if (scanReport.lastScanMs == 0L) {
                             Text(
                                 "还没有扫描记录，点下面的「重新扫描全部」扫一遍。",
-                                color = Color.Gray, fontSize = 12.sp
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                             )
                         } else {
                             val timeText = java.text.SimpleDateFormat(
@@ -620,17 +617,17 @@ fun SettingsScreen(
                                     "（走了 ${scanReport.dirsScanned} 个文件夹）\n" +
                                     "手动添加的文件夹 ${scanReport.safCount} 个\n" +
                                     "去重后总共 ${scanReport.total} 个照片和视频",
-                                color = Color.Gray, fontSize = 12.sp
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                             )
                             if (scanReport.skippedByExt.isNotEmpty()) {
                                 Spacer(Modifier.height(6.dp))
-                                Text("跳过的文件（不是照片/视频）：", color = Color.White, fontSize = 12.sp)
+                                Text("跳过的文件（不是照片/视频）：", color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium)
                                 Text(
                                     scanReport.skippedByExt.entries
                                         .sortedByDescending { it.value }
                                         .take(15)
                                         .joinToString("、") { ".${it.key} ×${it.value}" },
-                                    color = Color.Gray, fontSize = 12.sp
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                                 )
                             }
                         }
@@ -643,11 +640,11 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("所有文件访问权限", color = Color.White)
+                        Text("所有文件访问权限", color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             if (hasAllFiles) "已开启，可扫描下载目录"
                             else "未开启，下载目录扫描受限",
-                            color = Color.Gray, fontSize = 12.sp
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                         )
                     }
                     if (!hasAllFiles) {
@@ -674,7 +671,7 @@ fun SettingsScreen(
                 ) {
                     Text(
                         Uri.decode(tree).substringAfterLast("/"),
-                        color = Color.White, modifier = Modifier.weight(1f), fontSize = 13.sp
+                        color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall
                     )
                     TextButton(onClick = {
                         GallerySettings.removeSafTree(context, tree)
@@ -733,7 +730,7 @@ fun SettingsScreen(
                 Text(
                     url,
                     color = MaterialTheme.colorScheme.primary,
-                    fontSize = 12.sp,
+                    style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onOpenNetworkVideo(url) }
@@ -748,14 +745,14 @@ fun SettingsScreen(
                 }
                 if (!anyDownloaded) {
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF14213D)),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                     ) {
                         Text(
                             "首次使用推荐先下载「中文优先」（约 155MB）或「省空间」（约 141MB），" +
                                 "下得快、中文识别够用；「高质量」效果最好但约 547MB，可稍后再下。" +
                                 "下载走国内镜像 + 4 线程并行，可暂停、断点续传，后台下载不中断。",
-                            color = Color(0xFFBFD7FF), fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(12.dp)
                         )
                     }
@@ -765,10 +762,10 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("仅 WiFi 下载", color = Color.White)
+                        Text("仅 WiFi 下载", color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             "开启后模型只在非计费网络下载",
-                            color = Color.Gray, fontSize = 12.sp
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                         )
                     }
                     Switch(
@@ -786,24 +783,24 @@ fun SettingsScreen(
                 val isSelected = selectedModel == model
                 val dl = dlStates[model.id]
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                 ) {
                     Column(Modifier.padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(model.label, color = Color.White)
+                                Text(model.label, color = MaterialTheme.colorScheme.onSurface)
                                 Text(
                                     if (model.isCloud) {
                                         "${model.sizeLabel} · 联网 · 需 Tailscale 连通上海服务器"
                                     } else {
                                         "${model.sizeLabel} · ${if (downloaded) "已下载" else "未下载"}"
                                     },
-                                    color = Color.Gray, fontSize = 12.sp
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                                 )
                             }
                             if (isSelected) {
-                                Text("使用中", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+                                Text("使用中", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                             }
                         }
                         when {
@@ -824,7 +821,7 @@ fun SettingsScreen(
                                             " · 约${com.cjy.gallery.subtitle.ModelDownloadWorker.formatEta(dl.etaSec)}"
                                         else "" +
                                         if (dl.sourceLabel.isNotEmpty()) " · ${dl.sourceLabel}" else "",
-                                    color = Color.Gray, fontSize = 12.sp
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                                 )
                                 Row {
                                     TextButton(onClick = {
@@ -847,7 +844,7 @@ fun SettingsScreen(
                                 Text(
                                     "已暂停 ${com.cjy.gallery.subtitle.ModelDownloadWorker.formatMb(dl.downloadedBytes)}" +
                                         " / ${com.cjy.gallery.subtitle.ModelDownloadWorker.formatMb(dl.totalBytes)} MB（进度已保存）",
-                                    color = Color.Gray, fontSize = 12.sp
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                                 )
                                 Row {
                                     TextButton(onClick = { startDownload(model) }) {
@@ -863,7 +860,7 @@ fun SettingsScreen(
                                 Spacer(Modifier.height(8.dp))
                                 Text(
                                     dl.error ?: "下载失败",
-                                    color = Color(0xFFFF8A80), fontSize = 12.sp
+                                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium
                                 )
                                 Row {
                                     TextButton(onClick = { startDownload(model) }) {
@@ -901,13 +898,13 @@ fun SettingsScreen(
             item {
                 // ML Kit translation model: same visibility as ASR models
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                 ) {
                     Column(Modifier.padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("翻译模型（ML Kit）", color = Color.White)
+                                Text("翻译模型（ML Kit）", color = MaterialTheme.colorScheme.onSurface)
                                 Text(
                                     when {
                                         translateDownloading -> translateStage
@@ -915,7 +912,7 @@ fun SettingsScreen(
                                         translateDownloaded == false -> "未下载 · 首次翻译时自动下载（约 30MB）"
                                         else -> "检查中…"
                                     },
-                                    color = Color.Gray, fontSize = 12.sp
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                                 )
                             }
                         }
@@ -948,26 +945,116 @@ fun SettingsScreen(
                 ) { Text("按相册批量生成字幕") }
                 Text(
                     "选一个相册，把里面还没有字幕的视频一次性加入生成队列。",
-                    color = Color.Gray, fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.padding(top = 4.dp)
                 )
+            }
+            item {
+                val batchState by com.cjy.gallery.subtitle.SubtitleGenQueue.batchState
+                    .collectAsState()
+                batchState.forEach { batch ->
+                    key(batch.batchId) {
+                        var showFailed by remember { mutableStateOf(false) }
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                            ),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        ) {
+                            Column(
+                                Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "相册「${batch.batchName}」批量字幕",
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                LinearProgressIndicator(
+                                    progress = {
+                                        if (batch.planned > 0) {
+                                            (batch.succeeded + batch.failed + batch.cancelled)
+                                                .toFloat() / batch.planned
+                                        } else 0f
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    buildString {
+                                        append("共 ${batch.planned + batch.skipped} 个")
+                                        append(" · 成功 ${batch.succeeded}")
+                                        append(" · 跳过已有 ${batch.skipped}")
+                                        append(" · 失败 ${batch.failed}")
+                                        if (batch.cancelled > 0) {
+                                            append(" · 已取消 ${batch.cancelled}")
+                                        }
+                                        if (!batch.finished) {
+                                            append(" · 进行中 ${batch.active + batch.queued}")
+                                        }
+                                    },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                if (batch.finished && batch.failed > 0) {
+                                    TextButton(onClick = { showFailed = !showFailed }) {
+                                        Text(
+                                            if (showFailed) "收起失败项"
+                                            else "查看失败项（${batch.failedItems.size}）"
+                                        )
+                                    }
+                                    if (showFailed) {
+                                        batch.failedItems.forEach { failedItem ->
+                                            Text(
+                                                "${failedItem.name}：${failedItem.error}",
+                                                color = MaterialTheme.colorScheme.error,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (!batch.finished) {
+                                        TextButton(onClick = {
+                                            com.cjy.gallery.subtitle.SubtitleGenQueue
+                                                .cancelBatch(context, batch.batchId)
+                                        }) { Text("取消整批") }
+                                    }
+                                    if (batch.finished && batch.failed > 0) {
+                                        TextButton(onClick = {
+                                            com.cjy.gallery.subtitle.SubtitleGenQueue
+                                                .retryBatchFailed(context, batch.batchId)
+                                        }) { Text("重试失败项") }
+                                    }
+                                    if (batch.finished) {
+                                        TextButton(onClick = {
+                                            com.cjy.gallery.subtitle.SubtitleGenQueue
+                                                .dismissBatch(context, batch.batchId)
+                                        }) { Text("清除") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             item {
                 val genQueue by com.cjy.gallery.subtitle.SubtitleGenQueue.state
                     .collectAsState()
                 val activeItems = genQueue.filter { !it.done }
                 if (activeItems.isEmpty()) {
-                    Text(
-                        "没有正在生成的字幕。在播放器里点「生成字幕」后，" +
-                            "生成会在后台进行，可以继续看视频。",
-                        color = Color.Gray, fontSize = 12.sp
+                    EmptyState(
+                        icon = Icons.Filled.Subtitles,
+                        title = "没有正在生成的字幕",
+                        description = "在播放器里点「生成字幕」后，生成会在后台进行，可以继续看视频。",
+                        modifier = Modifier.fillMaxWidth()
                     )
                 } else {
                     val anyPaused = activeItems.any { it.paused }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "共 ${activeItems.size} 个任务（逐个生成）",
-                            color = Color.White, modifier = Modifier.weight(1f)
+                            color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = {
                             com.cjy.gallery.subtitle.SubtitleGenQueue
@@ -977,14 +1064,14 @@ fun SettingsScreen(
                     activeItems.forEach { st ->
                         Card(
                             colors = CardDefaults.cardColors(
-                                containerColor = Color(0xFF1C1C1E)
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                             ),
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                         ) {
                             Column(Modifier.padding(12.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text(st.item.name, color = Color.White)
+                                        Text(st.item.name, color = MaterialTheme.colorScheme.onSurface)
                                         Text(
                                             when {
                                                 st.error != null -> "失败：${st.error}"
@@ -992,7 +1079,7 @@ fun SettingsScreen(
                                                     "${st.stage} · ${(st.fraction * 100).toInt()}%"
                                                 else -> "排队中"
                                             },
-                                            color = Color.Gray, fontSize = 12.sp
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                                         )
                                     }
                                     TextButton(onClick = {
@@ -1015,7 +1102,7 @@ fun SettingsScreen(
 
             item { SectionTitle("字幕显示") }
             item {
-                Text("显示模式", color = Color.White)
+                Text("显示模式", color = MaterialTheme.colorScheme.onSurface)
                 Row {
                     listOf(
                         SubtitleMode.ORIGINAL to "原文",
@@ -1034,7 +1121,7 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("翻译目标语言", color = Color.White)
+                Text("翻译目标语言", color = MaterialTheme.colorScheme.onSurface)
                 Row {
                     listOf(
                         TranslateLanguage.CHINESE to "简体中文",
@@ -1054,7 +1141,7 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("字号 ${fontSize.toInt()}sp", color = Color.White)
+                Text("字号 ${fontSize.toInt()}sp", color = MaterialTheme.colorScheme.onSurface)
                 Slider(
                     value = fontSize,
                     onValueChange = {
@@ -1063,7 +1150,7 @@ fun SettingsScreen(
                     },
                     valueRange = 12f..32f
                 )
-                Text("背景不透明度", color = Color.White)
+                Text("背景不透明度", color = MaterialTheme.colorScheme.onSurface)
                 Slider(
                     value = bgAlpha,
                     onValueChange = {
@@ -1072,7 +1159,7 @@ fun SettingsScreen(
                     },
                     valueRange = 0f..1f
                 )
-                Text("字幕位置（距底部）", color = Color.White)
+                Text("字幕位置（距底部）", color = MaterialTheme.colorScheme.onSurface)
                 Slider(
                     value = bottomDp,
                     onValueChange = {
@@ -1123,21 +1210,16 @@ fun PlaybackDiagnosticsScreen(onClose: () -> Unit) {
                         entries = emptyList()
                     }) { Text("清空") }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Black, titleContentColor = Color.White,
-                    navigationIconContentColor = Color.White
-                )
             )
-        },
-        containerColor = Color.Black
+        }
     ) { padding ->
         if (entries.isEmpty()) {
-            Box(
-                Modifier.padding(padding).fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("暂无播放记录，播放任意视频后这里会显示引擎决策与错误", color = Color.Gray)
-            }
+            EmptyState(
+                icon = Icons.Filled.BugReport,
+                title = "暂无播放记录",
+                description = "播放任意视频后，这里会显示引擎决策与错误",
+                modifier = Modifier.padding(padding).fillMaxSize()
+            )
         } else {
             LazyColumn(Modifier.padding(padding).fillMaxSize()) {
                 items(entries) { e ->
@@ -1153,23 +1235,23 @@ fun PlaybackDiagnosticsScreen(onClose: () -> Unit) {
                                     else -> "引擎决策"
                                 },
                                 color = when (e.kind) {
-                                    "error" -> Color(0xFFFF8A80)
-                                    "fallback" -> Color(0xFFFFD180)
+                                    "error" -> MaterialTheme.colorScheme.error
+                                    "fallback" -> MaterialTheme.colorScheme.tertiary
                                     else -> MaterialTheme.colorScheme.primary
                                 },
-                                fontSize = 12.sp
+                                style = MaterialTheme.typography.labelMedium
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text(e.timeLabel, color = Color.Gray, fontSize = 12.sp)
+                            Text(e.timeLabel, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                         }
                         Text(
-                            e.file, color = Color.White, fontSize = 14.sp,
+                            e.file, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium,
                             maxLines = 1,
                             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
-                        Text(e.detail, color = Color.LightGray, fontSize = 13.sp)
+                        Text(e.detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     }
-                    HorizontalDivider(color = Color.DarkGray)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
             }
         }
@@ -1190,7 +1272,7 @@ private fun CrashLogDialog(onDismiss: () -> Unit) {
                 Column {
                     Text(
                         log.takeLast(2000),
-                        fontSize = 11.sp,
+                        style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.heightIn(max = 320.dp)
                             .verticalScroll(rememberScrollState())
                     )
@@ -1234,7 +1316,7 @@ private fun SectionTitle(text: String) {
     Text(
         text,
         color = MaterialTheme.colorScheme.primary,
-        fontSize = 15.sp,
+        style = MaterialTheme.typography.titleMedium,
         modifier = Modifier.padding(top = 20.dp, bottom = 8.dp)
     )
 }
@@ -1251,8 +1333,8 @@ private fun SettingSwitch(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = Color.White)
-            Text(subtitle, color = Color.Gray, fontSize = 12.sp)
+            Text(title, color = MaterialTheme.colorScheme.onSurface)
+            Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }
@@ -1347,13 +1429,8 @@ fun DuplicatesScreen(
                         }) { Text("重新检测") }
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Black, titleContentColor = Color.White,
-                    navigationIconContentColor = Color.White
-                )
             )
-        },
-        containerColor = Color.Black
+        }
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             // Status line: cached results stay visible while the
@@ -1365,14 +1442,14 @@ fun DuplicatesScreen(
             ) {
                 Text(
                     snapshot?.lastRunLabel ?: "尚未检测",
-                    color = Color.Gray, fontSize = 12.sp
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                 )
                 if (running) {
                     Spacer(Modifier.width(8.dp))
                     Text(
                         "后台更新中${if (stage.isNotEmpty()) " · $stage" else ""}" +
                             if (totalCount > 0) " · 已分析 $doneCount/共 $totalCount" else "",
-                        color = MaterialTheme.colorScheme.primary, fontSize = 12.sp
+                        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium
                     )
                 }
             }
@@ -1383,35 +1460,46 @@ fun DuplicatesScreen(
                 )
             }
             if (groups.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            if (running) "正在后台分析重复项" else "没有发现重复项",
-                            color = Color.Gray
-                        )
-                        if (running && totalCount > 0) {
-                            Spacer(Modifier.height(6.dp))
+                if (running) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
-                                "已分析 $doneCount/共 $totalCount" +
-                                    if (stage.isNotEmpty()) " · $stage" else "",
-                                color = Color.Gray, fontSize = 12.sp
+                                "正在后台分析重复项",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium
                             )
+                            if (totalCount > 0) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "已分析 $doneCount/共 $totalCount" +
+                                        if (stage.isNotEmpty()) " · $stage" else "",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         }
                     }
+                } else {
+                    EmptyState(
+                        icon = Icons.Filled.ContentCopy,
+                        title = "没有发现重复项",
+                        description = "点右上角「重新检测」可以再扫一遍",
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             } else {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth().padding(16.dp)
                 ) {
                     Column(Modifier.padding(12.dp)) {
                         Text(
                             "共 ${groups.size} 组重复，可释放 ${formatBytes(totalReclaimable)}",
-                            color = Color.White
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             "合并会保留推荐的一份，其余移入回收站（可恢复）",
-                            color = Color.Gray, fontSize = 12.sp
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                         )
                         Spacer(Modifier.height(8.dp))
                         Button(
@@ -1436,7 +1524,7 @@ fun DuplicatesScreen(
                         val keepId = keepOverrides[idx] ?: group.recommendedKeepId
                         Card(
                             colors = CardDefaults.cardColors(
-                                containerColor = Color(0xFF1C1C1E)
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                             ),
                             modifier = Modifier.fillMaxWidth().padding(
                                 horizontal = 16.dp, vertical = 4.dp
@@ -1445,7 +1533,7 @@ fun DuplicatesScreen(
                             Column(Modifier.padding(12.dp)) {
                                 Text(
                                     "${group.items.size} 个 · 可释放 ${formatBytes(group.items.filter { it.id != keepId }.sumOf { it.size })}",
-                                    color = Color.White, fontSize = 13.sp
+                                    color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(
                                     when (group.kind) {
@@ -1453,7 +1541,7 @@ fun DuplicatesScreen(
                                         "similar-image" -> "相似图片"
                                         else -> "近似重复视频"
                                     },
-                                    color = Color.Gray, fontSize = 11.sp
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall
                                 )
                                 Spacer(Modifier.height(8.dp))
                                 Row {
@@ -1476,13 +1564,13 @@ fun DuplicatesScreen(
                                                         .fillMaxWidth()
                                                         .height(90.dp)
                                                         .clip(RoundedCornerShape(8.dp))
-                                                        .background(Color.DarkGray)
+                                                        .background(MaterialTheme.colorScheme.surfaceVariant)
                                                 )
                                                 if (item.id == keepId) {
                                                     Text(
                                                         "保留",
-                                                        color = Color.White,
-                                                        fontSize = 11.sp,
+                                                        color = Color.White, // media badge: white on green, kept
+                                                        style = MaterialTheme.typography.labelSmall,
                                                         modifier = Modifier
                                                             .align(Alignment.TopStart)
                                                             .background(Color(0xFF2E7D32))
@@ -1492,11 +1580,11 @@ fun DuplicatesScreen(
                                             }
                                             Text(
                                                 "${item.width}×${item.height}",
-                                                color = Color.Gray, fontSize = 10.sp
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall
                                             )
                                             Text(
                                                 formatBytes(item.size),
-                                                color = Color.Gray, fontSize = 10.sp
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall
                                             )
                                         }
                                     }
@@ -1504,7 +1592,7 @@ fun DuplicatesScreen(
                                 Spacer(Modifier.height(4.dp))
                                 Text(
                                     "点缩略图可改保留哪张",
-                                    color = Color.Gray, fontSize = 11.sp
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall
                                 )
                                 Button(
                                     onClick = {

@@ -51,7 +51,9 @@ object SubtitleGenQueue {
         val name: String,
         val modelId: String,
         val translate: Boolean,
-        val durationMs: Long = 0L
+        val durationMs: Long = 0L,
+        val batchId: String? = null,
+        val batchName: String? = null
     )
 
     data class ItemState(
@@ -67,8 +69,41 @@ object SubtitleGenQueue {
     private val _state = MutableStateFlow<List<ItemState>>(emptyList())
     val state: StateFlow<List<ItemState>> = _state
 
+    /** One failed member of a batch, for the summary card. */
+    data class BatchFailedItem(
+        val cacheKey: String,
+        val name: String,
+        val error: String
+    )
+
+    /** Whole-batch progress snapshot for the queue settings card. */
+    data class BatchSummary(
+        val batchId: String,
+        val batchName: String,
+        val planned: Int,
+        val skipped: Int,
+        val succeeded: Int,
+        val failed: Int,
+        val cancelled: Int,
+        val active: Int,
+        val queued: Int,
+        val finished: Boolean,
+        val failedItems: List<BatchFailedItem>
+    )
+
+    data class BatchEnqueueResult(
+        val batchId: String?,
+        val queued: Int,
+        val adopted: Int,
+        val activeSkipped: Int
+    )
+
+    private val _batchState = MutableStateFlow<List<BatchSummary>>(emptyList())
+    val batchState: StateFlow<List<BatchSummary>> = _batchState
+
     private const val PREFS = "subtitle_gen_queue"
     private const val KEY_QUEUE = "queue_json"
+    private const val KEY_BATCHES = "batches_json"
     private const val KEY_PAUSED = "paused"
     private const val KEY_CANCELLED = "cancelled_keys"
     const val WORK_NAME = "subtitle-gen-queue"
@@ -83,43 +118,362 @@ object SubtitleGenQueue {
     fun loadQueue(context: Context): List<GenItem> {
         memoryQueue?.let { return it }
         val raw = prefs(context).getString(KEY_QUEUE, null)
-            ?: return emptyList<GenItem>().also { memoryQueue = it }
-        return runCatching {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    add(
-                        GenItem(
-                            cacheKey = o.getString("cacheKey"),
-                            uri = o.getString("uri"),
-                            name = o.optString("name"),
-                            modelId = o.optString("modelId"),
-                            translate = o.optBoolean("translate"),
-                            durationMs = o.optLong("durationMs")
-                        )
-                    )
+        val loaded = if (raw == null) {
+            emptyList()
+        } else {
+            runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        add(genItemFromJson(arr.getJSONObject(i)))
+                    }
                 }
-            }
-        }.getOrDefault(emptyList()).also { memoryQueue = it }
+            }.getOrDefault(emptyList())
+        }
+        memoryQueue = loaded
+        // Process-restart recovery: rebuild batch summaries from
+        // the persisted batch records (and re-send any finished
+        // batch's completion notification that never went out).
+        refreshBatchStateLocked(context)
+        return loaded
     }
 
     @Synchronized
     private fun saveQueue(context: Context, queue: List<GenItem>) {
         val arr = JSONArray()
-        queue.forEach { item ->
-            arr.put(
-                JSONObject()
-                    .put("cacheKey", item.cacheKey)
-                    .put("uri", item.uri)
-                    .put("name", item.name)
-                    .put("modelId", item.modelId)
-                    .put("translate", item.translate)
-                    .put("durationMs", item.durationMs)
-            )
-        }
+        queue.forEach { item -> arr.put(genItemToJson(item)) }
         prefs(context).edit().putString(KEY_QUEUE, arr.toString()).apply()
         memoryQueue = queue.toList()
+    }
+
+    private fun genItemToJson(item: GenItem): JSONObject = JSONObject()
+        .put("cacheKey", item.cacheKey)
+        .put("uri", item.uri)
+        .put("name", item.name)
+        .put("modelId", item.modelId)
+        .put("translate", item.translate)
+        .put("durationMs", item.durationMs)
+        .put("batchId", item.batchId ?: "")
+        .put("batchName", item.batchName ?: "")
+
+    private fun genItemFromJson(o: JSONObject): GenItem = GenItem(
+        cacheKey = o.getString("cacheKey"),
+        uri = o.getString("uri"),
+        name = o.optString("name"),
+        modelId = o.optString("modelId"),
+        translate = o.optBoolean("translate"),
+        durationMs = o.optLong("durationMs"),
+        // Old persisted queues have no batch fields: optString
+        // yields "" and ifEmpty maps it back to null.
+        batchId = o.optString("batchId").ifEmpty { null },
+        batchName = o.optString("batchName").ifEmpty { null }
+    )
+
+    // ---- Batch (album-level) generation bookkeeping ----
+    //
+    // A batch record tracks one enqueueBatch call: how many items
+    // were planned, the terminal outcome of each member, and the
+    // failed members' GenItems so they can be retried. Records
+    // persist in KEY_BATCHES next to the queue; every read/write
+    // happens under this object's monitor (the same lock domain
+    // as the queue), so batch and queue state cannot race.
+
+    private class BatchFailedRecord(
+        val cacheKey: String,
+        val name: String,
+        val error: String,
+        val item: GenItem?
+    )
+
+    private class BatchRecord(
+        val batchId: String,
+        val batchName: String,
+        val skipped: Int,
+        var planned: Int,
+        val createdAt: Long,
+        var notified: Boolean,
+        val outcomes: MutableMap<String, String> = mutableMapOf(),
+        val failedItems: MutableList<BatchFailedRecord> = mutableListOf()
+    )
+
+    @Volatile
+    private var memoryBatches: MutableList<BatchRecord>? = null
+
+    private fun loadBatchesLocked(context: Context): MutableList<BatchRecord> {
+        memoryBatches?.let { return it }
+        val loaded = mutableListOf<BatchRecord>()
+        val raw = prefs(context).getString(KEY_BATCHES, null)
+        if (raw != null) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    // One corrupt record must not lose the rest.
+                    runCatching { batchFromJson(arr.getJSONObject(i)) }
+                        .getOrNull()?.let { loaded.add(it) }
+                }
+            }
+        }
+        memoryBatches = loaded
+        return loaded
+    }
+
+    private fun saveBatchesLocked(context: Context) {
+        val arr = JSONArray()
+        loadBatchesLocked(context).forEach { arr.put(batchToJson(it)) }
+        prefs(context).edit().putString(KEY_BATCHES, arr.toString()).apply()
+    }
+
+    private fun batchToJson(batch: BatchRecord): JSONObject {
+        val outcomes = JSONObject()
+        batch.outcomes.forEach { (key, value) -> outcomes.put(key, value) }
+        val failed = JSONArray()
+        batch.failedItems.forEach { f ->
+            failed.put(
+                JSONObject()
+                    .put("cacheKey", f.cacheKey)
+                    .put("name", f.name)
+                    .put("error", f.error)
+                    .put("item", f.item?.let { genItemToJson(it) } ?: JSONObject())
+            )
+        }
+        return JSONObject()
+            .put("batchId", batch.batchId)
+            .put("batchName", batch.batchName)
+            .put("skipped", batch.skipped)
+            .put("planned", batch.planned)
+            .put("createdAt", batch.createdAt)
+            .put("notified", batch.notified)
+            .put("outcomes", outcomes)
+            .put("failedItems", failed)
+    }
+
+    private fun batchFromJson(o: JSONObject): BatchRecord {
+        val outcomes = mutableMapOf<String, String>()
+        o.optJSONObject("outcomes")?.let { oo ->
+            val keys = oo.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                outcomes[key] = oo.optString(key)
+            }
+        }
+        val failed = mutableListOf<BatchFailedRecord>()
+        o.optJSONArray("failedItems")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val f = arr.optJSONObject(i) ?: continue
+                val item = f.optJSONObject("item")
+                    ?.let { runCatching { genItemFromJson(it) }.getOrNull() }
+                failed.add(
+                    BatchFailedRecord(
+                        cacheKey = f.optString("cacheKey"),
+                        name = f.optString("name"),
+                        error = f.optString("error"),
+                        item = item
+                    )
+                )
+            }
+        }
+        return BatchRecord(
+            batchId = o.getString("batchId"),
+            batchName = o.optString("batchName"),
+            skipped = o.optInt("skipped"),
+            planned = o.optInt("planned"),
+            createdAt = o.optLong("createdAt"),
+            notified = o.optBoolean("notified"),
+            outcomes = outcomes,
+            failedItems = failed
+        )
+    }
+
+    /**
+     * Recompute [batchState] from the batch records plus the live
+     * item states, and fire the one-time completion notification
+     * for any batch that just finished (or finished while the
+     * process was dead). Caller must hold this object's monitor.
+     */
+    private fun refreshBatchStateLocked(context: Context) {
+        val batches = loadBatchesLocked(context)
+        if (batches.isEmpty()) {
+            if (_batchState.value.isNotEmpty()) _batchState.value = emptyList()
+            return
+        }
+        val states = _state.value
+        var dirty = false
+        val summaries = batches.sortedByDescending { it.createdAt }.map { batch ->
+            val succeeded = batch.outcomes.values.count { it == "done" }
+            val failed = batch.outcomes.values.count { it == "failed" }
+            val cancelled = batch.outcomes.values.count { it == "cancelled" }
+            val finished = batch.planned > 0 &&
+                succeeded + failed + cancelled >= batch.planned
+            // Live members: still generating or waiting. Finished
+            // entries lingering in _state (done/error) are already
+            // counted through outcomes, so exclude them here.
+            val members = states.filter {
+                it.item.batchId == batch.batchId && !it.done && it.error == null
+            }
+            val active = members.count { it.active }
+            if (finished && !batch.notified) {
+                notifyBatchFinished(context, batch, succeeded, failed, cancelled)
+                batch.notified = true
+                dirty = true
+            }
+            BatchSummary(
+                batchId = batch.batchId,
+                batchName = batch.batchName,
+                planned = batch.planned,
+                skipped = batch.skipped,
+                succeeded = succeeded,
+                failed = failed,
+                cancelled = cancelled,
+                active = active,
+                queued = members.size - active,
+                finished = finished,
+                failedItems = batch.failedItems.map {
+                    BatchFailedItem(it.cacheKey, it.name, it.error)
+                }
+            )
+        }
+        if (dirty) saveBatchesLocked(context)
+        _batchState.value = summaries
+    }
+
+    private fun notifyBatchFinished(
+        context: Context,
+        batch: BatchRecord,
+        succeeded: Int,
+        failed: Int,
+        cancelled: Int
+    ) {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            if (nm.getNotificationChannel(SubtitleGenWorker.CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        SubtitleGenWorker.CHANNEL_ID, "字幕生成",
+                        NotificationManager.IMPORTANCE_LOW
+                    )
+                )
+            }
+            val launch = context.packageManager
+                .getLaunchIntentForPackage(context.packageName)
+            val pi = launch?.let {
+                PendingIntent.getActivity(
+                    context, 0, it,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+            val text = buildString {
+                append("相册「${batch.batchName}」：成功 $succeeded · 跳过 ${batch.skipped} · 失败 $failed")
+                if (cancelled > 0) append(" · 已取消 $cancelled")
+            }
+            val n = NotificationCompat.Builder(context, SubtitleGenWorker.CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("批量字幕完成")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setAutoCancel(true)
+                .apply { if (pi != null) setContentIntent(pi) }
+                .build()
+            nm.notify(
+                SubtitleGenWorker.NOTIF_ID + 500 + (batch.batchId.hashCode() and 0xFF),
+                n
+            )
+        }
+    }
+
+    /**
+     * Record one member's terminal outcome on its batch. No-op
+     * for standalone items (batchId == null and no batch claims
+     * the key), so single generation behaves exactly as before.
+     * The first terminal outcome wins; a retried item has its
+     * outcome cleared before re-queueing, so its next terminal
+     * state records normally. Caller must hold the monitor.
+     */
+    private fun recordBatchOutcomeLocked(
+        context: Context,
+        item: GenItem?,
+        cacheKey: String,
+        outcome: String,
+        error: String? = null
+    ) {
+        val batches = loadBatchesLocked(context)
+        if (batches.isEmpty()) return
+        val batch = if (item?.batchId != null) {
+            batches.firstOrNull { it.batchId == item.batchId } ?: return
+        } else {
+            batches.firstOrNull {
+                cacheKey in it.outcomes ||
+                    it.failedItems.any { f -> f.cacheKey == cacheKey }
+            } ?: return
+        }
+        if (cacheKey in batch.outcomes) return
+        batch.outcomes[cacheKey] = outcome
+        if (outcome == "failed") {
+            val record = BatchFailedRecord(
+                cacheKey = cacheKey,
+                name = item?.name ?: "",
+                error = error ?: "生成失败",
+                item = item
+            )
+            val idx = batch.failedItems.indexOfFirst { it.cacheKey == cacheKey }
+            if (idx >= 0) batch.failedItems[idx] = record else batch.failedItems.add(record)
+        } else {
+            batch.failedItems.removeAll { it.cacheKey == cacheKey }
+        }
+        saveBatchesLocked(context)
+    }
+
+    /**
+     * A queued item is leaving its batch (adopted or replaced by
+     * another batch): drop it from the old batch's planned count
+     * so the old batch can still finish. A batch left with no
+     * planned members and no outcomes has nothing to report and
+     * is removed. Caller must hold the monitor.
+     */
+    private fun transferOutLocked(context: Context, oldItem: GenItem) {
+        val oldBatchId = oldItem.batchId ?: return
+        val batches = loadBatchesLocked(context)
+        val batch = batches.firstOrNull { it.batchId == oldBatchId } ?: return
+        if (oldItem.cacheKey in batch.outcomes) return
+        batch.planned = (batch.planned - 1).coerceAtLeast(batch.outcomes.size)
+        if (batch.planned <= 0 && batch.outcomes.isEmpty()) {
+            batches.remove(batch)
+        }
+        saveBatchesLocked(context)
+    }
+
+    private fun clearCancelFlagLocked(context: Context, cacheKey: String) {
+        val cancelled = cancelledKeys(context)
+        if (cancelled.remove(cacheKey)) {
+            prefs(context).edit().putStringSet(KEY_CANCELLED, cancelled).apply()
+        }
+    }
+
+    private fun enqueueWorker(context: Context) {
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WORK_NAME, ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<SubtitleGenWorker>()
+                // Short linear backoff: a system-stopped run (LMK,
+                // MARs) should resume in seconds from its checkpoint,
+                // not after the default exponential delay.
+                .setBackoffCriteria(
+                    androidx.work.BackoffPolicy.LINEAR, 10,
+                    java.util.concurrent.TimeUnit.SECONDS
+                )
+                .build()
+        )
+    }
+
+    private fun newBatchIdLocked(context: Context): String {
+        val existing = HashSet<String>()
+        loadBatchesLocked(context).forEach { existing.add(it.batchId) }
+        loadQueue(context).forEach { item -> item.batchId?.let { existing.add(it) } }
+        var candidate = "b" + System.currentTimeMillis()
+        while (candidate in existing) {
+            candidate = "b" + System.currentTimeMillis() + "-" +
+                kotlin.random.Random.nextInt(0x10000).toString(16)
+        }
+        return candidate
     }
 
     fun isPaused(context: Context): Boolean =
@@ -160,45 +514,211 @@ object SubtitleGenQueue {
             if (old.modelId != item.modelId) deleteCheckpoints(context, item.cacheKey)
             // A re-submit after cancel must not inherit the
             // stale cancel flag.
-            val cancelled = cancelledKeys(context)
-            if (cancelled.remove(item.cacheKey)) {
-                prefs(context).edit().putStringSet(KEY_CANCELLED, cancelled).apply()
+            clearCancelFlagLocked(context, item.cacheKey)
+            // Batch membership: a plain re-submit (no batch of
+            // its own) replacing a batch item keeps the old
+            // membership so the batch still counts this video's
+            // outcome; an item carrying a different batch
+            // transfers membership out of the old batch.
+            val replacement = when {
+                item.batchId == null && old.batchId != null ->
+                    item.copy(batchId = old.batchId, batchName = old.batchName)
+                item.batchId != null && old.batchId != null &&
+                    item.batchId != old.batchId -> {
+                    transferOutLocked(context, old)
+                    item
+                }
+                else -> item
             }
-            queue[existingIdx] = item
+            queue[existingIdx] = replacement
             saveQueue(context, queue)
             publish(context)
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                WORK_NAME, ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<SubtitleGenWorker>()
-                    .setBackoffCriteria(
-                        androidx.work.BackoffPolicy.LINEAR, 10,
-                        java.util.concurrent.TimeUnit.SECONDS
-                    )
-                    .build()
-            )
+            enqueueWorker(context)
             return true
         }
         // Clear any stale cancel flag for this key.
-        val cancelled = cancelledKeys(context)
-        if (cancelled.remove(item.cacheKey)) {
-            prefs(context).edit().putStringSet(KEY_CANCELLED, cancelled).apply()
-        }
+        clearCancelFlagLocked(context, item.cacheKey)
         queue.add(item)
         saveQueue(context, queue)
         publish(context)
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            WORK_NAME, ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<SubtitleGenWorker>()
-                // Short linear backoff: a system-stopped run (LMK,
-                // MARs) should resume in seconds from its checkpoint,
-                // not after the default exponential delay.
-                .setBackoffCriteria(
-                    androidx.work.BackoffPolicy.LINEAR, 10,
-                    java.util.concurrent.TimeUnit.SECONDS
-                )
-                .build()
-        )
+        enqueueWorker(context)
         return true
+    }
+
+    /**
+     * Enqueue a whole album batch under one new batchId, with
+     * the same per-item dedup semantics as [enqueue] but three
+     * distinguishable outcomes: newly queued (or replaced with
+     * different settings) counts as queued; already queued with
+     * the same settings is adopted into this batch (its stored
+     * batchId/batchName are updated); currently generating is
+     * skipped and does not count toward planned. When nothing
+     * is planned, no batch is registered and batchId is null.
+     */
+    @Synchronized
+    fun enqueueBatch(
+        context: Context,
+        items: List<GenItem>,
+        batchName: String,
+        skipped: Int
+    ): BatchEnqueueResult {
+        val batchId = newBatchIdLocked(context)
+        val queue = loadQueue(context).toMutableList()
+        val activeKey = _state.value.firstOrNull { it.active }?.item?.cacheKey
+        var queued = 0
+        var adopted = 0
+        var activeSkipped = 0
+        // One queue slot per video: duplicate keys in the input
+        // would double-count planned, so keep the first only.
+        for (raw in items.distinctBy { it.cacheKey }) {
+            val item = raw.copy(batchId = batchId, batchName = batchName)
+            if (activeKey == item.cacheKey) {
+                activeSkipped++
+                continue
+            }
+            val existingIdx = queue.indexOfFirst { it.cacheKey == item.cacheKey }
+            if (existingIdx >= 0) {
+                val old = queue[existingIdx]
+                if (old.modelId == item.modelId && old.translate == item.translate) {
+                    if (old.batchId != null && old.batchId != batchId) {
+                        transferOutLocked(context, old)
+                    }
+                    queue[existingIdx] = old.copy(batchId = batchId, batchName = batchName)
+                    adopted++
+                } else {
+                    if (old.modelId != item.modelId) {
+                        deleteCheckpoints(context, item.cacheKey)
+                    }
+                    clearCancelFlagLocked(context, item.cacheKey)
+                    if (old.batchId != null && old.batchId != batchId) {
+                        transferOutLocked(context, old)
+                    }
+                    queue[existingIdx] = item
+                    queued++
+                }
+            } else {
+                clearCancelFlagLocked(context, item.cacheKey)
+                queue.add(item)
+                queued++
+            }
+        }
+        val planned = queued + adopted
+        if (planned == 0) {
+            return BatchEnqueueResult(null, 0, 0, activeSkipped)
+        }
+        saveQueue(context, queue)
+        loadBatchesLocked(context).add(
+            BatchRecord(
+                batchId = batchId,
+                batchName = batchName,
+                skipped = skipped,
+                planned = planned,
+                createdAt = System.currentTimeMillis(),
+                notified = false
+            )
+        )
+        saveBatchesLocked(context)
+        publish(context)
+        enqueueWorker(context)
+        return BatchEnqueueResult(batchId, queued, adopted, activeSkipped)
+    }
+
+    /**
+     * Cancel every unfinished member of a batch through the
+     * normal per-item cancel path. Queued members are cancelled
+     * first so the worker does not start the next batch item
+     * before its cancel lands; the active member goes last. The
+     * batch record stays, and its cancelled count follows the
+     * members' terminal states.
+     */
+    @Synchronized
+    fun cancelBatch(context: Context, batchId: String) {
+        val activeKey = _state.value.firstOrNull { it.active }?.item?.cacheKey
+        val keys = LinkedHashSet<String>()
+        loadQueue(context).filter { it.batchId == batchId }
+            .forEach { keys.add(it.cacheKey) }
+        _state.value.filter {
+            it.item.batchId == batchId && !it.done && it.error == null
+        }.forEach { keys.add(it.item.cacheKey) }
+        keys.sortedBy { it == activeKey }.forEach { cancel(context, it) }
+        refreshBatchStateLocked(context)
+    }
+
+    /**
+     * Re-queue a batch's failed members under the same batchId,
+     * clearing their failed outcomes so they count as queued
+     * again. Returns how many were actually re-queued (a member
+     * currently generating standalone is left failed). A member
+     * already back in the queue is adopted with its current
+     * settings. The completion notification re-arms so the
+     * batch notifies again when it next finishes.
+     */
+    @Synchronized
+    fun retryBatchFailed(context: Context, batchId: String): Int {
+        val batch = loadBatchesLocked(context)
+            .firstOrNull { it.batchId == batchId } ?: return 0
+        val failedKeys = batch.outcomes.filterValues { it == "failed" }.keys.toList()
+        if (failedKeys.isEmpty()) return 0
+        val queue = loadQueue(context).toMutableList()
+        val activeKey = _state.value.firstOrNull { it.active }?.item?.cacheKey
+        var retried = 0
+        var queueChanged = false
+        for (key in failedKeys) {
+            if (activeKey == key) continue
+            val existingIdx = queue.indexOfFirst { it.cacheKey == key }
+            if (existingIdx >= 0) {
+                val old = queue[existingIdx]
+                if (old.batchId != null && old.batchId != batchId) {
+                    transferOutLocked(context, old)
+                }
+                queue[existingIdx] = old.copy(batchId = batchId, batchName = batch.batchName)
+                queueChanged = true
+            } else {
+                val stored = batch.failedItems.firstOrNull { it.cacheKey == key }?.item
+                    ?: continue
+                clearCancelFlagLocked(context, key)
+                queue.add(stored.copy(batchId = batchId, batchName = batch.batchName))
+                queueChanged = true
+            }
+            batch.outcomes.remove(key)
+            batch.failedItems.removeAll { it.cacheKey == key }
+            retried++
+        }
+        if (retried > 0) {
+            batch.notified = false
+            saveBatchesLocked(context)
+            if (queueChanged) saveQueue(context, queue)
+            publish(context)
+            enqueueWorker(context)
+        } else {
+            refreshBatchStateLocked(context)
+        }
+        return retried
+    }
+
+    /**
+     * Delete a batch record. Any still-queued members keep
+     * generating as standalone items (their batch fields are
+     * stripped) so no orphan batchId is left behind.
+     */
+    @Synchronized
+    fun dismissBatch(context: Context, batchId: String) {
+        val batches = loadBatchesLocked(context)
+        if (batches.removeAll { it.batchId == batchId }) {
+            saveBatchesLocked(context)
+            val queue = loadQueue(context)
+            if (queue.any { it.batchId == batchId }) {
+                saveQueue(
+                    context,
+                    queue.map {
+                        if (it.batchId == batchId) {
+                            it.copy(batchId = null, batchName = null)
+                        } else it
+                    }
+                )
+            }
+        }
+        publish(context)
     }
 
     @Synchronized
@@ -210,8 +730,16 @@ object SubtitleGenQueue {
         // the worker removes the active one when it observes the flag.
         val active = _state.value.firstOrNull { it.active }?.item?.cacheKey
         if (active != cacheKey) {
+            val queuedItem = loadQueue(context).firstOrNull { it.cacheKey == cacheKey }
             saveQueue(context, loadQueue(context).filter { it.cacheKey != cacheKey })
             deleteCheckpoints(context, cacheKey)
+            // A queued item dropped here never reaches
+            // markCancelled, so this is its terminal state:
+            // record the batch outcome now. The active item's
+            // outcome is recorded by markCancelled instead.
+            if (queuedItem != null) {
+                recordBatchOutcomeLocked(context, queuedItem, cacheKey, "cancelled")
+            }
         } else {
             // Interrupt the native decode now: the flag alone is
             // only observed between windows, which under
@@ -258,6 +786,7 @@ object SubtitleGenQueue {
     fun stateFor(cacheKey: String): ItemState? =
         _state.value.firstOrNull { it.item.cacheKey == cacheKey }
 
+    @Synchronized
     internal fun publish(
         context: Context,
         activeKey: String? = null,
@@ -322,10 +851,17 @@ object SubtitleGenQueue {
                         ?.let { ItemState(it, "完成", 1f, done = true) }
                 }
             )
+        // Batch summaries derive their active/queued counts
+        // from the item states just published.
+        refreshBatchStateLocked(context)
     }
 
     /** User cancelled: drop from the queue WITHOUT marking done. */
+    @Synchronized
     internal fun markCancelled(context: Context, cacheKey: String) {
+        val item = loadQueue(context).firstOrNull { it.cacheKey == cacheKey }
+            ?: _state.value.firstOrNull { it.item.cacheKey == cacheKey }?.item
+        recordBatchOutcomeLocked(context, item, cacheKey, "cancelled")
         // Clear the persisted cancel flag too: leaving it set
         // would instantly kill a later re-enqueue of the same
         // video (the replace-existing enqueue path never
@@ -341,13 +877,21 @@ object SubtitleGenQueue {
         publish(context)
     }
 
+    @Synchronized
     internal fun markDone(context: Context, cacheKey: String) {
+        val item = loadQueue(context).firstOrNull { it.cacheKey == cacheKey }
+            ?: _state.value.firstOrNull { it.item.cacheKey == cacheKey }?.item
+        recordBatchOutcomeLocked(context, item, cacheKey, "done")
         // Keep the done entry visible briefly via state, drop from queue.
         saveQueue(context, loadQueue(context).filter { it.cacheKey != cacheKey })
         publish(context, doneKey = cacheKey)
     }
 
+    @Synchronized
     internal fun failItem(context: Context, cacheKey: String, message: String) {
+        val item = loadQueue(context).firstOrNull { it.cacheKey == cacheKey }
+            ?: _state.value.firstOrNull { it.item.cacheKey == cacheKey }?.item
+        recordBatchOutcomeLocked(context, item, cacheKey, "failed", message)
         // A failed item leaves the queue for good; its (potentially
         // hundreds of MB) WAV checkpoint must not linger forever.
         deleteCheckpoints(context, cacheKey)
