@@ -608,17 +608,21 @@ fun OrganizeMode(
                     albumPaths = albumPaths,
                     currentPath = current.relativePath,
                     onPick = { path, name ->
-                        android.widget.Toast.makeText(
-                            context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
-                        ).show()
-                        advance(OrganizeAction.MOVE, toPath = path)
+                        if (pendingUndo == null) {
+                            android.widget.Toast.makeText(
+                                context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            advance(OrganizeAction.MOVE, toPath = path)
+                        }
                     },
                     onNewAlbum = { showAlbumPicker = true },
                     onDropCurrent = { path, name ->
-                        android.widget.Toast.makeText(
-                            context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
-                        ).show()
-                        advance(OrganizeAction.MOVE, toPath = path)
+                        if (pendingUndo == null) {
+                            android.widget.Toast.makeText(
+                                context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            advance(OrganizeAction.MOVE, toPath = path)
+                        }
                     },
                     onDeleteAlbum = onDeleteAlbum,
                     currentId = current.id
@@ -635,6 +639,35 @@ fun OrganizeMode(
             modifier = Modifier.padding(horizontal = 16.dp)
         )
         Spacer(Modifier.height(8.dp))
+
+        // Portrait (cover screen): the recent-move quick row sits
+        // right on the card screen, so one tap moves the card
+        // without opening the album picker. The expanded layout
+        // already carries the same row inside the album rail.
+        // Hidden in short split-screen windows so the action
+        // buttons can never be pushed off screen.
+        val tallEnough =
+            androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp > 600
+        if (!expanded && tallEnough) {
+            Box(Modifier.padding(horizontal = 16.dp)) {
+                RecentMoveTargetsRow(
+                    albums = albumPaths,
+                    currentPath = current.relativePath,
+                    onPick = { path, name ->
+                        // advance() silently drops input while an
+                        // undo is pending; don't toast a move that
+                        // will not happen.
+                        if (pendingUndo == null) {
+                            android.widget.Toast.makeText(
+                                context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            advance(OrganizeAction.MOVE, toPath = path)
+                        }
+                    },
+                    refreshKey = current.id
+                )
+            }
+        }
 
         // Action buttons
         Row(
@@ -677,10 +710,12 @@ fun OrganizeMode(
             onDismiss = { showAlbumPicker = false },
             onPick = { path, albumName ->
                 showAlbumPicker = false
-                android.widget.Toast.makeText(
-                    context, "移动到「$albumName」", android.widget.Toast.LENGTH_SHORT
-                ).show()
-                advance(OrganizeAction.MOVE, toPath = path)
+                if (pendingUndo == null) {
+                    android.widget.Toast.makeText(
+                        context, "移动到「$albumName」", android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                    advance(OrganizeAction.MOVE, toPath = path)
+                }
             },
             onDeleteAlbum = onDeleteAlbum
         )
