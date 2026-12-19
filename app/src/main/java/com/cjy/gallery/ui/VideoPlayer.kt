@@ -1943,14 +1943,12 @@ fun VideoPlayer(
                     com.cjy.gallery.subtitle.SubtitleMode.CHINESE ->
                         listOf(SubtitleLine(c.translated ?: c.text, main = true))
                     com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL ->
-                        if (c.translated != null) {
+                        c.translated?.let { tr ->
                             listOf(
-                                SubtitleLine(c.translated, main = true),
+                                SubtitleLine(tr, main = true),
                                 SubtitleLine(c.text, main = false)
                             )
-                        } else {
-                            listOf(SubtitleLine(c.text, main = true))
-                        }
+                        } ?: listOf(SubtitleLine(c.text, main = true))
                 }
                 SubtitleBlock(lines = lines, fontSize = subFontSize, bgAlpha = subBgAlpha)
             }
