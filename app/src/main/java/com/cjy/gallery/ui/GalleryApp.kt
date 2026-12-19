@@ -418,6 +418,17 @@ fun GalleryApp(intentTick: Int = 0) {
 
     // M15: guarded reload with error state; trash loads lazily.
     var reloading by remember { mutableStateOf(false) }
+    // A reload requested while one is already running (or while a
+    // move exit animation plays) must not be dropped: the running
+    // cycle's MediaStore snapshot may predate the change that
+    // prompted the request, so dropping it leaves the grid stale
+    // until a manual refresh (2026-12-20: moved photos stayed in
+    // the source album until pull-to-refresh). Queued requests
+    // rerun once the current cycle finishes.
+    var reloadQueued by remember { mutableStateOf(false) }
+    // Completed reload cycles; lets reloadFresh tell whether a
+    // fresh cycle actually ran or the request only queued.
+    var reloadGen by remember { mutableLongStateOf(0L) }
     var trashStale by remember { mutableStateOf(true) }
     suspend fun reloadTrash() {
         // Build-44: trash tab shows MediaStore trash AND app-trash
@@ -433,15 +444,54 @@ fun GalleryApp(intentTick: Int = 0) {
     }
     /** Returns true when the library id-set actually changed. */
     suspend fun reload(): Boolean {
-        if (reloading) return false
-        // A move exit animation is playing: defer the refresh so
-        // tiles finish shrinking out; finishMove reloads right
-        // after clearing exitingIds. Without this the MediaStore
-        // observer's reload yanked tiles mid-animation.
-        if (exitingIds.isNotEmpty()) return false
+        // Busy (or mid exit-animation): queue a rerun instead of
+        // dropping the request — see reloadQueued above.
+        if (reloading || exitingIds.isNotEmpty()) {
+            reloadQueued = true
+            return false
+        }
         reloading = true
         var changed = false
         try {
+            do {
+                reloadQueued = false
+                changed = reloadOnce()
+                reloadGen++
+                // A move animation may have started mid-cycle;
+                // keep the queued rerun for finishMove's reload
+                // instead of refreshing under the animation.
+            } while (reloadQueued && exitingIds.isEmpty())
+        } finally {
+            reloading = false
+            loading = false
+        }
+        return changed
+    }
+
+    /**
+     * Reload that guarantees a cycle whose MediaStore query starts
+     * after this call: waits out any in-flight cycle (its snapshot
+     * may predate the caller's change) before running. Used after
+     * moves so the source grid drops moved tiles without the user
+     * pull-refreshing. Bounded wait; on timeout the queued rerun
+     * still lands the refresh moments later.
+     */
+    /** Returns (id-set changed, a fresh cycle actually ran). */
+    suspend fun reloadFresh(): Pair<Boolean, Boolean> {
+        var waited = 0
+        while (reloading && waited < 200) {
+            delay(50)
+            waited++
+        }
+        val before = reloadGen
+        val changed = reload()
+        return changed to (reloadGen > before)
+    }
+
+    /** One load cycle. Returns true when the id-set changed. */
+    suspend fun reloadOnce(): Boolean {
+        var changed = false
+        run {
             MediaRepository.loadMediaResult(context, trashedOnly = false)
                 .onSuccess { loaded ->
                     // Keep scanned-only items (files MediaStore does
@@ -493,9 +543,6 @@ fun GalleryApp(intentTick: Int = 0) {
                 .onFailure { loadError = it.message ?: "加载失败" }
             trashStale = true
             if (tab == Tab.TRASH) reloadTrash()
-        } finally {
-            reloading = false
-            loading = false
         }
         return changed
     }
@@ -660,18 +707,70 @@ fun GalleryApp(intentTick: Int = 0) {
             // A newer move may have replaced the exiting set;
             // only clear our own.
             if (exitingIds == myExiting) exitingIds = emptySet()
-            if (reload()) {
+            // Drop the moved tiles from local state right away:
+            // the MediaStore re-read below can take seconds on a
+            // big library, and until it lands the source grid
+            // would keep showing photos that already left
+            // (2026-12-20: "移走其实移走了 但就是要刷新一下").
+            // Full success only — a partial batch cannot attribute
+            // which items landed. bucketId stays stale until the
+            // reload lands; path-filtered album views (custom
+            // albums) update instantly, bucket views a moment
+            // later via reloadFresh.
+            if (fullSuccess) {
+                val movedIds = moving.mapTo(HashSet()) { it.id }
+                items = items.map {
+                    if (it.id in movedIds) it.copy(
+                        relativePath = targetPath,
+                        bucketName = targetName
+                    ) else it
+                }
+            }
+            // A reload cycle whose query starts after the move:
+            // a plain reload() could be dropped behind an
+            // in-flight cycle whose snapshot predates the move.
+            val (changed, freshRan) = reloadFresh()
+            if (changed) {
                 com.cjy.gallery.data.AnalysisWorker
                     .enqueueIncremental(context)
             }
             if (successToast || !fullSuccess) {
+                // When a fresh cycle ran, report what the
+                // refreshed library actually shows: items still
+                // sitting in the source path count as not moved
+                // out, never as success. If the refresh only
+                // queued behind a long cycle, fall back to the
+                // move's own MediaStore-verified counts (the
+                // queued cycle lands the grid update right after).
+                fun norm(p: String) = p.trimEnd('/').lowercase()
+                val movedIds = moving.mapTo(HashSet()) { it.id }
+                val notOut = when {
+                    !freshRan -> outcome.failedCount
+                    sourcePath != null -> items.count {
+                        it.id in movedIds &&
+                            norm(it.relativePath) == norm(sourcePath)
+                    }
+                    else -> {
+                        val landed = items.count {
+                            it.id in movedIds &&
+                                norm(it.relativePath) == norm(targetPath)
+                        }
+                        (outcome.movedCount - landed).coerceAtLeast(0) +
+                            outcome.failedCount
+                    }
+                }
+                val verifiedMoved =
+                    (moving.size - notOut).coerceAtLeast(0)
                 Toast.makeText(
                     context,
-                    if (fullSuccess) {
-                        "已移动 ${outcome.movedCount} 张到「$targetName」"
-                    } else {
-                        "已移动 ${outcome.movedCount} 张到「$targetName」，" +
-                            "${outcome.failedCount} 张没能移动"
+                    when {
+                        notOut == 0 ->
+                            "已移动 $verifiedMoved 张到「$targetName」"
+                        verifiedMoved > 0 ->
+                            "已移动 $verifiedMoved 张到「$targetName」，" +
+                                "$notOut 张还没移出原相册"
+                        else ->
+                            "没能把这 ${moving.size} 张移出原相册"
                     },
                     Toast.LENGTH_LONG
                 ).show()
