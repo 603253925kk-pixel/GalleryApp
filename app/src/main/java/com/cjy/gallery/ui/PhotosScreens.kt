@@ -86,6 +86,8 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
     }
     var email by remember { mutableStateOf(PhotosClient.accountEmail(context)) }
     var connecting by remember { mutableStateOf(false) }
+    // Account switch in flight: success toasts the new account.
+    var switching by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var progressText by remember { mutableStateOf("") }
@@ -102,16 +104,30 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
         if (PhotosClient.handleAuthorizeResult(context, result.data)) {
             connected = true
             email = PhotosClient.accountEmail(context)
-            toast("谷歌相册已连接")
+            if (switching) {
+                switching = false
+                toast(
+                    if (email.isNotEmpty()) "已切换到 $email" else "已切换账号"
+                )
+                // Email refresh is async in PhotosClient.saveToken;
+                // re-read shortly so the card shows the new account.
+                scope.launch {
+                    delay(1500)
+                    email = PhotosClient.accountEmail(context)
+                }
+            } else {
+                toast("谷歌相册已连接")
+            }
         } else {
+            switching = false
             toast("没有拿到授权")
         }
     }
 
-    fun startConnect() {
+    fun startConnect(selectAccount: Boolean = false) {
         connecting = true
         scope.launch {
-            val pending = PhotosClient.authorizeIntent(context)
+            val pending = PhotosClient.authorizeIntent(context, selectAccount)
             if (pending != null) {
                 authLauncher.launch(
                     IntentSenderRequest.Builder(pending.intentSender).build()
@@ -121,8 +137,34 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
                 connected = PhotosClient.connected(context) &&
                     !PhotosClient.authExpired(context)
                 email = PhotosClient.accountEmail(context)
+                if (switching) {
+                    switching = false
+                    if (connected) {
+                        toast(
+                            if (email.isNotEmpty()) "已切换到 $email"
+                            else "已切换账号"
+                        )
+                    }
+                }
                 if (!connected) toast("连接失败，请重试")
             }
+        }
+    }
+
+    /**
+     * Account switch (mirrors Drive): revoke the GMS grant + local
+     * state, then authorize with Prompt.SELECT_ACCOUNT so the chooser
+     * always appears instead of GMS pre-selecting the old account.
+     */
+    fun switchAccount() {
+        connecting = true
+        switching = true
+        scope.launch {
+            PhotosClient.revokeAccess(context)
+            connected = false
+            email = ""
+            progressText = ""
+            startConnect(selectAccount = true)
         }
     }
 
@@ -268,16 +310,33 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
                                 onClick = { startConnect() },
                                 enabled = !connecting && !busy
                             ) { Text("重新连接") }
+                            OutlinedButton(
+                                onClick = { switchAccount() },
+                                enabled = !connecting && !busy
+                            ) { Text("切换账号") }
                         }
                     } else {
+                        if (PhotosClient.authExpired(context)) {
+                            Text(
+                                "登录已过期：可以重新连接，或切换到其他账号。",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 12.sp
+                            )
+                        }
                         Text(
                             "连接后可以把谷歌相册里的照片挑进来，也可以把手机照片备份上去。",
                             color = Color.Gray, fontSize = 12.sp
                         )
-                        Button(
-                            onClick = { startConnect() },
-                            enabled = !connecting && !busy
-                        ) { Text(if (connecting) "正在连接…" else "连接谷歌相册") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { startConnect() },
+                                enabled = !connecting && !busy
+                            ) { Text(if (connecting) "正在连接…" else "连接谷歌相册") }
+                            OutlinedButton(
+                                onClick = { switchAccount() },
+                                enabled = !connecting && !busy
+                            ) { Text("切换账号") }
+                        }
                     }
                 }
             }

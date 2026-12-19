@@ -84,7 +84,9 @@ object PeoplePlaces {
         val name: String,
         val items: List<MediaItem>,
         val coverItem: MediaItem?,
-        val coverFace: FaceRef?
+        val coverFace: FaceRef?,
+        /** User corrections that have shaped this person so far. */
+        val corrections: Int = 0
     ) {
         val displayName: String get() = name.ifBlank { "人物 $id" }
     }
@@ -103,12 +105,24 @@ object PeoplePlaces {
         val items: List<MediaItem>
     )
 
+    /**
+     * Two person clusters whose centroids are close but below the
+     * auto-assign threshold — likely the same person split by
+     * pose/lighting. Surfaced in the UI for one-tap merge.
+     */
+    data class MergeSuggestion(
+        val aId: Int,
+        val bId: Int,
+        val similarity: Float
+    )
+
     data class Snapshot(
         val persons: List<PersonGroup>,
         val places: List<PlaceGroup>,
         val scenes: List<SceneGroup>,
         val analyzedCount: Int,
-        val totalCount: Int
+        val totalCount: Int,
+        val mergeSuggestions: List<MergeSuggestion> = emptyList()
     ) {
         val isEmpty: Boolean
             get() = persons.isEmpty() && places.isEmpty() && scenes.isEmpty()
@@ -158,7 +172,11 @@ object PeoplePlaces {
         var quality: Float,
         var embedding: FloatArray,
         var personId: Int = -1,
-        var locked: Boolean = false // user removed it: never auto-assign again
+        var locked: Boolean = false, // user removed it: never auto-assign again
+        // User explicitly assigned this face to its person (reassign).
+        // Pinned faces anchor the cluster centroid with extra weight,
+        // so corrections teach future assignments.
+        var pinned: Boolean = false
     )
 
     private class PhotoRec(
@@ -176,6 +194,24 @@ object PeoplePlaces {
         val personNames = HashMap<Int, String>()
         val placeNames = HashMap<String, String>()
         var nextPersonId: Int = 1
+
+        /**
+         * Learning signal — negative examples per person: face
+         * embeddings the user removed from that person. A new face
+         * very close to a negative is penalized for that cluster,
+         * so the same mistake is not repeated on similar faces.
+         */
+        val negatives = HashMap<Int, MutableList<FloatArray>>()
+
+        /** Merge-suggestion pairs ("minId_maxId") the user dismissed. */
+        val dismissedMerges = HashSet<String>()
+
+        /**
+         * How many user corrections have shaped each person
+         * (reassign in/out, remove, merge). Shown in the UI as
+         * 「已根据你的 N 次纠正优化」so learning is visible.
+         */
+        val correctionCounts = HashMap<Int, Int>()
     }
 
     private val storeMutex = Mutex()
@@ -234,7 +270,8 @@ object PeoplePlaces {
                             quality = fo.optDouble("q").toFloat(),
                             embedding = emb,
                             personId = fo.optInt("pid", -1),
-                            locked = fo.optBoolean("lock", false)
+                            locked = fo.optBoolean("lock", false),
+                            pinned = fo.optBoolean("pin", false)
                         )
                     }
                 }
@@ -256,8 +293,51 @@ object PeoplePlaces {
                     store.placeNames[k] = places.optString(k)
                 }
             }
+            val negatives = root.optJSONObject("negatives")
+            if (negatives != null) {
+                val nk = negatives.keys()
+                while (nk.hasNext()) {
+                    val k = nk.next()
+                    val pid = k.toIntOrNull() ?: continue
+                    val arr = negatives.optJSONArray(k) ?: continue
+                    val list = mutableListOf<FloatArray>()
+                    for (i in 0 until arr.length()) {
+                        val embArr = arr.optJSONArray(i) ?: continue
+                        val emb = FloatArray(embArr.length()) {
+                            embArr.optDouble(it).toFloat()
+                        }
+                        if (emb.isNotEmpty()) list += emb
+                    }
+                    if (list.isNotEmpty()) store.negatives[pid] = list
+                }
+            }
+            val dismissed = root.optJSONArray("dismissedMerges")
+            if (dismissed != null) {
+                for (i in 0 until dismissed.length()) {
+                    dismissed.optString(i).takeIf { it.isNotEmpty() }
+                        ?.let { store.dismissedMerges += it }
+                }
+            }
+            val corrections = root.optJSONObject("corrections")
+            if (corrections != null) {
+                val ck = corrections.keys()
+                while (ck.hasNext()) {
+                    val k = ck.next()
+                    k.toIntOrNull()?.let {
+                        store.correctionCounts[it] = corrections.optInt(k)
+                    }
+                }
+            }
         }
         return store
+    }
+
+    private fun embeddingJson(emb: FloatArray): JSONArray = JSONArray().apply {
+        emb.forEach { v ->
+            // 4 decimals keeps the file compact;
+            // cosine impact is negligible.
+            put((v * 10000).toInt() / 10000.0)
+        }
     }
 
     private fun saveStore(context: Context, store: Store) {
@@ -286,13 +366,8 @@ object PeoplePlaces {
                                 .put("w", f.w.toDouble()).put("h", f.h.toDouble())
                                 .put("q", f.quality.toDouble())
                                 .put("pid", f.personId).put("lock", f.locked)
-                                .put("emb", JSONArray().apply {
-                                    f.embedding.forEach { v ->
-                                        // 4 decimals keeps the file compact;
-                                        // cosine impact is negligible.
-                                        put((v * 10000).toInt() / 10000.0)
-                                    }
-                                })
+                                .put("pin", f.pinned)
+                                .put("emb", embeddingJson(f.embedding))
                         )
                     }
                 })
@@ -304,6 +379,22 @@ object PeoplePlaces {
             })
             root.put("placeNames", JSONObject().apply {
                 store.placeNames.forEach { (id, name) -> put(id, name) }
+            })
+            root.put("negatives", JSONObject().apply {
+                store.negatives.forEach { (pid, list) ->
+                    if (list.isEmpty()) return@forEach
+                    put(pid.toString(), JSONArray().apply {
+                        list.forEach { put(embeddingJson(it)) }
+                    })
+                }
+            })
+            root.put("dismissedMerges", JSONArray().apply {
+                store.dismissedMerges.forEach { put(it) }
+            })
+            root.put("corrections", JSONObject().apply {
+                store.correctionCounts.forEach { (id, n) ->
+                    if (n > 0) put(id.toString(), n)
+                }
             })
             // Write-then-rename so a killed process never leaves a
             // half-written store behind.
@@ -356,7 +447,8 @@ object PeoplePlaces {
                 name = store.personNames[pid] ?: "",
                 items = personItems,
                 coverItem = best?.let { byKey[it.first] },
-                coverFace = best?.let { (key, f) -> FaceRef(key, f.x, f.y, f.w, f.h) }
+                coverFace = best?.let { (key, f) -> FaceRef(key, f.x, f.y, f.w, f.h) },
+                corrections = store.correctionCounts[pid] ?: 0
             )
         }.filter { it.items.isNotEmpty() }
             .sortedWith(
@@ -430,8 +522,48 @@ object PeoplePlaces {
             val rec = store.photos[item.cacheKey]
             rec != null && rec.hash == hashOf(item)
         }
-        return Snapshot(persons, places, scenes, analyzed, photos.size)
+        return Snapshot(
+            persons, places, scenes, analyzed, photos.size,
+            mergeSuggestions = computeMergeSuggestions(store, personFaces)
+        )
     }
+
+    /**
+     * Pairs of person clusters whose centroids sit in the grey
+     * zone below [CLUSTER_THRESHOLD]: too far apart to auto-merge,
+     * close enough to likely be the same person. Pairs the user
+     * dismissed stay dismissed. Sorted most-similar first.
+     */
+    private fun computeMergeSuggestions(
+        store: Store,
+        personFaces: Map<Int, List<Pair<String, FaceRec>>>
+    ): List<MergeSuggestion> {
+        val centroids = HashMap<Int, FloatArray>()
+        for ((pid, faces) in personFaces) {
+            val cluster = Cluster()
+            for ((_, face) in faces) {
+                cluster.add(face.embedding, face.quality, face.pinned)
+            }
+            cluster.centroid()?.let { centroids[pid] = it }
+        }
+        val ids = centroids.keys.sorted()
+        val out = mutableListOf<MergeSuggestion>()
+        for (i in ids.indices) {
+            for (j in i + 1 until ids.size) {
+                val a = ids[i]
+                val b = ids[j]
+                if (mergePairKey(a, b) in store.dismissedMerges) continue
+                val sim = cosine(centroids.getValue(a), centroids.getValue(b))
+                if (sim >= MERGE_SUGGEST_LOW && sim < CLUSTER_THRESHOLD) {
+                    out += MergeSuggestion(a, b, sim)
+                }
+            }
+        }
+        return out.sortedByDescending { it.similarity }.take(5)
+    }
+
+    private fun mergePairKey(a: Int, b: Int): String =
+        if (a < b) "${a}_$b" else "${b}_$a"
 
     private fun coordLabel(lat: Double, lng: Double): String =
         String.format(Locale.US, "%.3f°, %.3f°", lat, lng)
@@ -450,31 +582,165 @@ object PeoplePlaces {
         }
     }
 
-    /** Merge [fromId] into [intoId]; the source person disappears. */
-    suspend fun mergePersons(context: Context, fromId: Int, intoId: Int) {
+    /**
+     * Merge [fromId] into [intoId]; the source person disappears.
+     * When [viaSuggestion] is true (the user accepted a merge
+     * suggestion), the source cluster's clearest faces are pinned
+     * as bridge anchors — a strong positive signal that weights
+     * later assignments toward the merged person.
+     */
+    suspend fun mergePersons(
+        context: Context, fromId: Int, intoId: Int,
+        viaSuggestion: Boolean = false
+    ) {
         if (fromId == intoId) return
         storeMutex.withLock {
             val store = loadStore(context)
+            if (viaSuggestion) {
+                val bridge = store.photos.values
+                    .flatMap { it.faces }
+                    .filter { it.personId == fromId }
+                    .sortedByDescending { it.quality }
+                    .take(BRIDGE_ANCHOR_COUNT)
+                bridge.forEach { it.pinned = true }
+            }
             for (rec in store.photos.values) {
                 for (face in rec.faces) {
                     if (face.personId == fromId) face.personId = intoId
                 }
             }
+            // The merged person inherits both correction histories.
+            store.correctionCounts[intoId] =
+                (store.correctionCounts[intoId] ?: 0) +
+                    (store.correctionCounts[fromId] ?: 0) + 1
+            store.correctionCounts.remove(fromId)
             // Keep the target's name; fall back to the source name
             // when the target was never named.
             if (store.personNames[intoId].isNullOrBlank()) {
                 store.personNames[fromId]?.let { store.personNames[intoId] = it }
             }
             store.personNames.remove(fromId)
+            // Learning signals follow the merge: faces the user
+            // removed from either side stay negative for the merged
+            // person, and dismissed pairs referencing the source
+            // are remapped so they are not re-suggested. The merged
+            // centroid is rebuilt from both sides' quality faces
+            // (pinned anchors keep their extra weight).
+            store.negatives.remove(fromId)?.let { fromNegs ->
+                val intoNegs = store.negatives.getOrPut(intoId) { mutableListOf() }
+                for (emb in fromNegs) addNegative(intoNegs, emb)
+            }
+            val remapped = store.dismissedMerges.map { key ->
+                val parts = key.split("_")
+                val a = parts.getOrNull(0)?.toIntOrNull()
+                val b = parts.getOrNull(1)?.toIntOrNull()
+                if (a == null || b == null) key
+                else mergePairKey(
+                    if (a == fromId) intoId else a,
+                    if (b == fromId) intoId else b
+                )
+            }.filter { key ->
+                val parts = key.split("_")
+                parts.getOrNull(0) != parts.getOrNull(1)
+            }
+            store.dismissedMerges.clear()
+            store.dismissedMerges.addAll(remapped)
             saveStore(context, store)
         }
         // 自动添加相册里对源簇的引用跟随到目标簇。
         GalleryPrefs.remapAutoPerson(context, fromId, intoId)
     }
 
+    /** Dismiss a merge suggestion pair; it is never suggested again. */
+    suspend fun dismissMergeSuggestion(context: Context, aId: Int, bId: Int) {
+        storeMutex.withLock {
+            val store = loadStore(context)
+            store.dismissedMerges += mergePairKey(aId, bId)
+            saveStore(context, store)
+        }
+    }
+
+    /** Outcome of [reassignPhotoFace], for UI navigation/toasts. */
+    data class ReassignResult(
+        val targetId: Int,
+        val sourceStillExists: Boolean
+    )
+
+    /**
+     * Move this photo's face(s) belonging to [fromPersonId] to
+     * another person, or to a brand-new person when [toPersonId]
+     * is null. Only the faces of the source person move — other
+     * faces in the same photo are untouched. Moved faces become
+     * pinned anchors of the target cluster, teaching future
+     * assignments (越学越聪明）.
+     */
+    suspend fun reassignPhotoFace(
+        context: Context,
+        fromPersonId: Int,
+        photoKey: String,
+        toPersonId: Int?
+    ): ReassignResult {
+        var result = ReassignResult(toPersonId ?: -1, sourceStillExists = true)
+        storeMutex.withLock {
+            val store = loadStore(context)
+            val rec = store.photos[photoKey] ?: return@withLock
+            val target = toPersonId ?: store.nextPersonId++
+            if (target == fromPersonId) {
+                result = ReassignResult(target, sourceStillExists = true)
+                return@withLock
+            }
+            var moved = false
+            for (face in rec.faces) {
+                if (face.personId == fromPersonId) {
+                    face.personId = target
+                    face.locked = false
+                    face.pinned = true
+                    moved = true
+                    // The user overrode any earlier "not this person"
+                    // signal for this exact face on the target.
+                    store.negatives[target]?.removeAll { neg ->
+                        cosine(face.embedding, neg) >= NEGATIVE_DEDUP_SIM
+                    }
+                }
+            }
+            if (!moved) return@withLock
+            bumpCorrection(store, target)
+            val sourceStillExists = store.photos.values.any { r ->
+                r.faces.any { it.personId == fromPersonId }
+            }
+            if (sourceStillExists) {
+                bumpCorrection(store, fromPersonId)
+            } else {
+                store.personNames.remove(fromPersonId)
+                store.negatives.remove(fromPersonId)
+                store.correctionCounts.remove(fromPersonId)
+                store.dismissedMerges.removeAll { key ->
+                    key.split("_").any { it.toIntOrNull() == fromPersonId }
+                }
+            }
+            saveStore(context, store)
+            result = ReassignResult(target, sourceStillExists)
+        }
+        return result
+    }
+
+    private fun bumpCorrection(store: Store, personId: Int) {
+        store.correctionCounts[personId] =
+            (store.correctionCounts[personId] ?: 0) + 1
+    }
+
+    /** Append a negative example, deduped and capped (oldest out). */
+    private fun addNegative(list: MutableList<FloatArray>, emb: FloatArray) {
+        if (list.any { cosine(it, emb) >= NEGATIVE_DEDUP_SIM }) return
+        list += emb.copyOf()
+        while (list.size > MAX_NEGATIVES_PER_PERSON) list.removeAt(0)
+    }
+
     /**
      * Remove one photo from a person. The face is locked so later
-     * incremental passes never auto-assign it back.
+     * incremental passes never auto-assign it back, and its
+     * embedding is kept as a negative example for the person so
+     * similar faces are less likely to repeat the mistake.
      */
     suspend fun removePhotoFromPerson(
         context: Context, personId: Int, photoKey: String
@@ -487,6 +753,11 @@ object PeoplePlaces {
                 if (face.personId == personId) {
                     face.personId = -1
                     face.locked = true
+                    face.pinned = false
+                    addNegative(
+                        store.negatives.getOrPut(personId) { mutableListOf() },
+                        face.embedding
+                    )
                     changed = true
                 }
             }
@@ -494,7 +765,16 @@ object PeoplePlaces {
                 val stillHas = store.photos.values.any { r ->
                     r.faces.any { it.personId == personId }
                 }
-                if (!stillHas) store.personNames.remove(personId)
+                if (stillHas) {
+                    bumpCorrection(store, personId)
+                } else {
+                    store.personNames.remove(personId)
+                    store.negatives.remove(personId)
+                    store.correctionCounts.remove(personId)
+                    store.dismissedMerges.removeAll { key ->
+                        key.split("_").any { it.toIntOrNull() == personId }
+                    }
+                }
                 saveStore(context, store)
             }
         }
@@ -509,6 +789,10 @@ object PeoplePlaces {
                 rec.stages = rec.stages and STAGE_FACES.inv()
             }
             store.personNames.clear()
+            // Learning signals go with the people data.
+            store.negatives.clear()
+            store.dismissedMerges.clear()
+            store.correctionCounts.clear()
             saveStore(context, store)
         }
     }
@@ -557,7 +841,7 @@ object PeoplePlaces {
                 for (face in rec.faces) {
                     if (face.personId >= 0) {
                         clusters.getOrPut(face.personId) { Cluster() }
-                            .add(face.embedding, face.quality)
+                            .add(face.embedding, face.quality, face.pinned)
                     }
                 }
             }
@@ -631,12 +915,22 @@ object PeoplePlaces {
                     }
                 }
                 store.personNames.keys.retainAll(livePersons)
-                // A rename/merge done in the UI during this pass
-                // must win over this pass's in-memory copy.
+                // User edits done in the UI during this pass
+                // (rename/merge/reassign/remove/dismiss) must win
+                // over this pass's in-memory copy, learning signals
+                // included — corrections are never clobbered.
                 storeMutex.withLock {
                     val disk = loadStore(context)
+                    applyDiskUserEdits(store, disk)
+                    val liveAfterEdits = HashSet<Int>()
+                    for (rec in store.photos.values) {
+                        for (face in rec.faces) {
+                            if (face.personId >= 0) liveAfterEdits += face.personId
+                        }
+                    }
+                    store.personNames.keys.retainAll(liveAfterEdits)
                     for ((pid, name) in disk.personNames) {
-                        if (pid in livePersons) store.personNames[pid] = name
+                        if (pid in liveAfterEdits) store.personNames[pid] = name
                     }
                     for ((pid, name) in disk.placeNames) {
                         store.placeNames.putIfAbsent(pid, name)
@@ -657,28 +951,80 @@ object PeoplePlaces {
         }
     }
 
+    /**
+     * Fold user edits saved to disk during a pass into the pass's
+     * in-memory store: pinned/locked face assignments win, faces
+     * whose person vanished on disk (merged mid-pass) follow the
+     * disk assignment, and learning signals are unioned.
+     */
+    private fun applyDiskUserEdits(store: Store, disk: Store) {
+        if (disk.nextPersonId > store.nextPersonId) {
+            store.nextPersonId = disk.nextPersonId
+        }
+        val diskPersonIds = HashSet<Int>()
+        for (rec in disk.photos.values) {
+            for (face in rec.faces) {
+                if (face.personId >= 0) diskPersonIds += face.personId
+            }
+        }
+        for ((key, diskRec) in disk.photos) {
+            val rec = store.photos[key] ?: continue
+            for (diskFace in diskRec.faces) {
+                val match = rec.faces.minByOrNull { f ->
+                    val dx = (f.x + f.w / 2) - (diskFace.x + diskFace.w / 2)
+                    val dy = (f.y + f.h / 2) - (diskFace.y + diskFace.h / 2)
+                    dx * dx + dy * dy
+                } ?: continue
+                val dx = (match.x + match.w / 2) - (diskFace.x + diskFace.w / 2)
+                val dy = (match.y + match.h / 2) - (diskFace.y + diskFace.h / 2)
+                if (dx * dx + dy * dy > 0.0025f) continue // not the same face
+                val mergedAway = match.personId >= 0 &&
+                    match.personId !in diskPersonIds && diskFace.personId >= 0
+                if (diskFace.pinned || diskFace.locked || mergedAway) {
+                    match.personId = diskFace.personId
+                    match.pinned = diskFace.pinned
+                    match.locked = diskFace.locked
+                }
+            }
+        }
+        for ((pid, list) in disk.negatives) {
+            val into = store.negatives.getOrPut(pid) { mutableListOf() }
+            for (emb in list) addNegative(into, emb)
+        }
+        store.dismissedMerges.addAll(disk.dismissedMerges)
+        for ((pid, n) in disk.correctionCounts) {
+            val cur = store.correctionCounts[pid] ?: 0
+            if (n > cur) store.correctionCounts[pid] = n
+        }
+    }
+
     private class Cluster {
         private var sum: FloatArray? = null
+        private var weightSum: Float = 0f
         var count: Int = 0
             private set
 
-        fun add(embedding: FloatArray, quality: Float) {
+        fun add(embedding: FloatArray, quality: Float, pinned: Boolean = false) {
             // Only reasonably clear faces move the centroid, so a
             // blurry outlier cannot drag a person cluster away.
-            if (quality < 0.35f && count > 0) return
+            // Pinned faces (user-confirmed assignments) always count
+            // and weigh more: corrections anchor the cluster.
+            if (!pinned && quality < 0.35f && count > 0) return
+            val w = if (pinned) ANCHOR_WEIGHT else 1f
             val s = sum
             if (s == null) {
-                sum = embedding.copyOf()
+                sum = FloatArray(embedding.size) { embedding[it] * w }
             } else {
-                for (i in s.indices) s[i] += embedding[i]
+                for (i in s.indices) s[i] += embedding[i] * w
             }
+            weightSum += w
             count++
         }
 
         fun centroid(): FloatArray? {
             val s = sum ?: return null
-            if (count == 0) return null
-            val out = FloatArray(s.size) { s[it] / count }
+            if (count == 0 || weightSum <= 0f) return null
+            val out = FloatArray(s.size) { s[it] / weightSum }
             normalize(out)
             return out
         }
@@ -688,23 +1034,43 @@ object PeoplePlaces {
         store: Store, clusters: HashMap<Int, Cluster>, face: FaceRec
     ) {
         if (face.locked) return
-        var bestId = -1
-        var bestSim = -1f
+        val sims = ArrayList<Pair<Int, Float>>(clusters.size)
         for ((pid, cluster) in clusters) {
             val c = cluster.centroid() ?: continue
-            val sim = cosine(face.embedding, c)
-            if (sim > bestSim) {
-                bestSim = sim
-                bestId = pid
+            var sim = cosine(face.embedding, c)
+            // Negative examples: a face very close to one the user
+            // removed from this person is penalized, so the same
+            // misassignment is not repeated on similar faces.
+            val negs = store.negatives[pid]
+            if (!negs.isNullOrEmpty()) {
+                val negSim = negs.maxOf { cosine(face.embedding, it) }
+                if (negSim >= NEGATIVE_SIM_THRESHOLD) sim -= NEGATIVE_PENALTY
             }
+            sims += pid to sim
         }
-        if (bestId >= 0 && bestSim >= CLUSTER_THRESHOLD) {
-            face.personId = bestId
-            clusters[bestId]?.add(face.embedding, face.quality)
+        sims.sortByDescending { it.second }
+        val best = sims.firstOrNull()
+        var threshold = CLUSTER_THRESHOLD
+        // Dismissed merge pairs tighten the judgment: when a face
+        // is torn between exactly two clusters the user said are
+        // different people, it must clear a higher bar to join
+        // either — otherwise it starts its own person instead of
+        // being pulled across the boundary the user drew.
+        val second = sims.getOrNull(1)
+        if (best != null && second != null &&
+            mergePairKey(best.first, second.first) in store.dismissedMerges
+        ) {
+            threshold += DISMISSED_PAIR_MARGIN
+        }
+        if (best != null && best.second >= threshold) {
+            face.personId = best.first
+            clusters[best.first]?.add(face.embedding, face.quality, face.pinned)
         } else {
             val pid = store.nextPersonId++
             face.personId = pid
-            clusters[pid] = Cluster().also { it.add(face.embedding, face.quality) }
+            clusters[pid] = Cluster().also {
+                it.add(face.embedding, face.quality, face.pinned)
+            }
         }
     }
 
@@ -933,6 +1299,43 @@ object PeoplePlaces {
      * face across lighting/pose changes. Users can merge splits.
      */
     private const val CLUSTER_THRESHOLD = 0.62f
+
+    // ---- Correction learning （越学越聪明） ----
+    // Every user correction becomes a signal that shapes later
+    // incremental passes automatically:
+    //  - reassign  -> the moved face becomes a pinned anchor of the
+    //    target cluster (ANCHOR_WEIGHT in the centroid);
+    //  - remove    -> the face embedding becomes a negative example
+    //    for that person (similar faces get NEGATIVE_PENALTY);
+    //  - merge accepted from a suggestion -> the source cluster's
+    //    clearest faces are pinned as bridge anchors;
+    //  - merge suggestion dismissed -> the pair is remembered and
+    //    faces torn between exactly those two clusters must clear
+    //    CLUSTER_THRESHOLD + DISMISSED_PAIR_MARGIN to join either.
+
+    /** Centroid weight of a user-confirmed (pinned) face. */
+    private const val ANCHOR_WEIGHT = 3f
+
+    /** A new face this close to a negative example is penalized. */
+    private const val NEGATIVE_SIM_THRESHOLD = 0.75f
+
+    /** Similarity subtracted from a cluster with a matching negative. */
+    private const val NEGATIVE_PENALTY = 0.25f
+
+    /** Two embeddings this close count as the same negative. */
+    private const val NEGATIVE_DEDUP_SIM = 0.95f
+
+    /** Negative examples kept per person (oldest dropped). */
+    private const val MAX_NEGATIVES_PER_PERSON = 24
+
+    /** Grey-zone floor for merge suggestions (ceiling is the threshold). */
+    private const val MERGE_SUGGEST_LOW = 0.45f
+
+    /** Extra margin required between a dismissed pair's clusters. */
+    private const val DISMISSED_PAIR_MARGIN = 0.05f
+
+    /** Source faces pinned as bridge anchors on a suggestion merge. */
+    private const val BRIDGE_ANCHOR_COUNT = 3
 
     private const val MODEL_URL =
         "https://github.com/shubham0204/FaceRecognition_With_FaceNet_Android" +

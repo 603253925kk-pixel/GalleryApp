@@ -323,13 +323,32 @@ private fun DriveConnectCard(
     // instead of a dead "已连接".
     var authExpired by remember { mutableStateOf(CloudStore.driveAuthExpired(context)) }
     var authError by remember { mutableStateOf<String?>(null) }
+    // Account switch in flight: on success, toast the new account email
+    // (fetched via quota) so the user can confirm the switch landed.
+    var switching by remember { mutableStateOf(false) }
     val backupState by DriveBackup.state.collectAsState()
+
+    // After a successful switch authorize, confirm with the new
+    // account's email (quota also persists it via saveDriveAccount).
+    fun finishSwitchToast() {
+        scope.launch {
+            val email = DriveClient.quota(context)
+                .getOrNull()?.accountEmail?.takeIf { it.isNotEmpty() }
+            switching = false
+            Toast.makeText(
+                context,
+                if (email != null) "已切换到 $email" else "已切换账号",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     val authLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         busy = false
         if (result.resultCode != android.app.Activity.RESULT_OK) {
+            switching = false
             authError = "你取消了授权（没有完成 Google 登录/同意）"
             return@rememberLauncherForActivityResult
         }
@@ -342,7 +361,11 @@ private fun DriveConnectCard(
                 authExpired = false
                 onConnectedChange(true)
                 DriveBackup.scheduleAutoBackup(context)
-                Toast.makeText(context, "Google Drive 已连接", Toast.LENGTH_SHORT).show()
+                if (switching) {
+                    finishSwitchToast()
+                } else {
+                    Toast.makeText(context, "Google Drive 已连接", Toast.LENGTH_SHORT).show()
+                }
             } else if (!token.isNullOrEmpty()) {
                 // M22: granular consent granted only part of the scopes.
                 authExpired = true
@@ -358,10 +381,10 @@ private fun DriveConnectCard(
         }
     }
 
-    fun startAuthorize() {
+    fun startAuthorize(selectAccount: Boolean = false) {
         busy = true
         Identity.getAuthorizationClient(context)
-            .authorize(DriveAuth.buildRequest())
+            .authorize(DriveAuth.buildRequest(selectAccount))
             .addOnSuccessListener { authResult ->
                 if (authResult.hasResolution()) {
                     val pending = authResult.pendingIntent
@@ -382,6 +405,7 @@ private fun DriveConnectCard(
                         authExpired = false
                         onConnectedChange(true)
                         DriveBackup.scheduleAutoBackup(context)
+                        if (switching) finishSwitchToast()
                     } else if (!token.isNullOrEmpty()) {
                         authExpired = true
                         authError = "授权不完整：只允许了部分权限。请重新连接，" +
@@ -395,8 +419,27 @@ private fun DriveConnectCard(
             }
             .addOnFailureListener { e ->
                 busy = false
+                switching = false
                 authError = DriveAuth.describeError(e)
             }
+    }
+
+    /**
+     * Shared account-switch flow for all three card states (connected /
+     * expired / disconnected): revoke the GMS grant and local token,
+     * then authorize with Prompt.SELECT_ACCOUNT so the chooser always
+     * appears. Without the revoke, GMS pre-selects the old account on
+     * the consent screen and there is no way to switch.
+     */
+    fun switchAccount() {
+        busy = true
+        switching = true
+        scope.launch {
+            DriveAuth.revokeAccess(context)
+            authExpired = false
+            onConnectedChange(false)
+            startAuthorize(selectAccount = true)
+        }
     }
 
     LaunchedEffect(connected) {
@@ -456,8 +499,13 @@ private fun DriveConnectCard(
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.labelMedium
                 )
-                Button(onClick = { startAuthorize() }, enabled = !busy) {
-                    Text("点此重新连接")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { startAuthorize() }, enabled = !busy) {
+                        Text("点此重新连接")
+                    }
+                    OutlinedButton(onClick = { switchAccount() }, enabled = !busy) {
+                        Text("切换账号")
+                    }
                 }
             }
             if (connected) {
@@ -489,17 +537,7 @@ private fun DriveConnectCard(
                         DriveBackup.scheduleAutoBackup(context)
                     }) { Text("断开") }
                     OutlinedButton(
-                        onClick = {
-                            // H17: revoke the GMS grant first, otherwise
-                            // authorize() silently signs back into the
-                            // same account and "switch" does nothing.
-                            busy = true
-                            scope.launch {
-                                DriveAuth.revokeAccess(context)
-                                onConnectedChange(false)
-                                startAuthorize()
-                            }
-                        },
+                        onClick = { switchAccount() },
                         enabled = !busy
                     ) { Text("切换账号") }
                 }
@@ -603,8 +641,16 @@ private fun DriveConnectCard(
                         "（drive.file）。本应用改不了、删不了你云盘里的其他文件。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                 )
-                Button(onClick = { startAuthorize() }, enabled = !busy) {
-                    Text(if (busy) "授权中…" else "连接 Google Drive")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { startAuthorize() }, enabled = !busy) {
+                        Text(if (busy) "授权中…" else "连接 Google Drive")
+                    }
+                    // Local token may be gone while the GMS grant still
+                    // points at the old account — switch must stay
+                    // reachable here too, not only when connected.
+                    OutlinedButton(onClick = { switchAccount() }, enabled = !busy) {
+                        Text("切换账号")
+                    }
                 }
             }
         }

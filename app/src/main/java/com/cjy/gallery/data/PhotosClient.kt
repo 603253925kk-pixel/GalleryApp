@@ -12,10 +12,14 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import android.accounts.Account
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +42,7 @@ import java.io.InputStream
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Google Photos integration: Picker import + Library backup upload.
@@ -194,8 +199,84 @@ object PhotosClient {
     // Authorization (mirrors DriveAuth's public shape)
     // ------------------------------------------------------------------
 
-    fun buildRequest(): AuthorizationRequest =
-        AuthorizationRequest.builder().setRequestedScopes(SCOPES).build()
+    /**
+     * @param selectAccount true for the account-switch flow: forces the
+     * GMS account chooser via Prompt.SELECT_ACCOUNT (mirrors DriveAuth).
+     */
+    fun buildRequest(selectAccount: Boolean = false): AuthorizationRequest {
+        val builder = AuthorizationRequest.builder().setRequestedScopes(SCOPES)
+        if (selectAccount) {
+            builder.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
+        }
+        return builder.build()
+    }
+
+    /** Awaits a GMS Task without kotlinx-coroutines-play-services. */
+    private suspend fun <T> Task<T>.awaitResult(): T =
+        suspendCancellableCoroutine { cont ->
+            addOnSuccessListener { if (cont.isActive) cont.resume(it) }
+            addOnFailureListener { if (cont.isActive) cont.resumeWithException(it) }
+            addOnCanceledListener { cont.cancel() }
+        }
+
+    /**
+     * Account-switch revoke (mirrors DriveAuth.revokeAccess): GMS
+     * revokeAccess clears the saved-account association, clearToken
+     * drops the cached token, the OAuth endpoint is the fallback.
+     * Local state is then cleared with disconnect() semantics — album
+     * id and uploaded keys belong to the old account, so they must not
+     * carry over to the new one.
+     */
+    suspend fun revokeAccess(context: Context): Boolean {
+        val token = storedToken(context)
+        val email = accountEmail(context)
+        val client = Identity.getAuthorizationClient(context)
+
+        var gmsOk = false
+        try {
+            val builder = RevokeAccessRequest.builder().setScopes(SCOPES)
+            if (email.isNotEmpty()) {
+                builder.setAccount(Account(email, "com.google"))
+            }
+            client.revokeAccess(builder.build()).awaitResult()
+            gmsOk = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("PhotosClient", "GMS revokeAccess failed", e)
+        }
+
+        if (token.isNotEmpty()) {
+            runCatching {
+                client.clearToken(
+                    ClearTokenRequest.builder().setToken(token).build()
+                ).awaitResult()
+            }
+        }
+
+        val endpointOk = if (!gmsOk && token.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = java.net.URL("https://oauth2.googleapis.com/revoke")
+                        .openConnection() as java.net.HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 10_000
+                    val body = "token=" + URLEncoder.encode(token, "UTF-8")
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    code in 200..299
+                }.getOrDefault(false)
+            }
+        } else {
+            false
+        }
+
+        disconnect(context)
+        return gmsOk || endpointOk
+    }
 
     fun hasRequiredScopes(result: AuthorizationResult): Boolean {
         val granted = result.grantedScopes.map { it.toString() }
@@ -231,11 +312,14 @@ object PhotosClient {
      * After the launcher returns, pass its result data to
      * [handleAuthorizeResult].
      */
-    suspend fun authorizeIntent(context: Context): PendingIntent? =
+    suspend fun authorizeIntent(
+        context: Context,
+        selectAccount: Boolean = false
+    ): PendingIntent? =
         suspendCancellableCoroutine { cont ->
             try {
                 Identity.getAuthorizationClient(context)
-                    .authorize(buildRequest())
+                    .authorize(buildRequest(selectAccount))
                     .addOnSuccessListener { result ->
                         val token = result.accessToken
                         when {

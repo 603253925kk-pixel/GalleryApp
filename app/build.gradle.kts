@@ -188,7 +188,9 @@ dependencies {
     // Cloud: HTTP + encrypted token storage + Google authorization
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
-    implementation("com.google.android.gms:play-services-auth:21.3.0")
+    // 21.5.0: AuthorizationClient.revokeAccess/clearToken (21.4.0) and
+    // AuthorizationRequest.Prompt.SELECT_ACCOUNT (21.5.0) for account switching.
+    implementation("com.google.android.gms:play-services-auth:21.5.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

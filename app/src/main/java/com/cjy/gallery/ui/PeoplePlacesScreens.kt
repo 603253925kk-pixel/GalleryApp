@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Place
@@ -211,6 +213,7 @@ fun PeoplePlacesHost(
             when {
                 route == "people" -> PeopleList(
                     persons = snap.persons,
+                    suggestions = snap.mergeSuggestions,
                     peopleEnabled = PeoplePlaces.peopleEnabled(context),
                     onOpen = { route = "person:${it.id}" },
                     onRename = { person, name ->
@@ -228,6 +231,29 @@ fun PeoplePlacesHost(
                                 "已合并到「${into.displayName}」",
                                 Toast.LENGTH_SHORT
                             ).show()
+                        }
+                    },
+                    onAcceptSuggestion = { a, b ->
+                        // Merge the smaller group into the larger one;
+                        // viaSuggestion pins bridge anchors (learning).
+                        val into = if (a.items.size >= b.items.size) a else b
+                        val from = if (into === a) b else a
+                        scope.launch {
+                            PeoplePlaces.mergePersons(
+                                context, from.id, into.id, viaSuggestion = true
+                            )
+                            refresh++
+                            Toast.makeText(
+                                context,
+                                "已合并到「${into.displayName}」，以后会认得更准",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onDismissSuggestion = { a, b ->
+                        scope.launch {
+                            PeoplePlaces.dismissMergeSuggestion(context, a.id, b.id)
+                            refresh++
                         }
                     },
                     onRunNow = { PeoplePlacesWorker.runNow(context) }
@@ -276,6 +302,30 @@ fun PeoplePlacesHost(
                                     Toast.makeText(
                                         context, "已从该人物移除", Toast.LENGTH_SHORT
                                     ).show()
+                                }
+                            },
+                            onReassignPhoto = { item, target ->
+                                scope.launch {
+                                    val result = PeoplePlaces.reassignPhotoFace(
+                                        context, person.id, item.cacheKey, target?.id
+                                    )
+                                    refresh++
+                                    Toast.makeText(
+                                        context,
+                                        if (target != null) {
+                                            "已移到「${target.displayName}」"
+                                        } else {
+                                            "已移到新人物"
+                                        },
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    // Source emptied out: follow the
+                                    // photo to its new person.
+                                    if (!result.sourceStillExists &&
+                                        result.targetId >= 0
+                                    ) {
+                                        route = "person:${result.targetId}"
+                                    }
                                 }
                             }
                         )
@@ -341,10 +391,13 @@ fun PeoplePlacesHost(
 @Composable
 private fun PeopleList(
     persons: List<PeoplePlaces.PersonGroup>,
+    suggestions: List<PeoplePlaces.MergeSuggestion>,
     peopleEnabled: Boolean,
     onOpen: (PeoplePlaces.PersonGroup) -> Unit,
     onRename: (PeoplePlaces.PersonGroup, String) -> Unit,
     onMerge: (PeoplePlaces.PersonGroup, PeoplePlaces.PersonGroup) -> Unit,
+    onAcceptSuggestion: (PeoplePlaces.PersonGroup, PeoplePlaces.PersonGroup) -> Unit,
+    onDismissSuggestion: (PeoplePlaces.PersonGroup, PeoplePlaces.PersonGroup) -> Unit,
     onRunNow: () -> Unit
 ) {
     if (persons.isEmpty()) {
@@ -366,6 +419,19 @@ private fun PeopleList(
     var menuTarget by remember { mutableStateOf<PeoplePlaces.PersonGroup?>(null) }
     var renameTarget by remember { mutableStateOf<PeoplePlaces.PersonGroup?>(null) }
     var mergeTarget by remember { mutableStateOf<PeoplePlaces.PersonGroup?>(null) }
+    var othersExpanded by remember { mutableStateOf(false) }
+
+    // Frequent faces up front; one-photo passers-by fold away so
+    // they do not flood the list (persons arrive sorted by count).
+    val frequent = persons.filter { it.items.size >= 3 }
+    val others = persons.filter { it.items.size < 3 }
+    val showOthers = othersExpanded || frequent.isEmpty()
+    val byId = persons.associateBy { it.id }
+    val visibleSuggestions = suggestions.mapNotNull { s ->
+        val a = byId[s.aId]
+        val b = byId[s.bId]
+        if (a != null && b != null) Triple(a, b, s.similarity) else null
+    }
 
     LazyVerticalGrid(
         columns = GridCells.Fixed(3),
@@ -374,28 +440,59 @@ private fun PeopleList(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        items(persons, key = { it.id }) { person ->
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.combinedClickable(
+        if (visibleSuggestions.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "merge-suggestions") {
+                MergeSuggestionCard(
+                    suggestions = visibleSuggestions,
+                    onAccept = onAcceptSuggestion,
+                    onDismiss = onDismissSuggestion
+                )
+            }
+        }
+        if (frequent.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "header-frequent") {
+                SectionHeader("经常出现")
+            }
+            items(frequent, key = { it.id }) { person ->
+                PersonCell(
+                    person = person,
                     onClick = { onOpen(person) },
                     onLongClick = { menuTarget = person }
                 )
-            ) {
-                PersonAvatar(person = person, size = 76)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    person.displayName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    "${person.items.size} 张",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            }
+        }
+        if (others.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "header-others") {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .combinedClickable(
+                            onClick = { othersExpanded = !othersExpanded },
+                            onLongClick = {}
+                        )
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "其他人物（${others.size}）",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        if (showOthers) Icons.Filled.ExpandLess
+                        else Icons.Filled.ExpandMore,
+                        contentDescription = if (showOthers) "收起" else "展开",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (showOthers) {
+                items(others, key = { it.id }) { person ->
+                    PersonCell(
+                        person = person,
+                        onClick = { onOpen(person) },
+                        onLongClick = { menuTarget = person }
+                    )
+                }
             }
         }
     }
@@ -450,16 +547,112 @@ private fun PeopleList(
 }
 
 @Composable
+private fun SectionHeader(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PersonCell(
+    person: PeoplePlaces.PersonGroup,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+    ) {
+        PersonAvatar(person = person, size = 76)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            person.displayName,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            "${person.items.size} 张",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+/** 「可能是同一个人」 suggestions: one-tap merge or dismiss. */
+@Composable
+private fun MergeSuggestionCard(
+    suggestions: List<Triple<PeoplePlaces.PersonGroup, PeoplePlaces.PersonGroup, Float>>,
+    onAccept: (PeoplePlaces.PersonGroup, PeoplePlaces.PersonGroup) -> Unit,
+    onDismiss: (PeoplePlaces.PersonGroup, PeoplePlaces.PersonGroup) -> Unit
+) {
+    Column(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(14.dp)
+    ) {
+        Text(
+            "可能是同一个人",
+            style = MaterialTheme.typography.titleSmall
+        )
+        Text(
+            "合并后我会记住你的判断，以后分得更准",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        suggestions.forEach { (a, b, _) ->
+            Spacer(Modifier.height(10.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PersonAvatar(person = a, size = 44)
+                Spacer(Modifier.width(6.dp))
+                PersonAvatar(person = b, size = 44)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "「${a.displayName}」和「${b.displayName}」",
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${a.items.size} 张 · ${b.items.size} 张",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(onClick = { onDismiss(a, b) }) { Text("不是") }
+                TextButton(onClick = { onAccept(a, b) }) { Text("合并") }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PersonDetail(
     person: PeoplePlaces.PersonGroup,
     allPersons: List<PeoplePlaces.PersonGroup>,
     onOpenItem: (MediaItem) -> Unit,
     onRename: (String) -> Unit,
     onMergeInto: (PeoplePlaces.PersonGroup) -> Unit,
-    onRemovePhoto: (MediaItem) -> Unit
+    onRemovePhoto: (MediaItem) -> Unit,
+    onReassignPhoto: (MediaItem, PeoplePlaces.PersonGroup?) -> Unit
 ) {
     var showRename by remember { mutableStateOf(false) }
     var showMerge by remember { mutableStateOf(false) }
+    var actionTarget by remember { mutableStateOf<MediaItem?>(null) }
+    var reassignTarget by remember { mutableStateOf<MediaItem?>(null) }
     var removeTarget by remember { mutableStateOf<MediaItem?>(null) }
 
     Column(Modifier.fillMaxSize()) {
@@ -477,10 +670,17 @@ private fun PersonDetail(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    "${person.items.size} 张照片 · 长按照片可移除误认",
+                    "${person.items.size} 张照片 · 长按照片可改派或移除误认",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (person.corrections > 0) {
+                    Text(
+                        "已根据你的 ${person.corrections} 次纠正优化",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
             TextButton(onClick = { showRename = true }) { Text("重命名") }
             TextButton(onClick = { showMerge = true }) { Text("合并") }
@@ -489,7 +689,7 @@ private fun PersonDetail(
             GroupPhotoGrid(
                 items = person.items,
                 onOpenItem = onOpenItem,
-                onLongPressItem = { removeTarget = it }
+                onLongPressItem = { actionTarget = it }
             )
         }
     }
@@ -512,6 +712,51 @@ private fun PersonDetail(
             onPick = { into ->
                 showMerge = false
                 onMergeInto(into)
+            }
+        )
+    }
+    actionTarget?.let { item ->
+        AlertDialog(
+            onDismissRequest = { actionTarget = null },
+            title = { Text("这张照片") },
+            text = {
+                Column {
+                    Text(
+                        "「${item.name}」里「${person.displayName}」的这张脸，" +
+                            "要怎么处理？你的选择我会记住，以后分得更准。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = {
+                        actionTarget = null
+                        reassignTarget = item
+                    }) { Text("移到其他人物") }
+                    TextButton(onClick = {
+                        actionTarget = null
+                        onReassignPhoto(item, null)
+                    }) { Text("移到新人物") }
+                    TextButton(onClick = {
+                        actionTarget = null
+                        removeTarget = item
+                    }) { Text("移除误认") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { actionTarget = null }) { Text("取消") }
+            }
+        )
+    }
+    reassignTarget?.let { item ->
+        PersonPickerDialog(
+            title = "把这张脸移到",
+            candidates = allPersons.filter { it.id != person.id },
+            emptyText = "没有其他人物，可以选「移到新人物」",
+            onDismiss = { reassignTarget = null },
+            onPick = { target ->
+                reassignTarget = null
+                onReassignPhoto(item, target)
             }
         )
     }
@@ -565,7 +810,6 @@ private fun RenamePersonDialog(
     )
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MergePersonDialog(
     from: PeoplePlaces.PersonGroup,
@@ -573,12 +817,30 @@ private fun MergePersonDialog(
     onDismiss: () -> Unit,
     onPick: (PeoplePlaces.PersonGroup) -> Unit
 ) {
+    PersonPickerDialog(
+        title = "把「${from.displayName}」合并到",
+        candidates = candidates,
+        emptyText = "没有其他人物可合并",
+        onDismiss = onDismiss,
+        onPick = onPick
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PersonPickerDialog(
+    title: String,
+    candidates: List<PeoplePlaces.PersonGroup>,
+    emptyText: String,
+    onDismiss: () -> Unit,
+    onPick: (PeoplePlaces.PersonGroup) -> Unit
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("把「${from.displayName}」合并到") },
+        title = { Text(title) },
         text = {
             if (candidates.isEmpty()) {
-                Text("没有其他人物可合并")
+                Text(emptyText)
             } else {
                 Column(
                     Modifier.heightIn(max = 320.dp)

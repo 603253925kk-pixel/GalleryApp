@@ -1,15 +1,20 @@
 package com.cjy.gallery.data
 
+import android.accounts.Account
 import android.content.Context
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Google Drive OAuth via the Identity Authorization API.
@@ -37,8 +42,28 @@ object DriveAuth {
     // several authorize() calls) share one in-flight refresh.
     private val refreshMutex = Mutex()
 
-    fun buildRequest(): AuthorizationRequest =
-        AuthorizationRequest.builder().setRequestedScopes(SCOPES).build()
+    /**
+     * @param selectAccount true for the account-switch flow: sets
+     * Prompt.SELECT_ACCOUNT so GMS always shows the account chooser
+     * instead of silently reusing the previously granted account
+     * (play-services-auth 21.5.0+). Normal connect/refresh keeps the
+     * default prompt so silent re-authorize still works.
+     */
+    fun buildRequest(selectAccount: Boolean = false): AuthorizationRequest {
+        val builder = AuthorizationRequest.builder().setRequestedScopes(SCOPES)
+        if (selectAccount) {
+            builder.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
+        }
+        return builder.build()
+    }
+
+    /** Awaits a GMS Task without kotlinx-coroutines-play-services. */
+    private suspend fun <T> Task<T>.awaitResult(): T =
+        suspendCancellableCoroutine { cont ->
+            addOnSuccessListener { if (cont.isActive) cont.resume(it) }
+            addOnFailureListener { if (cont.isActive) cont.resumeWithException(it) }
+            addOnCanceledListener { cont.cancel() }
+        }
 
     /**
      * Turns an authorization failure into a user-readable explanation
@@ -142,37 +167,76 @@ object DriveAuth {
     }
 
     /**
-     * H17: revokes the GMS grant so the next authorize() shows the account
+     * Revokes the grant so the next authorize() shows the account
      * chooser instead of silently signing back into the same account.
-     * Also clears the locally stored token.
+     * Also clears the locally stored token and the expired flag
+     * (via CloudStore.clearDriveToken).
+     *
+     * Mechanism (build-101): the official AuthorizationClient
+     * revokeAccess (play-services-auth 21.4.0+) clears the GMS-side
+     * saved-account association — the old endpoint-only revoke left
+     * that association alive, so the consent screen kept pre-selecting
+     * the old account. Layers, each best-effort:
+     *  1. GMS revokeAccess for our scopes (account set when known).
+     *  2. GMS clearToken for the cached access token.
+     *  3. OAuth revoke endpoint fallback when the GMS call fails and
+     *     a token is available.
+     * The switch flow additionally authorizes with
+     * Prompt.SELECT_ACCOUNT, so the chooser appears even if every
+     * revoke layer fails.
      */
     suspend fun revokeAccess(context: Context): Boolean {
-        // The Identity Authorization API has no revoke call in this GMS
-        // version, so revoke the access token directly with Google's
-        // OAuth revoke endpoint (best-effort): this invalidates the
-        // grant, so the next authorize() shows the account chooser
-        // instead of silently signing back into the same account.
         val token = CloudStore.driveAccessToken(context)
-        val ok = if (token.isEmpty()) {
-            true
-        } else {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching {
-                    val conn = java.net.URL("https://oauth2.googleapis.com/revoke")
-                        .openConnection() as java.net.HttpURLConnection
-                    conn.requestMethod = "POST"
-                    conn.doOutput = true
-                    conn.connectTimeout = 10_000
-                    conn.readTimeout = 10_000
-                    val body = "token=" + java.net.URLEncoder.encode(token, "UTF-8")
-                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                    val code = conn.responseCode
-                    conn.disconnect()
-                    code in 200..299
-                }.getOrDefault(false)
+        val email = CloudStore.driveAccountEmail(context)
+        val client = Identity.getAuthorizationClient(context)
+
+        var gmsOk = false
+        try {
+            val builder = RevokeAccessRequest.builder().setScopes(SCOPES)
+            if (email.isNotEmpty()) {
+                builder.setAccount(Account(email, "com.google"))
+            }
+            client.revokeAccess(builder.build()).awaitResult()
+            gmsOk = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("DriveAuth", "GMS revokeAccess failed", e)
+        }
+
+        if (token.isNotEmpty()) {
+            runCatching {
+                client.clearToken(
+                    ClearTokenRequest.builder().setToken(token).build()
+                ).awaitResult()
             }
         }
+
+        val endpointOk = if (!gmsOk && token.isNotEmpty()) {
+            revokeViaEndpoint(token)
+        } else {
+            false
+        }
+
         CloudStore.clearDriveToken(context)
-        return ok
+        return gmsOk || endpointOk
     }
+
+    /** Best-effort server-side grant revocation via the OAuth endpoint. */
+    private suspend fun revokeViaEndpoint(token: String): Boolean =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val conn = java.net.URL("https://oauth2.googleapis.com/revoke")
+                    .openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 10_000
+                val body = "token=" + java.net.URLEncoder.encode(token, "UTF-8")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            }.getOrDefault(false)
+        }
 }
