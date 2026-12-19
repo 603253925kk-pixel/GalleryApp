@@ -9,6 +9,9 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        // Google-hosted Maven Central mirror first: repo.maven.apache.org
+        // rate-limits CI runners with 429s (build-97 failed on this).
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
         mavenCentral()
     }
 }
