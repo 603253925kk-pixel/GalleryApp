@@ -442,52 +442,6 @@ fun GalleryApp(intentTick: Int = 0) {
             .sortedByDescending { it.displayDateMs }
         trashStale = false
     }
-    /** Returns true when the library id-set actually changed. */
-    suspend fun reload(): Boolean {
-        // Busy (or mid exit-animation): queue a rerun instead of
-        // dropping the request — see reloadQueued above.
-        if (reloading || exitingIds.isNotEmpty()) {
-            reloadQueued = true
-            return false
-        }
-        reloading = true
-        var changed = false
-        try {
-            do {
-                reloadQueued = false
-                changed = reloadOnce()
-                reloadGen++
-                // A move animation may have started mid-cycle;
-                // keep the queued rerun for finishMove's reload
-                // instead of refreshing under the animation.
-            } while (reloadQueued && exitingIds.isEmpty())
-        } finally {
-            reloading = false
-            loading = false
-        }
-        return changed
-    }
-
-    /**
-     * Reload that guarantees a cycle whose MediaStore query starts
-     * after this call: waits out any in-flight cycle (its snapshot
-     * may predate the caller's change) before running. Used after
-     * moves so the source grid drops moved tiles without the user
-     * pull-refreshing. Bounded wait; on timeout the queued rerun
-     * still lands the refresh moments later.
-     */
-    /** Returns (id-set changed, a fresh cycle actually ran). */
-    suspend fun reloadFresh(): Pair<Boolean, Boolean> {
-        var waited = 0
-        while (reloading && waited < 200) {
-            delay(50)
-            waited++
-        }
-        val before = reloadGen
-        val changed = reload()
-        return changed to (reloadGen > before)
-    }
-
     /** One load cycle. Returns true when the id-set changed. */
     suspend fun reloadOnce(): Boolean {
         var changed = false
@@ -545,6 +499,52 @@ fun GalleryApp(intentTick: Int = 0) {
             if (tab == Tab.TRASH) reloadTrash()
         }
         return changed
+    }
+
+    /** Returns true when the library id-set actually changed. */
+    suspend fun reload(): Boolean {
+        // Busy (or mid exit-animation): queue a rerun instead of
+        // dropping the request — see reloadQueued above.
+        if (reloading || exitingIds.isNotEmpty()) {
+            reloadQueued = true
+            return false
+        }
+        reloading = true
+        var changed = false
+        try {
+            do {
+                reloadQueued = false
+                changed = reloadOnce()
+                reloadGen++
+                // A move animation may have started mid-cycle;
+                // keep the queued rerun for finishMove's reload
+                // instead of refreshing under the animation.
+            } while (reloadQueued && exitingIds.isEmpty())
+        } finally {
+            reloading = false
+            loading = false
+        }
+        return changed
+    }
+
+    /**
+     * Reload that guarantees a cycle whose MediaStore query starts
+     * after this call: waits out any in-flight cycle (its snapshot
+     * may predate the caller's change) before running. Used after
+     * moves so the source grid drops moved tiles without the user
+     * pull-refreshing. Bounded wait; on timeout the queued rerun
+     * still lands the refresh moments later.
+     */
+    /** Returns (id-set changed, a fresh cycle actually ran). */
+    suspend fun reloadFresh(): Pair<Boolean, Boolean> {
+        var waited = 0
+        while (reloading && waited < 200) {
+            delay(50)
+            waited++
+        }
+        val before = reloadGen
+        val changed = reload()
+        return changed to (reloadGen > before)
     }
 
     // PendingIntent (consent) launcher for trash/favorite/delete/write requests.
