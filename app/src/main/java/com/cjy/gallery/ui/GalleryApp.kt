@@ -2026,9 +2026,9 @@ fun GalleryApp(intentTick: Int = 0) {
                         )
                         Spacer(Modifier.height(8.dp))
                         if (moveQuery.isEmpty()) {
-                            RecentMoveTargetsRow(moveTargets, "") { path, _ ->
+                            RecentMoveTargetsRow(moveTargets, "", onPick = { path, _ ->
                                 doMove(path)
-                            }
+                            })
                         }
                         if (visibleTargets.isEmpty()) {
                             Text(

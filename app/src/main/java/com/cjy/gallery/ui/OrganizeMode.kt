@@ -700,11 +700,11 @@ fun OrganizeMode(
 internal fun RecentMoveTargetsRow(
     albums: List<Pair<String, String>>,
     currentPath: String,
+    onPick: (path: String, albumName: String) -> Unit,
     // Pass a value that changes after each move (e.g. the current
     // card id) so a long-lived rail re-reads the move history
     // instead of showing a stale order.
-    refreshKey: Any? = Unit,
-    onPick: (path: String, albumName: String) -> Unit
+    refreshKey: Any? = Unit
 ) {
     val context = LocalContext.current
     val recents = remember(albums, currentPath, refreshKey) {
