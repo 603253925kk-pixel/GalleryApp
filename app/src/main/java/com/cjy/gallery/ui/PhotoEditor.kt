@@ -35,6 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -233,8 +234,8 @@ fun PhotoEditor(
                     }
                 }
             ) {
-                Icon(Icons.Filled.Check, contentDescription = null, tint = Color(0xFF8AB4F8))
-                Text(" 保存副本", color = Color(0xFF8AB4F8))
+                Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(" 保存副本", color = MaterialTheme.colorScheme.primary)
             }
         }
 

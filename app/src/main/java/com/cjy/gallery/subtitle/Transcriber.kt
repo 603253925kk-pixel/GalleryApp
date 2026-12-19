@@ -242,6 +242,23 @@ object Transcriber {
         return File(dir, "$hash-${model.id}.json")
     }
 
+    /**
+     * True when any model tier already produced cues for this
+     * video. Same bar as generation's cache hit: the file must
+     * parse to at least one cue — an empty cache counts as
+     * "not generated" everywhere.
+     */
+    fun hasAnyCachedSubtitle(context: Context, cacheKey: String): Boolean {
+        for (model in AsrModel.entries) {
+            val f = cacheFile(context, cacheKey, model)
+            if (!f.exists() || f.length() <= 2) continue
+            val cues = runCatching { SubtitleParser.cuesFromJson(f.readText()) }
+                .getOrDefault(emptyList())
+            if (cues.isNotEmpty()) return true
+        }
+        return false
+    }
+
     suspend fun transcribeVideo(
         context: Context,
         uri: android.net.Uri,

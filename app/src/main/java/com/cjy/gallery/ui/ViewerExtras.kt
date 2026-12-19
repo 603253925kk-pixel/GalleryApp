@@ -45,6 +45,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -448,7 +449,7 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                             Icon(Icons.Filled.RestoreFromTrash, contentDescription = "恢复", tint = Color.White)
                         }
                         IconButton(onClick = { pendingDelete = entry }) {
-                            Icon(Icons.Filled.Delete, contentDescription = "彻底删除", tint = Color(0xFFFF5252))
+                            Icon(Icons.Filled.Delete, contentDescription = "彻底删除", tint = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -469,7 +470,7 @@ fun HiddenAlbumScreen(onClose: () -> Unit, onRestored: () -> Unit) {
                     pendingDelete = null
                     HiddenStore.deleteForever(context, entry)
                     entries = HiddenStore.entries(context)
-                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+                }) { Text("彻底删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }

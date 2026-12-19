@@ -45,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -140,7 +141,8 @@ fun SettingsScreen(
     onOpenDuplicates: () -> Unit,
     onOpenNetworkVideo: (String) -> Unit,
     onThemeChanged: () -> Unit = {},
-    onOpenDefaultPage: () -> Unit = {}
+    onOpenDefaultPage: () -> Unit = {},
+    onBatchSubtitles: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -394,7 +396,7 @@ fun SettingsScreen(
                                 Modifier
                                     .clip(RoundedCornerShape(50))
                                     .background(
-                                        if (selected) Color(0xFF8AB4F8)
+                                        if (selected) MaterialTheme.colorScheme.primary
                                         else Color.White.copy(alpha = 0.12f)
                                     )
                                     .clickable {
@@ -730,7 +732,7 @@ fun SettingsScreen(
             items(GallerySettings.networkVideos(context)) { url ->
                 Text(
                     url,
-                    color = Color(0xFF8AB4F8),
+                    color = MaterialTheme.colorScheme.primary,
                     fontSize = 12.sp,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -801,7 +803,7 @@ fun SettingsScreen(
                                 )
                             }
                             if (isSelected) {
-                                Text("使用中", color = Color(0xFF8AB4F8), fontSize = 13.sp)
+                                Text("使用中", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
                             }
                         }
                         when {
@@ -939,6 +941,17 @@ fun SettingsScreen(
             }
 
             item { SectionTitle("字幕生成队列") }
+            item {
+                Button(
+                    onClick = onBatchSubtitles,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("按相册批量生成字幕") }
+                Text(
+                    "选一个相册，把里面还没有字幕的视频一次性加入生成队列。",
+                    color = Color.Gray, fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
             item {
                 val genQueue by com.cjy.gallery.subtitle.SubtitleGenQueue.state
                     .collectAsState()
@@ -1142,7 +1155,7 @@ fun PlaybackDiagnosticsScreen(onClose: () -> Unit) {
                                 color = when (e.kind) {
                                     "error" -> Color(0xFFFF8A80)
                                     "fallback" -> Color(0xFFFFD180)
-                                    else -> Color(0xFF8AB4F8)
+                                    else -> MaterialTheme.colorScheme.primary
                                 },
                                 fontSize = 12.sp
                             )
@@ -1220,7 +1233,7 @@ private fun CrashLogDialog(onDismiss: () -> Unit) {
 private fun SectionTitle(text: String) {
     Text(
         text,
-        color = Color(0xFF8AB4F8),
+        color = MaterialTheme.colorScheme.primary,
         fontSize = 15.sp,
         modifier = Modifier.padding(top = 20.dp, bottom = 8.dp)
     )
@@ -1359,7 +1372,7 @@ fun DuplicatesScreen(
                     Text(
                         "后台更新中${if (stage.isNotEmpty()) " · $stage" else ""}" +
                             if (totalCount > 0) " · 已分析 $doneCount/共 $totalCount" else "",
-                        color = Color(0xFF8AB4F8), fontSize = 12.sp
+                        color = MaterialTheme.colorScheme.primary, fontSize = 12.sp
                     )
                 }
             }

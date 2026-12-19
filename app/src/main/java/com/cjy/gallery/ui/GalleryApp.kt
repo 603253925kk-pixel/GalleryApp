@@ -38,6 +38,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -86,12 +88,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -110,7 +112,10 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Swipe
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material.icons.filled.Sort
@@ -121,6 +126,9 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -259,7 +267,8 @@ private fun checkMediaAccess(context: android.content.Context): MediaAccess {
     ExperimentalMaterial3Api::class,
     androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class,
     androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi::class,
-    ExperimentalSharedTransitionApi::class
+    ExperimentalSharedTransitionApi::class,
+    ExperimentalFoundationApi::class
 )
 @Composable
 fun GalleryApp(intentTick: Int = 0) {
@@ -345,6 +354,10 @@ fun GalleryApp(intentTick: Int = 0) {
     var showCreateAlbum by remember { mutableStateOf(false) }
     var sortMenuOpen by remember { mutableStateOf(false) }
     var albumMenuTarget by remember { mutableStateOf<com.cjy.gallery.data.Album?>(null) }
+    // Batch subtitle sheet: preselect key like "bucket:123" /
+    // "path:Pictures/X/" / "col:VIDEOS" / "all"; null = no preselect.
+    var showBatchSubtitles by remember { mutableStateOf(false) }
+    var batchPreselect by remember { mutableStateOf<String?>(null) }
     var organizeFilter by rememberSaveable(
         stateSaver = enumSaver(OrganizeFilter.values())
     ) { mutableStateOf(OrganizeFilter.ALL) }
@@ -1042,6 +1055,10 @@ fun GalleryApp(intentTick: Int = 0) {
                 },
                 onOpenHidden = { showHidden = true },
                 onAlbumMenu = { album -> albumMenuTarget = album },
+                onBatchSubtitles = { key ->
+                    batchPreselect = key
+                    showBatchSubtitles = true
+                },
                 onCreateAlbum = { showCreateAlbum = true },
                 onDropMedia = { ids, path, name -> onDropMedia(ids, path, name) }
             )
@@ -1631,13 +1648,13 @@ fun GalleryApp(intentTick: Int = 0) {
                     NavigationBarItem(
                         selected = tab == Tab.ALBUMS,
                         onClick = { tab = Tab.ALBUMS },
-                        icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = "相册") },
+                        icon = { Icon(Icons.Filled.Collections, contentDescription = "相册") },
                         label = { Text("相册") }
                     )
                     NavigationBarItem(
                         selected = tab == Tab.ORGANIZE,
                         onClick = { tab = Tab.ORGANIZE },
-                        icon = { Icon(Icons.Filled.CleaningServices, contentDescription = "整理") },
+                        icon = { Icon(Icons.Filled.Swipe, contentDescription = "整理") },
                         label = { Text("整理") }
                     )
                     NavigationBarItem(
@@ -1654,7 +1671,7 @@ fun GalleryApp(intentTick: Int = 0) {
                     NavigationBarItem(
                         selected = tab == Tab.TRASH,
                         onClick = { tab = Tab.TRASH },
-                        icon = { Icon(Icons.Filled.Delete, contentDescription = "回收站") },
+                        icon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = "回收站") },
                         label = { Text("回收站") }
                     )
                 }
@@ -1676,13 +1693,13 @@ fun GalleryApp(intentTick: Int = 0) {
                     NavigationRailItem(
                         selected = tab == Tab.ALBUMS,
                         onClick = { tab = Tab.ALBUMS },
-                        icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = "相册") },
+                        icon = { Icon(Icons.Filled.Collections, contentDescription = "相册") },
                         label = { Text("相册") }
                     )
                     NavigationRailItem(
                         selected = tab == Tab.ORGANIZE,
                         onClick = { tab = Tab.ORGANIZE },
-                        icon = { Icon(Icons.Filled.CleaningServices, contentDescription = "整理") },
+                        icon = { Icon(Icons.Filled.Swipe, contentDescription = "整理") },
                         label = { Text("整理") }
                     )
                     NavigationRailItem(
@@ -1694,7 +1711,7 @@ fun GalleryApp(intentTick: Int = 0) {
                     NavigationRailItem(
                         selected = tab == Tab.TRASH,
                         onClick = { tab = Tab.TRASH },
-                        icon = { Icon(Icons.Filled.Delete, contentDescription = "回收站") },
+                        icon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = "回收站") },
                         label = { Text("回收站") }
                     )
                 }
@@ -1721,7 +1738,35 @@ fun GalleryApp(intentTick: Int = 0) {
                             Text("重试")
                         }
                     }
-                } else when (tab) {
+                } else {
+                    // Capture the shell (viewer) AnimatedContent scope
+                    // before nesting the tab transition, so photo-grid
+                    // shared elements stay bound to the viewer
+                    // transition, not the tab switch.
+                    val shellAnimScope = this@AnimatedContent
+                    AnimatedContent(
+                        targetState = tab,
+                        // Two-pane PHOTOS and ALBUMS render the same
+                        // rail+grid; sharing one content slot keeps
+                        // two PhotosPanes (and their shared-element
+                        // keys) from ever composing at once.
+                        contentKey = { t ->
+                            if (twoPane && (t == Tab.PHOTOS || t == Tab.ALBUMS)) {
+                                "photosPane"
+                            } else {
+                                t
+                            }
+                        },
+                        transitionSpec = {
+                            (fadeIn(tween(210, delayMillis = 90)) +
+                                scaleIn(
+                                    initialScale = 0.98f,
+                                    animationSpec = tween(210, delayMillis = 90)
+                                )) togetherWith fadeOut(tween(90))
+                        },
+                        label = "tabTransition"
+                    ) { currentTab ->
+                    when (currentTab) {
                     Tab.PHOTOS -> {
                         if (twoPane) {
                             Row(Modifier.fillMaxSize()) {
@@ -1730,14 +1775,14 @@ fun GalleryApp(intentTick: Int = 0) {
                                 Box(Modifier.weight(1f).fillMaxSize()) {
                                     PhotosPane(
                                         this@SharedTransitionLayout,
-                                        this@AnimatedContent
+                                        shellAnimScope
                                     )
                                 }
                             }
                         } else {
                             PhotosPane(
                                 this@SharedTransitionLayout,
-                                this@AnimatedContent
+                                shellAnimScope
                             )
                         }
                     }
@@ -1750,7 +1795,7 @@ fun GalleryApp(intentTick: Int = 0) {
                             Box(Modifier.weight(1f).fillMaxSize()) {
                                 PhotosPane(
                                     this@SharedTransitionLayout,
-                                    this@AnimatedContent
+                                    shellAnimScope
                                 )
                             }
                         }
@@ -1777,7 +1822,11 @@ fun GalleryApp(intentTick: Int = 0) {
                             tab = Tab.PHOTOS
                         },
                         onOpenHidden = { showHidden = true },
-                        onAlbumMenu = { album -> albumMenuTarget = album }
+                        onAlbumMenu = { album -> albumMenuTarget = album },
+                        onBatchSubtitles = { key ->
+                            batchPreselect = key
+                            showBatchSubtitles = true
+                        }
                     )
                     Tab.ORGANIZE -> {
                         Column(Modifier.fillMaxSize()) {
@@ -1975,7 +2024,9 @@ fun GalleryApp(intentTick: Int = 0) {
                             }
                         }
                     )
-                }
+                    } // when (currentTab)
+                    } // AnimatedContent (tab)
+                } // else (loaded)
             }
           }
         }
@@ -2037,29 +2088,32 @@ fun GalleryApp(intentTick: Int = 0) {
                                 modifier = Modifier.padding(vertical = 16.dp)
                             )
                         }
+                        if (visibleTargets.isNotEmpty()) {
+                            Text(
+                                "长按相册可删除",
+                                color = Color.Gray, fontSize = 12.sp,
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            )
+                        }
                         LazyColumn(Modifier.heightIn(max = 360.dp)) {
                             lazyItems(visibleTargets, key = { it.second }) { (name, path) ->
                                 Row(
                                     Modifier.fillMaxWidth()
-                                        .clickable { doMove(path) }
-                                        .padding(vertical = 6.dp, horizontal = 4.dp),
+                                        .heightIn(min = 52.dp)
+                                        .combinedClickable(
+                                            onClick = { doMove(path) },
+                                            onLongClick = { pendingDeleteAlbum = name to path }
+                                        )
+                                        .padding(horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
                                         Icons.Filled.PhotoLibrary,
                                         contentDescription = null,
-                                        modifier = Modifier.size(20.dp)
+                                        modifier = Modifier.size(24.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
                                     Text(name, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                                    IconButton(onClick = { pendingDeleteAlbum = name to path }) {
-                                        Icon(
-                                            Icons.Filled.Delete,
-                                            contentDescription = "删除相册 $name",
-                                            tint = Color(0xFFFF5252),
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -2093,7 +2147,7 @@ fun GalleryApp(intentTick: Int = 0) {
                                 context, "相册「$delName」已删除，照片保留在 Pictures",
                                 Toast.LENGTH_SHORT
                             ).show()
-                        }) { Text("删除相册", color = Color(0xFFFF5252)) }
+                        }) { Text("删除相册", color = MaterialTheme.colorScheme.error) }
                     },
                     dismissButton = {
                         TextButton(onClick = { pendingDeleteAlbum = null }) { Text("取消") }
@@ -2149,8 +2203,13 @@ fun GalleryApp(intentTick: Int = 0) {
                             albumMenuTarget = null
                             Toast.makeText(context, "封面已更新", Toast.LENGTH_SHORT).show()
                         }) { Text("用最新一张做封面") }
+                        TextButton(onClick = {
+                            batchPreselect = "bucket:${album.bucketId}"
+                            showBatchSubtitles = true
+                            albumMenuTarget = null
+                        }) { Text("批量生成字幕") }
                         TextButton(onClick = { showDelete = true }) {
-                            Text("删除相册（照片保留）", color = Color(0xFFFF5252))
+                            Text("删除相册（照片保留）", color = MaterialTheme.colorScheme.error)
                         }
                     }
                 },
@@ -2228,7 +2287,15 @@ fun GalleryApp(intentTick: Int = 0) {
         // M19: settings / duplicates / hidden render as overlays on top of
         // the shell instead of replacing it, so grid scroll state and the
         // viewer survive the round trip.
-        if (showSmartSearch) {
+        AnimatedVisibility(
+            visible = showSmartSearch,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeIn(tween(200)),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeOut(tween(150))
+        ) {
             SmartSearchScreen(
                 items = items,
                 onOpenItem = { item, startMs ->
@@ -2245,16 +2312,32 @@ fun GalleryApp(intentTick: Int = 0) {
         // PHOTOS grid lets back exit the app. CleanupScreen handles
         // its own two levels internally; this host handler is the
         // safety net so back can never fall through to finish().
-        if (showCleanup) {
-            BackHandler { showCleanup = false }
+        BackHandler(enabled = showCleanup) { showCleanup = false }
+        AnimatedVisibility(
+            visible = showCleanup,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeIn(tween(200)),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeOut(tween(150))
+        ) {
             CleanupScreen(
                 items = items,
                 onTrash = { item -> trashWithFeedback(listOf(item), true) },
                 onClose = { showCleanup = false }
             )
         }
-        if (showSettings) {
-            BackHandler { showSettings = false }
+        BackHandler(enabled = showSettings) { showSettings = false }
+        AnimatedVisibility(
+            visible = showSettings,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeIn(tween(200)),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeOut(tween(150))
+        ) {
             Box(
                 Modifier.fillMaxSize()
                     .background(MaterialTheme.colorScheme.background)
@@ -2284,19 +2367,46 @@ fun GalleryApp(intentTick: Int = 0) {
                     onOpenDefaultPage = {
                         showSettings = false
                         showDefaultPage = true
+                    },
+                    onBatchSubtitles = {
+                        batchPreselect = null
+                        showBatchSubtitles = true
                     }
                 )
             }
         }
 
-        if (showDefaultPage) {
-            BackHandler { showDefaultPage = false }
+        BackHandler(enabled = showDefaultPage) { showDefaultPage = false }
+        AnimatedVisibility(
+            visible = showDefaultPage,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeIn(tween(200)),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeOut(tween(150))
+        ) {
             Box(
                 Modifier.fillMaxSize()
                     .background(MaterialTheme.colorScheme.background)
             ) {
                 DefaultGalleryScreen(onClose = { showDefaultPage = false })
             }
+        }
+
+        // Batch subtitle sheet sits above the settings overlay so
+        // the settings-queue entry can open it in place.
+        if (showBatchSubtitles) {
+            BatchSubtitleSheet(
+                items = items,
+                albums = albums,
+                preselectKey = batchPreselect,
+                onDismiss = { showBatchSubtitles = false },
+                onNeedDownload = {
+                    showBatchSubtitles = false
+                    showSettings = true
+                }
+            )
         }
 
         if (pickMode) {
@@ -2330,8 +2440,16 @@ fun GalleryApp(intentTick: Int = 0) {
             }
         }
 
-        if (showDuplicates) {
-            BackHandler { showDuplicates = false }
+        BackHandler(enabled = showDuplicates) { showDuplicates = false }
+        AnimatedVisibility(
+            visible = showDuplicates,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeIn(tween(200)),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeOut(tween(150))
+        ) {
             Box(
                 Modifier.fillMaxSize()
                     .background(MaterialTheme.colorScheme.background)
@@ -2344,8 +2462,16 @@ fun GalleryApp(intentTick: Int = 0) {
             }
         }
 
-        if (showHidden) {
-            BackHandler { showHidden = false }
+        BackHandler(enabled = showHidden) { showHidden = false }
+        AnimatedVisibility(
+            visible = showHidden,
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeIn(tween(200)),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeOut(tween(150))
+        ) {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
                 HiddenAlbumScreen(
                     onClose = { showHidden = false },
@@ -2618,25 +2744,33 @@ private fun GridThumb(
         }
         if (item.isVideo) {
             Row(
-                Modifier.align(Alignment.BottomEnd).padding(4.dp),
+                Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     Icons.Filled.PlayArrow,
                     contentDescription = null,
                     tint = Color.White,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(14.dp)
                 )
                 Text(formatTime(item.durationMs), color = Color.White, fontSize = 11.sp)
             }
         }
         if (item.isFavorite) {
-            Icon(
-                Icons.Filled.Favorite,
-                contentDescription = "收藏",
-                tint = Color(0xFFFF4081),
-                modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp)
-            )
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(4.dp).size(20.dp)
+                    .background(Color.Black.copy(alpha = 0.35f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Favorite,
+                    contentDescription = "收藏",
+                    tint = StatusColors.FavoritePink,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
         }
         item.badge?.let { badge ->
             Text(
@@ -2706,6 +2840,413 @@ private fun networkVideoItem(url: String): MediaItem {
  * an entry filters the grid in place. Album rows are drag-and-drop
  * targets: drag thumbnails from the grid onto an album to move them.
  */
+
+/** One selectable album in the batch-subtitle sheet. */
+private data class BatchAlbumOption(
+    val key: String,
+    val name: String,
+    val coverItem: MediaItem?,
+    val videoCount: Int,
+    /** Videos without subtitles that can actually be generated. */
+    val missing: List<MediaItem>,
+    /** Videos that already have subtitles (any tier). */
+    val skippedHasSubtitle: Int,
+    /** Videos without subtitles that cannot be generated. */
+    val unusable: Int,
+    /** Total duration of all videos in the album, hours. */
+    val totalHours: Double,
+    /** Duration of the videos to generate, hours. */
+    val missingHours: Double
+)
+
+private fun batchModelShortLabel(model: com.cjy.gallery.subtitle.AsrModel): String =
+    when (model) {
+        com.cjy.gallery.subtitle.AsrModel.CLOUD_LARGE -> "服务器高精度"
+        com.cjy.gallery.subtitle.AsrModel.CLOUD_TURBO -> "服务器快速"
+        com.cjy.gallery.subtitle.AsrModel.CLOUD_GEMINI -> "Gemini"
+        com.cjy.gallery.subtitle.AsrModel.TURBO -> "高质量"
+        com.cjy.gallery.subtitle.AsrModel.SENSEVOICE -> "中文优先"
+        com.cjy.gallery.subtitle.AsrModel.BASE -> "省空间"
+    }
+
+/**
+ * Batch subtitle generation: pick an album, a model tier and the
+ * translate switch; every video without subtitles is enqueued
+ * into the existing background queue. Counts are computed from
+ * the real cache state (any tier hit = already has subtitles).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BatchSubtitleSheet(
+    items: List<MediaItem>,
+    albums: List<com.cjy.gallery.data.Album>,
+    preselectKey: String?,
+    onDismiss: () -> Unit,
+    onNeedDownload: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var options by remember { mutableStateOf<List<BatchAlbumOption>?>(null) }
+    var query by remember { mutableStateOf("") }
+    var selectedKey by remember { mutableStateOf(preselectKey) }
+    var model by remember {
+        mutableStateOf(com.cjy.gallery.subtitle.ModelManager.selectedModel(context))
+    }
+    var translate by remember {
+        mutableStateOf(
+            com.cjy.gallery.subtitle.SubtitleTranslator.subtitleMode(context) !=
+                com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL
+        )
+    }
+    var enqueuing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(items, albums) {
+        options = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val videos = items.filter { it.isVideo && !it.isTrashed }
+            // One cache probe per video, shared across albums.
+            val hasSub = HashMap<String, Boolean>()
+            videos.forEach { v ->
+                hasSub[v.cacheKey] =
+                    com.cjy.gallery.subtitle.Transcriber
+                        .hasAnyCachedSubtitle(context, v.cacheKey)
+            }
+            fun option(
+                key: String,
+                name: String,
+                vids: List<MediaItem>
+            ): BatchAlbumOption? {
+                if (vids.isEmpty()) return null
+                val missing = mutableListOf<MediaItem>()
+                var skipped = 0
+                var unusable = 0
+                vids.forEach { v ->
+                    when {
+                        hasSub[v.cacheKey] == true -> skipped++
+                        !v.playable || v.durationMs <= 0 -> unusable++
+                        else -> missing.add(v)
+                    }
+                }
+                return BatchAlbumOption(
+                    key = key,
+                    name = name,
+                    coverItem = vids.firstOrNull(),
+                    videoCount = vids.size,
+                    missing = missing,
+                    skippedHasSubtitle = skipped,
+                    unusable = unusable,
+                    totalHours = vids.sumOf { it.durationMs } / 3_600_000.0,
+                    missingHours = missing.sumOf { it.durationMs } / 3_600_000.0
+                )
+            }
+            buildList {
+                option("all", "全部视频", videos)?.let { add(it) }
+                CollectionKind.entries.forEach { kind ->
+                    val vids = when (kind) {
+                        CollectionKind.FAVORITES -> videos.filter { it.isFavorite }
+                        CollectionKind.SCREENSHOTS -> videos.filter { isScreenshot(it) }
+                        CollectionKind.DOWNLOADS -> videos.filter { isDownload(it) }
+                        CollectionKind.VIDEOS -> videos
+                        CollectionKind.GIF -> videos.filter { isGif(it) }
+                        CollectionKind.LARGE -> items
+                            .sortedByDescending { it.sizeBytes }.take(100)
+                            .filter { it.isVideo && !it.isTrashed }
+                    }
+                    // "视频" duplicates 全部视频; skip it.
+                    if (kind != CollectionKind.VIDEOS) {
+                        option("col:${kind.name}", collectionLabel(kind), vids)
+                            ?.let { add(it) }
+                    }
+                }
+                GalleryPrefs.customAlbums(context).forEach { c ->
+                    option(
+                        "path:${c.relativePath}", c.name,
+                        videos.filter {
+                            it.relativePath.startsWith(c.relativePath, ignoreCase = true)
+                        }
+                    )?.let { add(it) }
+                }
+                albums.forEach { album ->
+                    option(
+                        "bucket:${album.bucketId}", album.name,
+                        videos.filter { it.bucketId == album.bucketId }
+                    )?.let { add(it) }
+                }
+            }
+        }
+    }
+
+    val loaded = options
+    val selected = loaded?.firstOrNull {
+        it.key == selectedKey && it.missing.isNotEmpty()
+    } ?: loaded?.firstOrNull { it.missing.isNotEmpty() }
+        ?: loaded?.firstOrNull { it.key == selectedKey }
+    val modelReady = remember(model) {
+        com.cjy.gallery.subtitle.ModelManager.isDownloaded(context, model)
+    }
+    val canStart = selected != null && selected.missing.isNotEmpty() &&
+        modelReady && !enqueuing
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text("批量生成字幕", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "选一个相册，把里面还没有字幕的视频加入后台生成队列；" +
+                    "已有字幕的会自动跳过。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
+            )
+            if (loaded == null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 24.dp)
+                ) {
+                    CircularProgressIndicator(Modifier.size(20.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Text("正在统计各相册的字幕情况…", fontSize = 14.sp)
+                }
+            } else {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索相册") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                val shown = loaded.filter {
+                    query.isBlank() || it.name.contains(query, ignoreCase = true)
+                }
+                if (shown.isEmpty()) {
+                    Text(
+                        if (query.isBlank()) "没有带视频的相册"
+                        else "没有匹配的相册",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+                }
+                LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                    lazyItems(shown, key = { it.key }) { opt ->
+                        val selectable = opt.missing.isNotEmpty()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .then(
+                                    if (selectable) {
+                                        Modifier.clickable { selectedKey = opt.key }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(vertical = 6.dp)
+                        ) {
+                            BatchAlbumCover(opt.coverItem)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    opt.name,
+                                    fontSize = 15.sp,
+                                    color = if (selectable) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1
+                                )
+                                Text(
+                                    when {
+                                        selectable ->
+                                            "视频 ${opt.videoCount} · " +
+                                                "未生成 ${opt.missing.size} · " +
+                                                "共 ${"%.1f".format(opt.totalHours)} 小时"
+                                        opt.unusable > 0 ->
+                                            "视频 ${opt.videoCount} · " +
+                                                "未生成 0 · 无法生成 ${opt.unusable} 个"
+                                        else -> "都有字幕了"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            RadioButton(
+                                selected = selected?.key == opt.key,
+                                onClick = { if (selectable) selectedKey = opt.key },
+                                enabled = selectable
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("生成档位", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)
+                ) {
+                    rowItems(
+                        com.cjy.gallery.subtitle.AsrModel.entries.toList(),
+                        key = { it.id }
+                    ) { m ->
+                        val downloaded = remember(m) {
+                            com.cjy.gallery.subtitle.ModelManager.isDownloaded(context, m)
+                        }
+                        FilterChip(
+                            selected = model == m,
+                            onClick = {
+                                if (downloaded) model = m else onNeedDownload()
+                            },
+                            label = {
+                                Text(
+                                    batchModelShortLabel(m) +
+                                        if (downloaded) "" else " · 未下载"
+                                )
+                            },
+                            colors = if (downloaded) {
+                                androidx.compose.material3.FilterChipDefaults
+                                    .filterChipColors()
+                            } else {
+                                androidx.compose.material3.FilterChipDefaults
+                                    .filterChipColors(
+                                        labelColor = MaterialTheme.colorScheme
+                                            .onSurfaceVariant.copy(alpha = 0.5f)
+                                    )
+                            }
+                        )
+                    }
+                }
+                if (!modelReady) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 6.dp)
+                    ) {
+                        Text(
+                            "当前档位模型还没下载",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onNeedDownload) { Text("去设置下载") }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 10.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("同时翻译（中文）", fontSize = 14.sp)
+                        Text(
+                            "关掉只生成原文字幕",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = translate, onCheckedChange = { translate = it })
+                }
+                Spacer(Modifier.height(12.dp))
+                if (selected != null) {
+                    Text(
+                        "将生成 ${selected.missing.size} 个 · " +
+                            "跳过已有 ${selected.skippedHasSubtitle} 个 · " +
+                            "待生成总时长 ${"%.1f".format(selected.missingHours)} 小时" +
+                            if (selected.unusable > 0) {
+                                " · 无法生成 ${selected.unusable} 个"
+                            } else {
+                                ""
+                            },
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        val target = selected ?: return@Button
+                        enqueuing = true
+                        scope.launch {
+                            var queued = 0
+                            var alreadyQueued = 0
+                            kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.Dispatchers.IO
+                            ) {
+                                target.missing.forEach { v ->
+                                    val ok = com.cjy.gallery.subtitle.SubtitleGenQueue
+                                        .enqueue(
+                                            context,
+                                            com.cjy.gallery.subtitle.SubtitleGenQueue
+                                                .GenItem(
+                                                    cacheKey = v.cacheKey,
+                                                    uri = v.uri.toString(),
+                                                    name = v.name,
+                                                    modelId = model.id,
+                                                    translate = translate,
+                                                    durationMs = v.durationMs
+                                                )
+                                        )
+                                    if (ok) queued++ else alreadyQueued++
+                                }
+                            }
+                            val msg = buildString {
+                                append("已加入队列 $queued 个")
+                                append(" · 跳过已有 ${target.skippedHasSubtitle} 个")
+                                if (alreadyQueued > 0) {
+                                    append(" · 已在队列 $alreadyQueued 个")
+                                }
+                                if (target.unusable > 0) {
+                                    append(" · 无法生成 ${target.unusable} 个")
+                                }
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            onDismiss()
+                        }
+                    },
+                    enabled = canStart,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        when {
+                            enqueuing -> "正在加入队列…"
+                            selected != null -> "开始生成（${selected.missing.size}）"
+                            else -> "开始生成"
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchAlbumCover(item: MediaItem?) {
+    val context = LocalContext.current
+    var bmp by remember(item?.id) { mutableStateOf(item?.let { ThumbLoader.peek(it) }) }
+    LaunchedEffect(item?.id) {
+        if (item != null && bmp == null) bmp = ThumbLoader.load(context, item)
+    }
+    Box(
+        Modifier
+            .size(44.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        bmp?.let {
+            Image(
+                bitmap = it.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun AlbumRail(
@@ -2725,10 +3266,15 @@ private fun AlbumRail(
     onOpenCollection: (CollectionKind) -> Unit,
     onOpenHidden: () -> Unit,
     onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit,
+    onBatchSubtitles: (String) -> Unit = {},
     onCreateAlbum: () -> Unit,
     onDropMedia: (List<Long>, String, String) -> Unit
 ) {
     val context = LocalContext.current
+    var collectionMenu by remember { mutableStateOf<CollectionKind?>(null) }
+    var customMenu by remember {
+        mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
+    }
     val custom = remember(items) { GalleryPrefs.customAlbums(context) }
     var dropHighlight by remember { mutableStateOf<String?>(null) }
     val allSelected = albumFilter == null && albumPathFilter == null &&
@@ -2919,7 +3465,8 @@ private fun AlbumRail(
                     coverItem = cover,
                     selected = collectionFilter == kind,
                     dropPath = null,
-                    onClick = { onOpenCollection(kind) }
+                    onClick = { onOpenCollection(kind) },
+                    onLongClick = { collectionMenu = kind }
                 )
             }
             lazyItems(listOf("hidden"), key = { it }) {
@@ -2952,7 +3499,8 @@ private fun AlbumRail(
                     coverItem = albumItems.firstOrNull(),
                     selected = albumPathFilter == c.relativePath,
                     dropPath = c.relativePath,
-                    onClick = { onOpenPath(c.relativePath) }
+                    onClick = { onOpenPath(c.relativePath) },
+                    onLongClick = { customMenu = c }
                 )
             }
             lazyItems(albums, key = { it.bucketId }) { album ->
@@ -2978,6 +3526,50 @@ private fun AlbumRail(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         )
     }
+    collectionMenu?.let { kind ->
+        AlertDialog(
+            onDismissRequest = { collectionMenu = null },
+            title = { Text(collectionLabel(kind)) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        collectionMenu = null
+                        onOpenCollection(kind)
+                    }) { Text("打开") }
+                    TextButton(onClick = {
+                        collectionMenu = null
+                        onBatchSubtitles("col:${kind.name}")
+                    }) { Text("批量生成字幕") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { collectionMenu = null }) { Text("关闭") }
+            }
+        )
+    }
+    customMenu?.let { c ->
+        AlertDialog(
+            onDismissRequest = { customMenu = null },
+            title = { Text(c.name) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        customMenu = null
+                        onOpenPath(c.relativePath)
+                    }) { Text("打开") }
+                    TextButton(onClick = {
+                        customMenu = null
+                        onBatchSubtitles("path:${c.relativePath}")
+                    }) { Text("批量生成字幕") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { customMenu = null }) { Text("关闭") }
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -2990,9 +3582,18 @@ private fun AlbumList(
     onOpenPath: (String) -> Unit,
     onOpenCollection: (CollectionKind) -> Unit,
     onOpenHidden: () -> Unit,
-    onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit
+    onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit,
+    onBatchSubtitles: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
+    // Long-press menus for smart collections / custom albums
+    // (system albums use the host menu). Full rename/delete for
+    // custom albums stays a later batch; the batch-subtitle
+    // entry ships now.
+    var collectionMenu by remember { mutableStateOf<CollectionKind?>(null) }
+    var customMenu by remember {
+        mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
+    }
     // Re-read custom albums whenever items change so a just-created album
     // appears without leaving the tab.
     val custom = remember(items) { GalleryPrefs.customAlbums(context) }
@@ -3033,7 +3634,7 @@ private fun AlbumList(
                 subtitle = "$count 项",
                 coverItem = cover,
                 onClick = { onOpenCollection(kind) },
-                onLongClick = {}
+                onLongClick = { collectionMenu = kind }
             )
         }
         item(key = "hidden") {
@@ -3069,7 +3670,7 @@ private fun AlbumList(
                 },
                 coverItem = albumItems.firstOrNull(),
                 onClick = { onOpenPath(c.relativePath) },
-                onLongClick = {}
+                onLongClick = { customMenu = c }
             )
         }
         items(albums, key = { it.bucketId }) { album ->
@@ -3084,6 +3685,50 @@ private fun AlbumList(
                 onLongClick = { onAlbumMenu(album) }
             )
         }
+    }
+    collectionMenu?.let { kind ->
+        AlertDialog(
+            onDismissRequest = { collectionMenu = null },
+            title = { Text(collectionLabel(kind)) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        collectionMenu = null
+                        onOpenCollection(kind)
+                    }) { Text("打开") }
+                    TextButton(onClick = {
+                        collectionMenu = null
+                        onBatchSubtitles("col:${kind.name}")
+                    }) { Text("批量生成字幕") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { collectionMenu = null }) { Text("关闭") }
+            }
+        )
+    }
+    customMenu?.let { c ->
+        AlertDialog(
+            onDismissRequest = { customMenu = null },
+            title = { Text(c.name) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        customMenu = null
+                        onOpenPath(c.relativePath)
+                    }) { Text("打开") }
+                    TextButton(onClick = {
+                        customMenu = null
+                        onBatchSubtitles("path:${c.relativePath}")
+                    }) { Text("批量生成字幕") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { customMenu = null }) { Text("关闭") }
+            }
+        )
     }
 }
 
@@ -3265,7 +3910,7 @@ private fun ViewerRail(
                     if (item.isFavorite) {
                         Icon(
                             Icons.Filled.Favorite, contentDescription = "收藏",
-                            tint = Color(0xFFFF4081), modifier = Modifier.size(16.dp)
+                            tint = StatusColors.FavoritePink, modifier = Modifier.size(16.dp)
                         )
                     }
                 }
@@ -3534,8 +4179,16 @@ internal fun ViewerScreen(
             ) { -it } + fadeOut()
         ) {
             Box(
-                Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.45f))
+                Modifier.fillMaxWidth().background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)
+                    )
+                )
                     .windowInsetsPadding(WindowInsets.statusBars)
+                    // 24dp fade band below the row so the gradient
+                    // dissolves into the photo instead of ending
+                    // at the row's edge.
+                    .padding(bottom = 24.dp)
             ) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
@@ -3573,10 +4226,6 @@ internal fun ViewerScreen(
                             expanded = showOverflow,
                             onDismissRequest = { showOverflow = false }
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("详情") },
-                                onClick = { showOverflow = false; showDetails = true }
-                            )
                             if (!current.isVideo) {
                                 DropdownMenuItem(
                                     text = { Text("设为壁纸") },
@@ -3647,10 +4296,15 @@ internal fun ViewerScreen(
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Box(
-                Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.55f))
+                Modifier.fillMaxWidth().background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))
+                    )
+                )
                     .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(top = 24.dp)
                     .onGloballyPositioned { bottomChromeHeightPx = it.size.height },
-                contentAlignment = Alignment.Center
+                contentAlignment = Alignment.BottomCenter
             ) {
                 Column(
                     Modifier.widthIn(max = 720.dp).fillMaxWidth()
@@ -3682,23 +4336,23 @@ internal fun ViewerScreen(
                                 ) { showDetails = true }
                                 ViewerAction(
                                     Icons.Filled.Delete, "彻底删除",
-                                    tint = Color(0xFFFF5252), showLabel = showLabels
+                                    tint = MaterialTheme.colorScheme.error, showLabel = showLabels
                                 ) { pendingDeleteForever = current }
                             } else {
                                 ViewerAction(
                                     icon = if (current.isFavorite) Icons.Filled.Favorite
                                     else Icons.Filled.FavoriteBorder,
                                     label = "收藏",
-                                    tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White,
+                                    tint = if (current.isFavorite) StatusColors.FavoritePink else Color.White,
                                     showLabel = showLabels,
                                     pulseKey = current.isFavorite
                                 ) { onFavorite(current) }
                                 ViewerAction(
-                                    Icons.Filled.AutoAwesome, "增强", showLabel = showLabels
-                                ) { showEditor = true }
-                                ViewerAction(
                                     Icons.Filled.Edit, "编辑", showLabel = showLabels
                                 ) { showEditor = true }
+                                ViewerAction(
+                                    Icons.Filled.DriveFileMove, "移动", showLabel = showLabels
+                                ) { moveMode = "move" }
                                 ViewerAction(
                                     Icons.Filled.Share, "分享", showLabel = showLabels
                                 ) {
@@ -3843,19 +4497,18 @@ internal fun ViewerScreen(
                         ViewerAction(Icons.Filled.RestoreFromTrash, "恢复") { onRestore(current) }
                         ViewerAction(Icons.Filled.Info, "详情") { showDetails = true }
                         ViewerAction(
-                            Icons.Filled.Delete, "彻底删除", tint = Color(0xFFFF5252)
+                            Icons.Filled.Delete, "彻底删除", tint = MaterialTheme.colorScheme.error
                         ) { pendingDeleteForever = current }
                     } else {
                         ViewerAction(
                             icon = if (current.isFavorite) Icons.Filled.Favorite
                             else Icons.Filled.FavoriteBorder,
                             label = "收藏",
-                            tint = if (current.isFavorite) Color(0xFFFF4081) else Color.White
+                            tint = if (current.isFavorite) StatusColors.FavoritePink else Color.White
                         ) { onFavorite(current) }
-                        ViewerAction(Icons.Filled.AutoAwesome, "增强") { showEditor = true }
                         ViewerAction(Icons.Filled.Edit, "编辑") { showEditor = true }
+                        ViewerAction(Icons.Filled.DriveFileMove, "移动") { moveMode = "move" }
                         ViewerAction(Icons.Filled.Share, "分享") { shareTarget = current }
-                        ViewerAction(Icons.Filled.Info, "详情") { showDetails = true }
                         ViewerAction(Icons.Filled.Delete, "删除") { deleteWithUndo(current) }
                     }
                 }
@@ -3911,7 +4564,7 @@ internal fun ViewerScreen(
                 TextButton(onClick = {
                     pendingDeleteForever = null
                     onDeleteForever(item)
-                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+                }) { Text("彻底删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteForever = null }) { Text("取消") }
@@ -4033,6 +4686,7 @@ private fun ViewerAction(
         verticalArrangement = Arrangement.Center,
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .pressScale()
             .clip(RoundedCornerShape(12.dp))
             .clickable { onClick() }
             .padding(horizontal = 6.dp, vertical = 4.dp)
@@ -4421,6 +5075,22 @@ private fun TrashThumb(item: MediaItem, onOpen: (MediaItem) -> Unit = {}) {
                 modifier = Modifier.fillMaxSize()
             )
         }
+        if (item.isVideo) {
+            Row(
+                Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(formatTime(item.durationMs), color = Color.White, fontSize = 11.sp)
+            }
+        }
     }
 }
 
@@ -4455,7 +5125,7 @@ private fun TrashList(
                 modifier = Modifier.weight(1f)
             )
             TextButton(onClick = { showEmptyConfirm = true }) {
-                Text("清空回收站", color = Color(0xFFFF5252))
+                Text("清空回收站", color = MaterialTheme.colorScheme.error)
             }
         }
         // How much is sitting in the trash: item count + space it
@@ -4492,7 +5162,7 @@ private fun TrashList(
                         Icon(
                             Icons.Filled.Delete,
                             contentDescription = "彻底删除",
-                            tint = Color(0xFFFF5252)
+                            tint = MaterialTheme.colorScheme.error
                         )
                     }
                 }
@@ -4512,7 +5182,7 @@ private fun TrashList(
                 TextButton(onClick = {
                     pendingDelete = null
                     onDeleteForever(item)
-                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+                }) { Text("彻底删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }
@@ -4530,7 +5200,7 @@ private fun TrashList(
                 TextButton(onClick = {
                     showEmptyConfirm = false
                     onEmptyTrash()
-                }) { Text("彻底删除", color = Color(0xFFFF5252)) }
+                }) { Text("彻底删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { showEmptyConfirm = false }) { Text("取消") }

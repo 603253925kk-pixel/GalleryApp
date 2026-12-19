@@ -57,11 +57,13 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -72,6 +74,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
@@ -1126,7 +1129,7 @@ fun VideoPlayer(
                     VideoAction(
                         icon = Icons.Filled.Bookmark,
                         label = "书签",
-                        tint = if (bookmarks.isNotEmpty()) Color(0xFF8AB4F8)
+                        tint = if (bookmarks.isNotEmpty()) MaterialTheme.colorScheme.primary
                         else Color.White,
                         showLabel = showLabels && !scrubbing,
                         labelAlpha = labelAlpha,
@@ -1139,7 +1142,7 @@ fun VideoPlayer(
                             abB == null -> "设B点"
                             else -> "AB开"
                         },
-                        tint = if (abA != null) Color(0xFF8AB4F8) else Color.White,
+                        tint = if (abA != null) MaterialTheme.colorScheme.primary else Color.White,
                         showLabel = showLabels && !scrubbing,
                         labelAlpha = labelAlpha,
                         modifier = Modifier.weight(1f)
@@ -1227,7 +1230,7 @@ fun VideoPlayer(
                         VideoAction(
                             icon = Icons.Filled.Subtitles,
                             label = "字幕",
-                            tint = if (activeTrack >= 0) Color(0xFF8AB4F8) else Color.White,
+                            tint = if (activeTrack >= 0) MaterialTheme.colorScheme.primary else Color.White,
                             showLabel = showLabels && !scrubbing,
                             labelAlpha = labelAlpha
                         ) { showTrackMenu = true }
@@ -1373,9 +1376,14 @@ fun VideoPlayer(
 
                 Box(
                     Modifier.fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .windowInsetsPadding(WindowInsets.navigationBars),
-                    contentAlignment = Alignment.Center
+                        .background(
+                            androidx.compose.ui.graphics.Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))
+                            )
+                        )
+                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .padding(top = 24.dp),
+                    contentAlignment = Alignment.BottomCenter
                 ) {
                     Column(
                         Modifier.widthIn(max = 720.dp).fillMaxWidth()
@@ -1449,7 +1457,7 @@ fun VideoPlayer(
                                 VideoAction(
                                     icon = Icons.Filled.Repeat,
                                     label = "循环",
-                                    tint = if (looping) Color(0xFF8AB4F8) else Color.White,
+                                    tint = if (looping) MaterialTheme.colorScheme.primary else Color.White,
                                     showLabel = showLabels && !scrubbing,
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
@@ -1490,7 +1498,7 @@ fun VideoPlayer(
                                     textLabel = "AI",
                                     tint = if (enhanceMode !=
                                         com.cjy.gallery.player.EnhanceMode.OFF
-                                    ) Color(0xFF8AB4F8) else Color.White,
+                                    ) MaterialTheme.colorScheme.primary else Color.White,
                                     showLabel = showLabels && !scrubbing,
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
@@ -1532,9 +1540,10 @@ fun VideoPlayer(
                                         val selected = enhanceMode == mode
                                         Box(
                                             Modifier
+                                                .pressScale()
                                                 .clip(RoundedCornerShape(50))
                                                 .background(
-                                                    if (selected) Color(0xFF8AB4F8)
+                                                    if (selected) MaterialTheme.colorScheme.primary
                                                     else Color.White.copy(alpha = 0.15f)
                                                 )
                                                 .clickable { setEnhanceMode(mode) }
@@ -1542,7 +1551,7 @@ fun VideoPlayer(
                                         ) {
                                             Text(
                                                 mode.label,
-                                                color = if (selected) Color.Black
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimary
                                                 else Color.White,
                                                 fontSize = 13.sp
                                             )
@@ -1626,7 +1635,7 @@ fun VideoPlayer(
                                 icon = if (isFavorite) Icons.Filled.Favorite
                                 else Icons.Filled.FavoriteBorder,
                                 label = "收藏",
-                                tint = if (isFavorite) Color(0xFFFF4081) else Color.White,
+                                tint = if (isFavorite) StatusColors.FavoritePink else Color.White,
                                 showLabel = showLabels && !scrubbing,
                                 labelAlpha = labelAlpha,
                                 modifier = Modifier.weight(1f)
@@ -1635,7 +1644,7 @@ fun VideoPlayer(
                                 icon = if (muted) Icons.Filled.VolumeOff
                                 else Icons.Filled.VolumeUp,
                                 label = "静音",
-                                tint = if (muted) Color(0xFF8AB4F8) else Color.White,
+                                tint = if (muted) MaterialTheme.colorScheme.primary else Color.White,
                                 showLabel = showLabels && !scrubbing,
                                 labelAlpha = labelAlpha,
                                 modifier = Modifier.weight(1f)
@@ -1656,7 +1665,7 @@ fun VideoPlayer(
                                 VideoAction(
                                     icon = Icons.Filled.Repeat,
                                     label = "循环",
-                                    tint = if (looping) Color(0xFF8AB4F8) else Color.White,
+                                    tint = if (looping) MaterialTheme.colorScheme.primary else Color.White,
                                     showLabel = showLabels && !scrubbing,
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
@@ -1690,7 +1699,7 @@ fun VideoPlayer(
                                     textLabel = "AI",
                                     tint = if (enhanceMode !=
                                         com.cjy.gallery.player.EnhanceMode.OFF
-                                    ) Color(0xFF8AB4F8) else Color.White,
+                                    ) MaterialTheme.colorScheme.primary else Color.White,
                                     showLabel = showLabels && !scrubbing,
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
@@ -1722,7 +1731,7 @@ fun VideoPlayer(
                                 VideoAction(
                                     icon = Icons.Filled.MoreVert,
                                     label = "更多",
-                                    tint = if (showMore) Color(0xFF8AB4F8) else Color.White,
+                                    tint = if (showMore) MaterialTheme.colorScheme.primary else Color.White,
                                     showLabel = showLabels && !scrubbing,
                                     labelAlpha = labelAlpha,
                                     modifier = Modifier.weight(1f)
@@ -1786,7 +1795,7 @@ fun VideoPlayer(
                     player.prepare()
                     player.playWhenReady = true
                 }) {
-                    Text("重试", color = Color(0xFF8AB4F8), fontSize = 15.sp)
+                    Text("重试", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
                 }
             }
         }
@@ -1877,7 +1886,7 @@ fun VideoPlayer(
         val chromeClearance = if (flex) {
             navBottom + 8.dp
         } else {
-            navBottom + 196.dp +
+            navBottom + 220.dp +
                 (if (showMore) 64.dp else 0.dp) +
                 (if (showEnhancePanel) 170.dp else 0.dp) +
                 (if (scrubbing) 12.dp else 0.dp)
@@ -1903,50 +1912,47 @@ fun VideoPlayer(
         // Local capture: smart cast does not apply to delegated properties.
         val cue = currentCue
         if (embeddedActive && embeddedCueTexts.isNotEmpty()) {
-            Column(
-                Modifier
+            Crossfade(
+                targetState = embeddedCueTexts,
+                animationSpec = tween(120),
+                label = "embeddedCue",
+                modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                embeddedCueTexts.forEach { line ->
-                    Text(
-                        line,
-                        color = Color.White,
-                        fontSize = subFontSize.sp,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier
-                            .background(Color.Black.copy(alpha = subBgAlpha))
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
+                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp)
+            ) { texts ->
+                SubtitleBlock(
+                    lines = texts.mapIndexed { i, line ->
+                        SubtitleLine(line, main = i == 0)
+                    },
+                    fontSize = subFontSize,
+                    bgAlpha = subBgAlpha
+                )
             }
         } else if (cue != null) {
-            Column(
-                Modifier
+            Crossfade(
+                targetState = cue,
+                animationSpec = tween(120),
+                label = "cue",
+                modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp)
+            ) { c ->
                 val lines = when (subtitleMode) {
                     com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL ->
-                        listOf(cue.text)
+                        listOf(SubtitleLine(c.text, main = true))
                     com.cjy.gallery.subtitle.SubtitleMode.CHINESE ->
-                        listOf(cue.translated ?: cue.text)
+                        listOf(SubtitleLine(c.translated ?: c.text, main = true))
                     com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL ->
-                        listOfNotNull(cue.translated, cue.text)
+                        if (c.translated != null) {
+                            listOf(
+                                SubtitleLine(c.translated, main = true),
+                                SubtitleLine(c.text, main = false)
+                            )
+                        } else {
+                            listOf(SubtitleLine(c.text, main = true))
+                        }
                 }
-                lines.forEach { line ->
-                    Text(
-                        line,
-                        color = Color.White,
-                        fontSize = subFontSize.sp,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier
-                            .background(Color.Black.copy(alpha = subBgAlpha))
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
+                SubtitleBlock(lines = lines, fontSize = subFontSize, bgAlpha = subBgAlpha)
             }
         }
 
@@ -2500,7 +2506,7 @@ fun VideoPlayer(
                                     ) {
                                         Text(
                                             formatTime(chapter.startMs),
-                                            color = if (active) Color(0xFF8AB4F8)
+                                            color = if (active) MaterialTheme.colorScheme.primary
                                             else Color.Gray,
                                             fontSize = 12.sp
                                         )
@@ -2587,9 +2593,10 @@ fun VideoPlayer(
                             ).forEach { (mode, label) ->
                                 val selected = subtitleMode == mode
                                 Box(
-                                    Modifier.clip(RoundedCornerShape(50))
+                                    Modifier.pressScale()
+                                        .clip(RoundedCornerShape(50))
                                         .background(
-                                            if (selected) Color(0xFF8AB4F8)
+                                            if (selected) MaterialTheme.colorScheme.primary
                                             else Color.White.copy(alpha = 0.15f)
                                         )
                                         .clickable {
@@ -2615,7 +2622,7 @@ fun VideoPlayer(
                                 ) {
                                     Text(
                                         label,
-                                        color = if (selected) Color.Black else Color.White,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
                                         fontSize = 13.sp
                                     )
                                 }
@@ -2641,7 +2648,7 @@ fun VideoPlayer(
                         if (genState != null && !genState.done) {
                             Text(
                                 "字幕生成中 ${(genState.fraction * 100).toInt()}% · ${genState.stage}",
-                                color = Color(0xFF8AB4F8), fontSize = 13.sp
+                                color = MaterialTheme.colorScheme.primary, fontSize = 13.sp
                             )
                             LinearProgressIndicator(
                                 progress = { genState.fraction.coerceIn(0f, 1f) },
@@ -2676,9 +2683,10 @@ fun VideoPlayer(
                             com.cjy.gallery.player.EnhanceMode.entries.forEach { mode ->
                                 val selected = enhanceMode == mode
                                 Box(
-                                    Modifier.clip(RoundedCornerShape(50))
+                                    Modifier.pressScale()
+                                        .clip(RoundedCornerShape(50))
                                         .background(
-                                            if (selected) Color(0xFF8AB4F8)
+                                            if (selected) MaterialTheme.colorScheme.primary
                                             else Color.White.copy(alpha = 0.15f)
                                         )
                                         .clickable { setEnhanceMode(mode) }
@@ -2686,7 +2694,7 @@ fun VideoPlayer(
                                 ) {
                                     Text(
                                         mode.label,
-                                        color = if (selected) Color.Black else Color.White,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
                                         fontSize = 13.sp
                                     )
                                 }
@@ -2842,6 +2850,35 @@ private suspend fun captureEnhancedFrame(
     )
 }
 
+/** One rendered subtitle line; [main] lines are full-size semibold. */
+private data class SubtitleLine(val text: String, val main: Boolean)
+
+/**
+ * Subtitle block: one rounded backing for the whole cue (not a
+ * black strip per line), main line semibold at the user's size,
+ * secondary (original-language) lines smaller and dimmer.
+ */
+@Composable
+private fun SubtitleBlock(lines: List<SubtitleLine>, fontSize: Float, bgAlpha: Float) {
+    Column(
+        Modifier
+            .background(Color.Black.copy(alpha = bgAlpha), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        lines.forEach { line ->
+            Text(
+                line.text,
+                color = if (line.main) Color.White else Color.White.copy(alpha = 0.75f),
+                fontSize = if (line.main) fontSize.sp else (fontSize * 0.78f).sp,
+                fontWeight = if (line.main) FontWeight.SemiBold else FontWeight.Normal,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+        }
+    }
+}
+
 @Composable
 private fun VideoAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector?,
@@ -2858,6 +2895,7 @@ private fun VideoAction(
         verticalArrangement = Arrangement.Center,
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .pressScale()
             .clip(RoundedCornerShape(12.dp))
             .clickable { onClick() }
             .padding(horizontal = 2.dp, vertical = 2.dp)

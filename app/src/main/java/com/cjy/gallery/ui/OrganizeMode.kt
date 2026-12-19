@@ -4,8 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.util.Size
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -66,6 +71,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +81,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -83,6 +91,8 @@ import androidx.compose.ui.unit.sp
 import com.cjy.gallery.data.GalleryPrefs
 import com.cjy.gallery.data.MediaItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -165,6 +175,26 @@ fun OrganizeMode(
     var offsetX by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var offsetY by remember { mutableFloatStateOf(0f) }
+    // Card animation state (UI batch): advance() plays a 220ms
+    // fly-out first and commits index/history/callbacks only
+    // after it finishes; `exiting` blocks re-entry (buttons,
+    // drags, undo, external-delete auto-advance) meanwhile.
+    // animX/animY are the single source of card position: drags
+    // snap them, release springs them back, advance animates
+    // them off screen.
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val animX = remember { Animatable(0f) }
+    val animY = remember { Animatable(0f) }
+    val exitAlpha = remember { Animatable(1f) }
+    val exitScale = remember { Animatable(1f) }
+    // Start at the entrance pose so the first frame is already
+    // mid-entrance instead of flashing full-size for one frame.
+    val enterScale = remember { Animatable(0.94f) }
+    val enterAlpha = remember { Animatable(0f) }
+    var exiting by remember { mutableStateOf(false) }
+    var justExited by remember { mutableStateOf(false) }
 
     val total = snapshot.size
     // Build-87 (Gemini review): app-trash restore re-scans the
@@ -183,6 +213,10 @@ fun OrganizeMode(
     // (e.g. in the viewer opened from the card), count it as
     // processed and move on instead of showing a stale card.
     LaunchedEffect(liveById, index) {
+        // A fly-out is committing this card; the effect re-runs
+        // on the index change that follows and judges the new
+        // card then.
+        if (exiting) return@LaunchedEffect
         val snapItem = snapshot.getOrNull(index) ?: return@LaunchedEffect
         val live = resolveLive(snapItem)
         // Cache-dir cards in a stale snapshot (built before the
@@ -255,33 +289,79 @@ fun OrganizeMode(
         }
     }
 
+    // Entrance: cards arriving without a fly-out (first card,
+    // undo step-back, external skip) scale/fade in. Cards
+    // revealed by a fly-out are already on screen as the
+    // backdrop, so they skip the entrance (no shrink-pop).
+    LaunchedEffect(current?.id) {
+        if (justExited) {
+            justExited = false
+            return@LaunchedEffect
+        }
+        if (current == null) return@LaunchedEffect
+        enterScale.snapTo(0.94f)
+        enterAlpha.snapTo(0f)
+        launch { enterScale.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 300f)) }
+        launch { enterAlpha.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 300f)) }
+    }
+
     fun advance(action: OrganizeAction, toPath: String = "") {
         // No swiping while an undo is unconfirmed: index/history
         // commit on landing, a swipe now would desync both.
-        if (pendingUndo != null) return
+        // Same while a fly-out is running.
+        if (pendingUndo != null || exiting) return
         val item = current ?: return
-        history.add(
-            LastAction(item, action, fromPath = item.relativePath, toPath = toPath)
-        )
-        if (history.size > 500) history.removeAt(0)
-        // Persist progress: every reviewed card (keep included) is
-        // marked organized so the next session starts from unreviewed
-        // items instead of making the user re-swipe everything.
-        com.cjy.gallery.data.GalleryPrefs.markOrganized(
-            context,
-            com.cjy.gallery.data.GalleryPrefs.organizeKey(
-                item.id, item.sizeBytes, item.dateAddedSec
+        exiting = true
+        scope.launch {
+            // Fly out first (220ms FastOutLinearIn), commit after:
+            // the card keeps showing its content while it leaves,
+            // and a cancelled scope (leaving organize mid-flight)
+            // simply re-queues the card unreviewed.
+            val widthPx = with(density) { configuration.screenWidthDp.dp.toPx() }
+            val heightPx = with(density) { configuration.screenHeightDp.dp.toPx() }
+            val spec = tween<Float>(220, easing = FastOutLinearInEasing)
+            coroutineScope {
+                launch { exitAlpha.animateTo(0f, spec) }
+                when (action) {
+                    OrganizeAction.TRASH ->
+                        launch { animX.animateTo(-widthPx * 0.9f, spec) }
+                    OrganizeAction.FAVORITE -> {
+                        launch { animY.animateTo(-heightPx * 0.5f, spec) }
+                        launch { exitScale.animateTo(0.7f, spec) }
+                    }
+                    else ->
+                        launch { animX.animateTo(widthPx * 0.9f, spec) }
+                }
+            }
+            history.add(
+                LastAction(item, action, fromPath = item.relativePath, toPath = toPath)
             )
-        )
-        when (action) {
-            OrganizeAction.KEEP -> {}
-            OrganizeAction.TRASH -> onTrash(item)
-            OrganizeAction.FAVORITE -> onFavorite(item)
-            OrganizeAction.MOVE -> onMove(item, toPath)
+            if (history.size > 500) history.removeAt(0)
+            // Persist progress: every reviewed card (keep included) is
+            // marked organized so the next session starts from unreviewed
+            // items instead of making the user re-swipe everything.
+            com.cjy.gallery.data.GalleryPrefs.markOrganized(
+                context,
+                com.cjy.gallery.data.GalleryPrefs.organizeKey(
+                    item.id, item.sizeBytes, item.dateAddedSec
+                )
+            )
+            when (action) {
+                OrganizeAction.KEEP -> {}
+                OrganizeAction.TRASH -> onTrash(item)
+                OrganizeAction.FAVORITE -> onFavorite(item)
+                OrganizeAction.MOVE -> onMove(item, toPath)
+            }
+            animX.snapTo(0f)
+            animY.snapTo(0f)
+            exitAlpha.snapTo(1f)
+            exitScale.snapTo(1f)
+            offsetX = 0f
+            offsetY = 0f
+            justExited = true
+            index++
+            exiting = false
         }
-        offsetX = 0f
-        offsetY = 0f
-        index++
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
@@ -345,12 +425,12 @@ fun OrganizeMode(
                         onUndo(la)
                     }
                 },
-                enabled = lastAction != null && pendingUndo == null
+                enabled = lastAction != null && pendingUndo == null && !exiting
             ) {
                 Icon(
                     Icons.Filled.Undo,
                     contentDescription = "撤销",
-                    tint = if (lastAction != null && pendingUndo == null) {
+                    tint = if (lastAction != null && pendingUndo == null && !exiting) {
                         Color.White
                     } else {
                         Color.Gray
@@ -382,68 +462,101 @@ fun OrganizeMode(
         @Composable
         fun CardArea(areaModifier: Modifier) {
         val cur = current ?: return
+        val thresholdPx = with(LocalDensity.current) { 90.dp.toPx() }
+        val backdropShiftPx = with(LocalDensity.current) { 10.dp.toPx() }
+        val next = snapshot.getOrNull(index + 1)?.let { resolveLive(it) ?: it }
+        fun springBack() {
+            scope.launch {
+                launch { animX.animateTo(0f, spring(dampingRatio = 0.75f, stiffness = 350f)) }
+                animY.animateTo(0f, spring(dampingRatio = 0.75f, stiffness = 350f))
+            }
+        }
         Box(
             areaModifier
                 .padding(12.dp)
                 // Inner screen: long-press drag the card onto an album
                 // target. Quick swipes still win (drag needs long-press).
                 .mediaDragSource(expanded, cur.id, emptySet())
-                .pointerInput(cur.id) {
+                .pointerInput(cur.id, thresholdPx) {
                     detectDragGestures(
-                        onDragStart = { dragging = true },
+                        onDragStart = {
+                            if (!exiting) {
+                                // Grab mid-spring: continue from the
+                                // card's current visual position.
+                                offsetX = animX.value
+                                offsetY = animY.value
+                                dragging = true
+                            }
+                        },
                         onDragEnd = {
                             dragging = false
-                            val threshold = 140f
-                            when {
-                                offsetX > threshold -> advance(OrganizeAction.KEEP)
-                                offsetX < -threshold -> advance(OrganizeAction.TRASH)
-                                offsetY < -threshold -> advance(OrganizeAction.FAVORITE)
-                                else -> {
-                                    offsetX = 0f
-                                    offsetY = 0f
+                            if (!exiting) {
+                                when {
+                                    offsetX > thresholdPx -> advance(OrganizeAction.KEEP)
+                                    offsetX < -thresholdPx -> advance(OrganizeAction.TRASH)
+                                    offsetY < -thresholdPx -> advance(OrganizeAction.FAVORITE)
+                                    else -> springBack()
                                 }
                             }
+                            offsetX = 0f
+                            offsetY = 0f
                         },
                         onDragCancel = {
                             dragging = false
                             offsetX = 0f
                             offsetY = 0f
+                            if (!exiting) springBack()
                         }
                     ) { change, drag ->
                         change.consume()
-                        offsetX += drag.x
-                        offsetY += drag.y
+                        if (!exiting) {
+                            offsetX += drag.x
+                            offsetY += drag.y
+                            // Direct follow (no spring lag while
+                            // dragging); snap cancels any settle
+                            // animation still running.
+                            val sx = offsetX
+                            val sy = offsetY
+                            scope.launch {
+                                animX.snapTo(sx)
+                                animY.snapTo(sy)
+                            }
+                        }
                     }
                 },
             contentAlignment = Alignment.Center
         ) {
-            // Spring settle: stiff while dragging (follows finger), bouncy on release
-            val settleSpec = if (dragging) {
-                androidx.compose.animation.core.spring<Float>(
-                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
-                    stiffness = androidx.compose.animation.core.Spring.StiffnessHigh
-                )
-            } else {
-                androidx.compose.animation.core.spring<Float>(
-                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
-                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
-                )
+            // Next-card backdrop: revealed as the front card is
+            // dragged away (scale 0.96→1, alpha 0.5→1, rises
+            // 10dp→0), so the queue never shows a void mid-swipe.
+            if (next != null) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val p = (maxOf(abs(animX.value), abs(animY.value)) / thresholdPx)
+                                .coerceIn(0f, 1f)
+                            scaleX = 0.96f + 0.04f * p
+                            scaleY = scaleX
+                            alpha = 0.5f + 0.5f * p
+                            translationY = backdropShiftPx * (1f - p)
+                        }
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.DarkGray)
+                ) {
+                    CardContent(next)
+                }
             }
-            val displayX by animateFloatAsState(offsetX, settleSpec, label = "cardX")
-            val displayY by animateFloatAsState(offsetY, settleSpec, label = "cardY")
-            val rotation by animateFloatAsState(
-                displayX / 40f,
-                androidx.compose.animation.core.spring(
-                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
-                    stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
-                ),
-                label = "rot"
-            )
             Box(
                 Modifier
                     .fillMaxSize()
-                    .offset { IntOffset(displayX.roundToInt(), displayY.roundToInt()) }
-                    .graphicsLayer { rotationZ = rotation }
+                    .offset { IntOffset(animX.value.roundToInt(), animY.value.roundToInt()) }
+                    .graphicsLayer {
+                        rotationZ = (animX.value / 12f).coerceIn(-12f, 12f)
+                        alpha = exitAlpha.value * enterAlpha.value
+                        scaleX = exitScale.value * enterScale.value
+                        scaleY = scaleX
+                    }
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color.DarkGray)
                     // Build-40: tap opens the full viewer/player.
@@ -453,105 +566,28 @@ fun OrganizeMode(
                     // working; the !dragging guard is belt-and-braces.
                     .pointerInput(cur.id) {
                         detectTapGestures(
-                            onTap = { if (!dragging) onOpenItem(cur) }
+                            onTap = { if (!dragging && !exiting) onOpenItem(cur) }
                         )
                     }
             ) {
-                if (cur.isTrashed) {
-                    // Trashed: the content URI is unreadable, so
-                    // don't even attempt a load — a failed load
-                    // latches the painter in Error and the card
-                    // stays broken after the restore lands
-                    // (build-86 report).
-                    Box(
-                        Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                Icons.Filled.Delete,
-                                contentDescription = "已在回收站",
-                                tint = Color.LightGray,
-                                modifier = Modifier.size(48.dp)
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                "已在回收站",
-                                color = Color.LightGray,
-                                fontSize = 13.sp
-                            )
-                        }
-                    }
-                } else if (cur.isVideo) {
-                    VideoThumb(cur)
-                } else {
-                    // Explicit load states: a bare AsyncImage over
-                    // the DarkGray card background renders as an
-                    // eternal gray slab on decode failure (build-84
-                    // field report) — indistinguishable from a
-                    // hang. Show progress while loading and a
-                    // broken-image mark on failure, like the grid.
-                    // Keyed by isTrashed too (build-87): a request
-                    // remembered by id alone never re-executes
-                    // after trash→restore, so the Error state
-                    // latched forever.
-                    val cardContext = LocalContext.current
-                    val painter = coil.compose.rememberAsyncImagePainter(
-                        model = remember(cur.id, cur.isTrashed) {
-                            coil.request.ImageRequest.Builder(cardContext)
-                                .data(cur.uri)
-                                .size(1080)
-                                .memoryCacheKey("org-${cur.id}-${cur.isTrashed}")
-                                .diskCacheKey("org-${cur.id}-${cur.isTrashed}")
-                                .build()
-                        }
-                    )
-                    when (painter.state) {
-                        is coil.compose.AsyncImagePainter.State.Error -> {
-                            Box(
-                                Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Icon(
-                                        Icons.Filled.BrokenImage,
-                                        contentDescription = "无法显示",
-                                        tint = Color.LightGray,
-                                        modifier = Modifier.size(48.dp)
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        "图片无法显示",
-                                        color = Color.LightGray,
-                                        fontSize = 13.sp
-                                    )
-                                }
-                            }
-                        }
-                        is coil.compose.AsyncImagePainter.State.Loading,
-                        is coil.compose.AsyncImagePainter.State.Empty -> {
-                            Box(
-                                Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(color = Color.White)
-                            }
-                        }
-                        else -> {
-                            Image(
-                                painter = painter,
-                                contentDescription = cur.name,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    }
-                }
-                // Swipe hint overlays
+                CardContent(cur)
+                // Swipe hint overlays: fade/scale in with drag
+                // progress toward the threshold.
+                val progressX = animX.value / thresholdPx
+                val progressY = animY.value / thresholdPx
                 when {
-                    offsetX > 60f -> HintBadge("保留", Color(0xFF2E7D32), Alignment.TopStart)
-                    offsetX < -60f -> HintBadge("回收站", Color(0xFFC62828), Alignment.TopEnd)
-                    offsetY < -60f -> HintBadge("收藏", Color(0xFFAD1457), Alignment.TopCenter)
+                    progressX > 0.05f -> HintBadge(
+                        "保留", Color(0xFF2E7D32), Alignment.TopStart,
+                        progress = progressX.coerceIn(0f, 1f)
+                    )
+                    progressX < -0.05f -> HintBadge(
+                        "回收站", Color(0xFFC62828), Alignment.TopEnd,
+                        progress = (-progressX).coerceIn(0f, 1f)
+                    )
+                    progressY < -0.05f -> HintBadge(
+                        "收藏", Color(0xFFAD1457), Alignment.TopCenter,
+                        progress = (-progressY).coerceIn(0f, 1f)
+                    )
                 }
                 // Undo in flight: the card on screen is still the
                 // next one (index steps back only when the
@@ -608,7 +644,7 @@ fun OrganizeMode(
                     albumPaths = albumPaths,
                     currentPath = current.relativePath,
                     onPick = { path, name ->
-                        if (pendingUndo == null) {
+                        if (pendingUndo == null && !exiting) {
                             android.widget.Toast.makeText(
                                 context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
                             ).show()
@@ -617,7 +653,7 @@ fun OrganizeMode(
                     },
                     onNewAlbum = { showAlbumPicker = true },
                     onDropCurrent = { path, name ->
-                        if (pendingUndo == null) {
+                        if (pendingUndo == null && !exiting) {
                             android.widget.Toast.makeText(
                                 context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
                             ).show()
@@ -657,7 +693,7 @@ fun OrganizeMode(
                         // advance() silently drops input while an
                         // undo is pending; don't toast a move that
                         // will not happen.
-                        if (pendingUndo == null) {
+                        if (pendingUndo == null && !exiting) {
                             android.widget.Toast.makeText(
                                 context, "移动到「$name」", android.widget.Toast.LENGTH_SHORT
                             ).show()
@@ -675,22 +711,23 @@ fun OrganizeMode(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ActionButton(Icons.Filled.Delete, "删除", Color(0xFFC62828)) {
+            ActionButton(Icons.Filled.Delete, "删除", MaterialTheme.colorScheme.error, enabled = !exiting) {
                 advance(OrganizeAction.TRASH)
             }
-            ActionButton(Icons.Filled.Folder, "移动", Color(0xFF1565C0)) {
+            ActionButton(Icons.Filled.Folder, "移动", MaterialTheme.colorScheme.onSurface, enabled = !exiting) {
                 showAlbumPicker = true
             }
             ActionButton(
-                androidx.compose.material.icons.Icons.Filled.CloudUpload, "备份", Color(0xFF00695C)
+                androidx.compose.material.icons.Icons.Filled.CloudUpload, "备份",
+                MaterialTheme.colorScheme.onSurface, enabled = !exiting
             ) {
                 onBackup(current)
                 advance(OrganizeAction.KEEP)
             }
-            ActionButton(Icons.Filled.Favorite, "收藏", Color(0xFFAD1457)) {
+            ActionButton(Icons.Filled.Favorite, "收藏", StatusColors.FavoritePink, enabled = !exiting) {
                 advance(OrganizeAction.FAVORITE)
             }
-            ActionButton(Icons.Filled.Check, "保留", Color(0xFF2E7D32)) {
+            ActionButton(Icons.Filled.Check, "保留", MaterialTheme.colorScheme.onSurface, enabled = !exiting) {
                 advance(OrganizeAction.KEEP)
             }
         }
@@ -710,7 +747,7 @@ fun OrganizeMode(
             onDismiss = { showAlbumPicker = false },
             onPick = { path, albumName ->
                 showAlbumPicker = false
-                if (pendingUndo == null) {
+                if (pendingUndo == null && !exiting) {
                     android.widget.Toast.makeText(
                         context, "移动到「$albumName」", android.widget.Toast.LENGTH_SHORT
                     ).show()
@@ -762,10 +799,17 @@ internal fun RecentMoveTargetsRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             recents.forEachIndexed { i, (name, path) ->
+                val chipContent =
+                    if (i == 0) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.onSurface
                 Row(
                     Modifier
+                        .pressScale()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(if (i == 0) Color(0xFF1565C0) else Color(0xFF2A2A32))
+                        .background(
+                            if (i == 0) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceContainerHigh
+                        )
                         .clickable { onPick(path, name) }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -773,11 +817,11 @@ internal fun RecentMoveTargetsRow(
                     Icon(
                         Icons.Filled.Folder,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = chipContent,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(name, color = Color.White, fontSize = 13.sp, maxLines = 1)
+                    Text(name, color = chipContent, fontSize = 13.sp, maxLines = 1)
                 }
             }
         }
@@ -790,6 +834,7 @@ internal fun RecentMoveTargetsRow(
  * card there, or drag the card onto it. Swipe gestures and the bottom
  * buttons keep working exactly as on the cover screen.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun OrganizeAlbumRail(
     albumPaths: List<Pair<String, String>>,
@@ -822,7 +867,7 @@ private fun OrganizeAlbumRail(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
         )
         Text(
-            "点相册直接移动，或长按卡片拖过来",
+            "点相册直接移动 · 长按卡片拖过来 · 长按相册删除",
             color = Color.Gray, fontSize = 11.sp,
             modifier = Modifier.padding(horizontal = 14.dp)
         )
@@ -887,7 +932,11 @@ private fun OrganizeAlbumRail(
                                 )
                             } else Modifier
                         )
-                        .clickable(enabled = !isCurrent) { onPick(path, name) }
+                        .combinedClickable(
+                            enabled = !isCurrent,
+                            onClick = { onPick(path, name) },
+                            onLongClick = { pendingDelete = name to path }
+                        )
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -895,7 +944,7 @@ private fun OrganizeAlbumRail(
                         Icons.Filled.Folder,
                         contentDescription = null,
                         tint = if (isCurrent) Color.Gray else Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(24.dp)
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
@@ -911,15 +960,6 @@ private fun OrganizeAlbumRail(
                             "松手移动", color = MaterialTheme.colorScheme.primary,
                             fontSize = 11.sp
                         )
-                    } else {
-                        IconButton(onClick = { pendingDelete = name to path }) {
-                            Icon(
-                                Icons.Filled.Delete,
-                                contentDescription = "删除相册 $name",
-                                tint = Color(0xFFFF5252),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
                     }
                 }
             }
@@ -944,7 +984,7 @@ private fun OrganizeAlbumRail(
                 TextButton(onClick = {
                     onDeleteAlbum(delPath, delName)
                     pendingDelete = null
-                }) { Text("删除相册", color = Color(0xFFFF5252)) }
+                }) { Text("删除相册", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }
@@ -988,16 +1028,117 @@ private fun OrganizeAlbumRail(
     }
 }
 
+/**
+ * Card media content shared by the front card and the
+ * next-card backdrop (image-only for the backdrop: same
+ * rendering, no overlays or gestures).
+ */
 @Composable
-private fun HintBadge(text: String, color: Color, alignment: Alignment) {
+private fun CardContent(item: MediaItem) {
+    if (item.isTrashed) {
+        // Trashed: the content URI is unreadable, so don't even
+        // attempt a load — a failed load latches the painter in
+        // Error and the card stays broken after the restore
+        // lands (build-86 report).
+        Box(
+            Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    Icons.Filled.Delete,
+                    contentDescription = "已在回收站",
+                    tint = Color.LightGray,
+                    modifier = Modifier.size(48.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "已在回收站",
+                    color = Color.LightGray,
+                    fontSize = 13.sp
+                )
+            }
+        }
+    } else if (item.isVideo) {
+        VideoThumb(item)
+    } else {
+        // Explicit load states: a bare AsyncImage over the
+        // DarkGray card background renders as an eternal gray
+        // slab on decode failure (build-84 field report) —
+        // indistinguishable from a hang. Show progress while
+        // loading and a broken-image mark on failure, like the
+        // grid. Keyed by isTrashed too (build-87): a request
+        // remembered by id alone never re-executes after
+        // trash→restore, so the Error state latched forever.
+        val cardContext = LocalContext.current
+        val painter = coil.compose.rememberAsyncImagePainter(
+            model = remember(item.id, item.isTrashed) {
+                coil.request.ImageRequest.Builder(cardContext)
+                    .data(item.uri)
+                    .size(1080)
+                    .memoryCacheKey("org-${item.id}-${item.isTrashed}")
+                    .diskCacheKey("org-${item.id}-${item.isTrashed}")
+                    .build()
+            }
+        )
+        when (painter.state) {
+            is coil.compose.AsyncImagePainter.State.Error -> {
+                Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            Icons.Filled.BrokenImage,
+                            contentDescription = "无法显示",
+                            tint = Color.LightGray,
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "图片无法显示",
+                            color = Color.LightGray,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+            is coil.compose.AsyncImagePainter.State.Loading,
+            is coil.compose.AsyncImagePainter.State.Empty -> {
+                Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = Color.White)
+                }
+            }
+            else -> {
+                Image(
+                    painter = painter,
+                    contentDescription = item.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HintBadge(text: String, color: Color, alignment: Alignment, progress: Float) {
     Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = alignment) {
         Text(
             text,
             color = Color.White,
             fontSize = 20.sp,
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(color.copy(alpha = 0.85f))
+                .graphicsLayer {
+                    alpha = progress
+                    scaleX = 0.8f + 0.2f * progress
+                    scaleY = scaleX
+                }
+                .clip(RoundedCornerShape(10.dp))
+                .background(color.copy(alpha = 0.92f))
                 .padding(horizontal = 14.dp, vertical = 6.dp)
         )
     }
@@ -1007,28 +1148,49 @@ private fun HintBadge(text: String, color: Color, alignment: Alignment) {
 private fun ActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
-    color: Color,
+    iconTint: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    // M3 tonal: neutral surfaceContainerHigh disc; color is
+    // reserved for the danger (error) and favorite (pink) icons.
+    // Disabled during the fly-out so a tap can't fire side
+    // effects (backup) for a card that is already leaving.
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier
                 .size(56.dp)
+                .pressScale()
                 .clip(CircleShape)
-                .background(color)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 .pointerInput(Unit) {
                     detectDragGestures { _, _ -> }
                 },
             contentAlignment = Alignment.Center
         ) {
-            IconButton(onClick = onClick, modifier = Modifier.fillMaxSize()) {
-                Icon(icon, contentDescription = label, tint = Color.White)
+            IconButton(
+                onClick = onClick,
+                enabled = enabled,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = label,
+                    tint = if (enabled) iconTint
+                    else iconTint.copy(alpha = 0.4f)
+                )
             }
         }
-        Text(label, color = Color.White, fontSize = 12.sp)
+        Text(
+            label,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface
+            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+            fontSize = 12.sp
+        )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AlbumPickerDialog(
     albums: List<Pair<String, String>>,
@@ -1085,6 +1247,13 @@ private fun AlbumPickerDialog(
                 // Scrollable, height-bounded list: with many albums the
                 // old plain Column pushed the new-album field off-screen
                 // and the confirm button stayed greyed forever.
+                if (visible.isNotEmpty()) {
+                    Text(
+                        "长按相册可删除",
+                        color = Color.Gray, fontSize = 12.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                }
                 androidx.compose.foundation.lazy.LazyColumn(
                     modifier = Modifier.heightIn(max = 320.dp)
                 ) {
@@ -1093,15 +1262,20 @@ private fun AlbumPickerDialog(
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clickable(enabled = !isCurrent) { onPick(path, name) }
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                                .heightIn(min = 52.dp)
+                                .combinedClickable(
+                                    enabled = !isCurrent,
+                                    onClick = { onPick(path, name) },
+                                    onLongClick = { pendingDelete = name to path }
+                                )
+                                .padding(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 Icons.Filled.Folder,
                                 contentDescription = null,
                                 tint = if (isCurrent) Color.Gray else Color.White,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(24.dp)
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
@@ -1111,15 +1285,6 @@ private fun AlbumPickerDialog(
                             )
                             if (isCurrent) {
                                 Text("当前", color = Color.Gray, fontSize = 12.sp)
-                            } else {
-                                IconButton(onClick = { pendingDelete = name to path }) {
-                                    Icon(
-                                        Icons.Filled.Delete,
-                                        contentDescription = "删除相册 $name",
-                                        tint = Color(0xFFFF5252),
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
                             }
                         }
                     }
@@ -1153,7 +1318,7 @@ private fun AlbumPickerDialog(
                 TextButton(onClick = {
                     onDeleteAlbum(delPath, delName)
                     pendingDelete = null
-                }) { Text("删除相册", color = Color(0xFFFF5252)) }
+                }) { Text("删除相册", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }

@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -510,7 +511,7 @@ fun MpvPlayer(
                             if (isFavorite) Icons.Filled.Favorite
                             else Icons.Filled.FavoriteBorder,
                             "收藏",
-                            tint = if (isFavorite) Color(0xFFFF4081) else Color.White
+                            tint = if (isFavorite) StatusColors.FavoritePink else Color.White
                         )
                     }
                     IconButton(onClick = onShare) {
@@ -617,7 +618,7 @@ fun MpvPlayer(
                     // path, where only the load effect would rerun).
                     surfaceRef?.let { engine.attachSurface(it) }
                     loadAttempt++
-                }) { Text("重试", color = Color(0xFF8AB4F8)) }
+                }) { Text("重试", color = MaterialTheme.colorScheme.primary) }
             }
         }
 

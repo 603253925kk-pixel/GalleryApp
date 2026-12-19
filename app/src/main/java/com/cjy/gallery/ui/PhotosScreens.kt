@@ -245,7 +245,7 @@ fun PhotosScreen(onClose: () -> Unit, onImported: () -> Unit) {
                         Spacer(Modifier.weight(1f))
                         Text(
                             if (connected) "已连接" else "未连接",
-                            color = if (connected) Color(0xFF69F0AE) else Color.Gray,
+                            color = if (connected) StatusColors.SuccessGreen else Color.Gray,
                             fontSize = 13.sp
                         )
                     }
