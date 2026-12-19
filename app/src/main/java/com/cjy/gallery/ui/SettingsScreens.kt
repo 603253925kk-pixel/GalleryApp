@@ -468,6 +468,99 @@ fun SettingsScreen(
                 }
             }
 
+            item { SectionTitle("人物与地点") }
+            item {
+                val ppState by com.cjy.gallery.data.PeoplePlaces.state
+                    .collectAsState()
+                var peopleOn by remember {
+                    mutableStateOf(
+                        com.cjy.gallery.data.PeoplePlaces.peopleEnabled(context)
+                    )
+                }
+                var confirmClearPeople by remember { mutableStateOf(false) }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "相册会在后台把照片按人物、地点和场景自动分组，" +
+                            "打开「相册」页就能看到。全部在手机本地计算，" +
+                            "照片和人脸数据不会上传到任何地方。",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
+                    )
+                    Text(
+                        when {
+                            ppState.running ->
+                                "正在整理：${ppState.done}/${ppState.total}"
+                            ppState.stage.isNotEmpty() -> ppState.stage
+                            else -> "已整理完成，新照片会自动加入"
+                        },
+                        color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall
+                    )
+                    if (ppState.running) {
+                        LinearProgressIndicator(
+                            progress = {
+                                if (ppState.total > 0) {
+                                    ppState.done.toFloat() / ppState.total
+                                } else 0f
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    SettingSwitch(
+                        "人物识别",
+                        "关闭后不再识别人脸，地点和场景分组不受影响",
+                        peopleOn
+                    ) {
+                        peopleOn = it
+                        com.cjy.gallery.data.PeoplePlaces.setPeopleEnabled(context, it)
+                    }
+                    Button(
+                        onClick = {
+                            com.cjy.gallery.data.PeoplePlacesWorker.runNow(context)
+                        },
+                        enabled = !ppState.running,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(if (ppState.running) "整理中…" else "立即整理") }
+                    TextButton(
+                        onClick = { confirmClearPeople = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "清除人物数据",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+                if (confirmClearPeople) {
+                    AlertDialog(
+                        onDismissRequest = { confirmClearPeople = false },
+                        title = { Text("清除人物数据？") },
+                        text = {
+                            Text(
+                                "所有人脸特征和人物分组都会被删除，照片本身不受影响。" +
+                                    "人物识别开启时，之后会重新整理。"
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                confirmClearPeople = false
+                                scope.launch {
+                                    com.cjy.gallery.data.PeoplePlaces
+                                        .clearPeopleData(context)
+                                }
+                                android.widget.Toast.makeText(
+                                    context, "人物数据已清除",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }) { Text("清除") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { confirmClearPeople = false }) {
+                                Text("取消")
+                            }
+                        }
+                    )
+                }
+            }
+
             item { SectionTitle("默认相册") }
             item {
                 Card(

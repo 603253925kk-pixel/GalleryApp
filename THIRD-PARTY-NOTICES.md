@@ -59,6 +59,16 @@ or CNN weights are bundled — the shader here is an independent
 implementation. No third-party super-resolution weights ship in this
 build.
 
+## People / places grouping
+
+On-device face grouping uses Google ML Kit Face Detection and Image
+Labeling (Google ML Kit Terms), TensorFlow Lite 2.16.1 (Apache License
+2.0), and a FaceNet embedding model (facenet.tflite, 128-d) from
+FaceRecognition_With_FaceNet_Android by Shubham Panchal
+(https://github.com/shubham0204/FaceRecognition_With_FaceNet_Android,
+Apache License 2.0), downloaded on first use. All face processing runs
+locally on the device; no photo or face data leaves the phone.
+
 ## Services
 
 - Baidu Netdisk and Google Drive integrations use each provider's official

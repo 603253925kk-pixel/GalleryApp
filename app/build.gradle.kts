@@ -156,6 +156,10 @@ dependencies {
     // ML Kit scene labels (smart search) + face detection (share mosaic)
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("com.google.mlkit:face-detection:16.1.7")
+    // TFLite runtime for the on-device FaceNet embedding model
+    // (people grouping). 2.16+ ships 16 KB-aligned arm64 libs;
+    // the verify16k task reports alignment in CI.
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
 
     // SAF document access
     implementation("androidx.documentfile:documentfile:1.0.1")

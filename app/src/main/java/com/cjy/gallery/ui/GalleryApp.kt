@@ -109,9 +109,11 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.collectAsState
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -311,6 +313,8 @@ fun GalleryApp(intentTick: Int = 0) {
     }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showDuplicates by rememberSaveable { mutableStateOf(false) }
+    var showPeoplePlaces by rememberSaveable { mutableStateOf(false) }
+    var peoplePlacesRoute by rememberSaveable { mutableStateOf("people") }
     var showHidden by rememberSaveable { mutableStateOf(false) }
     var networkItem by remember { mutableStateOf<MediaItem?>(null) }
     var externalItem by remember { mutableStateOf<MediaItem?>(null) }
@@ -920,6 +924,8 @@ fun GalleryApp(intentTick: Int = 0) {
             ThumbLoader.prefetch(context, items)
             com.cjy.gallery.data.DriveBackup.scheduleAutoBackup(context)
             com.cjy.gallery.data.AnalysisWorker.schedulePeriodic(context)
+            com.cjy.gallery.data.PeoplePlacesWorker.schedulePeriodic(context)
+            com.cjy.gallery.data.PeoplePlacesWorker.enqueueIncremental(context)
             // Build-47: first install / app update warms analysis
             // results with an expedited pass so 查重/智能清理
             // open instantly instead of analyzing on demand.
@@ -1064,6 +1070,10 @@ fun GalleryApp(intentTick: Int = 0) {
                 onBatchSubtitles = { key ->
                     batchPreselect = key
                     showBatchSubtitles = true
+                },
+                onOpenPeoplePlaces = { route ->
+                    peoplePlacesRoute = route
+                    showPeoplePlaces = true
                 },
                 onCreateAlbum = { showCreateAlbum = true },
                 onDropMedia = { ids, path, name -> onDropMedia(ids, path, name) }
@@ -1844,6 +1854,10 @@ fun GalleryApp(intentTick: Int = 0) {
                         onBatchSubtitles = { key ->
                             batchPreselect = key
                             showBatchSubtitles = true
+                        },
+                        onOpenPeoplePlaces = { route ->
+                            peoplePlacesRoute = route
+                            showPeoplePlaces = true
                         }
                     )
                     Tab.ORGANIZE -> {
@@ -2482,6 +2496,37 @@ fun GalleryApp(intentTick: Int = 0) {
                     items = items,
                     onClose = { showDuplicates = false },
                     onTrashItems = { toTrash -> trashWithFeedback(toTrash, true) }
+                )
+            }
+        }
+
+        // 人物/地点/场景 overlay. Hidden while the viewer is open
+        // (viewer replaces the shell beneath); closing the viewer
+        // returns to the same group page.
+        BackHandler(enabled = showPeoplePlaces && viewerIds.isEmpty()) {
+            showPeoplePlaces = false
+        }
+        AnimatedVisibility(
+            visible = showPeoplePlaces && viewerIds.isEmpty(),
+            enter = slideInVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeIn(tween(200)),
+            exit = slideOutVertically(
+                spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)
+            ) { it / 10 } + fadeOut(tween(150))
+        ) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                PeoplePlacesHost(
+                    items = items,
+                    initialRoute = peoplePlacesRoute,
+                    onOpenItem = { ids, item ->
+                        viewerIds = ids
+                        viewerStartId = item.id
+                    },
+                    onClose = { showPeoplePlaces = false }
                 )
             }
         }
@@ -3329,6 +3374,7 @@ private fun AlbumRail(
     onOpenHidden: () -> Unit,
     onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit,
     onBatchSubtitles: (String) -> Unit = {},
+    onOpenPeoplePlaces: (String) -> Unit = {},
     onCreateAlbum: () -> Unit,
     onDropMedia: (List<Long>, String, String) -> Unit
 ) {
@@ -3555,6 +3601,20 @@ private fun AlbumRail(
                     onClick = onOpenHidden
                 )
             }
+            lazyItems(listOf("pp-h"), key = { it }) { RailHeader("人物与地点") }
+            lazyItems(
+                listOf("people" to "人物", "places" to "地点", "scenes" to "场景"),
+                key = { it.first }
+            ) { (route, label) ->
+                RailRow(
+                    name = label,
+                    subtitle = "后台自动整理",
+                    coverItem = null,
+                    selected = false,
+                    dropPath = null,
+                    onClick = { onOpenPeoplePlaces(route) }
+                )
+            }
             lazyItems(listOf("mine-h"), key = { it }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     RailHeader("我的相册")
@@ -3732,9 +3792,19 @@ private fun AlbumList(
     onOpenCollection: (CollectionKind) -> Unit,
     onOpenHidden: () -> Unit,
     onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit,
-    onBatchSubtitles: (String) -> Unit = {}
+    onBatchSubtitles: (String) -> Unit = {},
+    onOpenPeoplePlaces: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
+    // 人物/地点/场景 summary, refreshed when the library or the
+    // background pass changes.
+    var ppSummary by remember {
+        mutableStateOf<com.cjy.gallery.data.PeoplePlaces.Summary?>(null)
+    }
+    val ppState by com.cjy.gallery.data.PeoplePlaces.state.collectAsState()
+    LaunchedEffect(items, ppState.running) {
+        ppSummary = com.cjy.gallery.data.PeoplePlaces.summary(context, items)
+    }
     // Long-press menus for smart collections / custom albums
     // (system albums use the host menu). Custom albums get
     // rename/delete here (audit item 15); smart collections keep
@@ -3809,6 +3879,82 @@ private fun AlbumList(
                 coverItem = null,
                 lockIcon = true,
                 onClick = onOpenHidden,
+                onLongClick = {}
+            )
+        }
+        item(span = { GridItemSpan(2) }, key = "pp-h") {
+            Text(
+                "人物与地点",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+        }
+        if (ppState.running) {
+            item(span = { GridItemSpan(2) }, key = "pp-progress") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                    Text(
+                        "正在后台整理人物与地点 ${ppState.done}/${ppState.total}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        progress = {
+                            if (ppState.total > 0) {
+                                ppState.done.toFloat() / ppState.total
+                            } else 0f
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+        item(key = "pp-people") {
+            AlbumCard(
+                name = "人物",
+                subtitle = if ((ppSummary?.peopleCount ?: 0) == 0) {
+                    "整理后出现"
+                } else {
+                    "${ppSummary?.peopleCount} 人"
+                },
+                coverItem = items.firstOrNull {
+                    it.cacheKey == ppSummary?.peopleCoverKey
+                },
+                count = ppSummary?.peopleCount,
+                onClick = { onOpenPeoplePlaces("people") },
+                onLongClick = {}
+            )
+        }
+        item(key = "pp-places") {
+            AlbumCard(
+                name = "地点",
+                subtitle = if ((ppSummary?.placeCount ?: 0) == 0) {
+                    "整理后出现"
+                } else {
+                    "${ppSummary?.placeCount} 处"
+                },
+                coverItem = items.firstOrNull {
+                    it.cacheKey == ppSummary?.placeCoverKey
+                },
+                count = ppSummary?.placeCount,
+                onClick = { onOpenPeoplePlaces("places") },
+                onLongClick = {}
+            )
+        }
+        item(key = "pp-scenes") {
+            AlbumCard(
+                name = "场景",
+                subtitle = if ((ppSummary?.sceneCount ?: 0) == 0) {
+                    "整理后出现"
+                } else {
+                    "${ppSummary?.sceneCount} 类"
+                },
+                coverItem = items.firstOrNull {
+                    it.cacheKey == ppSummary?.sceneCoverKey
+                },
+                count = ppSummary?.sceneCount,
+                onClick = { onOpenPeoplePlaces("scenes") },
                 onLongClick = {}
             )
         }
