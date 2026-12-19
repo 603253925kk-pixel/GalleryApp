@@ -157,9 +157,11 @@ dependencies {
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("com.google.mlkit:face-detection:16.1.7")
     // TFLite runtime for the on-device FaceNet embedding model
-    // (people grouping). 2.16+ ships 16 KB-aligned arm64 libs;
-    // the verify16k task reports alignment in CI.
-    implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    // (people grouping). tensorflow-lite 2.16.1 ships a 4 KB-aligned
+    // arm64 lib (verify16k ok=false, breaks on 16 KB-page devices);
+    // LiteRT is its successor, keeps the org.tensorflow.lite API and
+    // ships 16 KB-aligned libs.
+    implementation("com.google.ai.edge.litert:litert:2.5.0")
 
     // SAF document access
     implementation("androidx.documentfile:documentfile:1.0.1")
