@@ -111,7 +111,16 @@ object CloudAsrClient {
             if (!it.isSuccessful) {
                 throw IllegalStateException("取回字幕失败（HTTP ${it.code}）：$text")
             }
-            val arr = JSONObject(text).optJSONArray("cues")
+            val root = JSONObject(text)
+            // Build-87: the relay flags a genuinely speechless
+            // result; surface it as a clear message instead of
+            // an empty success the player silently swallows.
+            if (root.optBoolean("noSpeech")) {
+                throw IllegalStateException(
+                    "没识别到语音：这条视频可能没有说话，或声音太小。可以换个模型再试"
+                )
+            }
+            val arr = root.optJSONArray("cues")
                 ?: throw IllegalStateException("服务器返回的字幕为空")
             buildList {
                 for (i in 0 until arr.length()) {

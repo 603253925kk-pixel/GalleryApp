@@ -55,7 +55,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import android.widget.Toast
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -148,41 +150,53 @@ fun OrganizeMode(
     val history = session.history
     val lastAction = history.lastOrNull()
     var showAlbumPicker by remember { mutableStateOf(false) }
-    // Item currently being un-done: its restore (trash/favorite/
-    // move reversal) lands asynchronously, so for a few frames
-    // the card is not live yet. The external-delete effect below
-    // must not mistake that gap for a fresh deletion and
-    // instantly re-trash the card the user just restored.
-    var undoingId by remember { mutableStateOf<Long?>(null) }
+    // Undo in flight: the reversal (restore/unfavorite/move-back)
+    // lands asynchronously — direct write, consent dialog, then
+    // reload. Build-87: index and history only commit once the
+    // live item proves the reversal landed. The old flow
+    // decremented immediately and waited on undoingId forever:
+    // a denied consent or failed restore wedged the card on the
+    // trashed item with a latched load error (build-86 report:
+    // 点回退还是不显示图片).
+    var pendingUndo by remember { mutableStateOf<LastAction?>(null) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var offsetY by remember { mutableFloatStateOf(0f) }
 
     val total = snapshot.size
-    val current = snapshot.getOrNull(index)?.let { liveById[it.id] ?: it }
+    // Build-87 (Gemini review): app-trash restore re-scans the
+    // file under a NEW MediaStore id, and a moved scanned file
+    // changes id too — resolving live strictly by snapshot id
+    // then reads "externally deleted" and instantly re-trashes
+    // the card the user just restored. Fall back to same
+    // name+size, non-trashed.
+    fun resolveLive(snap: MediaItem): MediaItem? =
+        liveById[snap.id] ?: items.firstOrNull {
+            it.name == snap.name && it.sizeBytes == snap.sizeBytes && !it.isTrashed
+        }
+    val current = snapshot.getOrNull(index)?.let { resolveLive(it) ?: it }
 
     // Build-40: if the current card was deleted outside organize
     // (e.g. in the viewer opened from the card), count it as
     // processed and move on instead of showing a stale card.
     LaunchedEffect(liveById, index) {
         val snapItem = snapshot.getOrNull(index) ?: return@LaunchedEffect
-        val live = liveById[snapItem.id]
+        val live = resolveLive(snapItem)
         // Cache-dir cards in a stale snapshot (built before the
         // build-85 exclusion): they can never become live again,
         // so skip them silently — pushing a fake TRASH history
-        // entry would poison undo and wedge undoingId forever.
+        // entry would poison undo.
         if (com.cjy.gallery.data.FormatSupport.isExcludedPath(
                 snapItem.filePath ?: snapItem.relativePath
             )
         ) {
-            if (snapItem.id == undoingId) undoingId = null
             index++
             return@LaunchedEffect
         }
-        if (snapItem.id == undoingId) {
-            // Undo in flight: wait for the restore to land
-            // instead of treating the card as externally deleted.
-            if (live != null && !live.isTrashed) undoingId = null
+        if (snapItem.id == pendingUndo?.item?.id) {
+            // Undo in flight for this card: the confirm effect
+            // below owns it; don't mistake the restore gap for a
+            // fresh external deletion.
             return@LaunchedEffect
         }
         if (live == null || live.isTrashed) {
@@ -195,7 +209,53 @@ fun OrganizeMode(
         }
     }
 
+    // Undo confirm: commit (pop history, step back) only when the
+    // live item proves the reversal landed. App-trash restores
+    // re-scan into a NEW MediaStore id, so for TRASH a vanished
+    // row plus a same-name live item also counts as landed.
+    LaunchedEffect(liveById, pendingUndo) {
+        val la = pendingUndo ?: return@LaunchedEffect
+        val live = resolveLive(la.item)
+        // Scanned items carry an absolute parent path while
+        // MediaStore rows carry a relative one; compare after
+        // stripping storage roots (Gemini review).
+        fun normPath(p: String): String = p.trimEnd('/')
+            .removePrefix("/storage/emulated/0/")
+            .removePrefix("/sdcard/")
+        val landed = when (la.action) {
+            OrganizeAction.TRASH -> live != null && !live.isTrashed
+            OrganizeAction.FAVORITE -> live != null && !live.isFavorite
+            OrganizeAction.MOVE -> live != null &&
+                normPath(live.relativePath) == normPath(la.fromPath)
+            OrganizeAction.KEEP -> true
+        }
+        if (landed) {
+            history.remove(la)
+            if (index > 0) index--
+            pendingUndo = null
+        }
+    }
+
+    // Undo timeout: consent denied or restore failed — release
+    // the card, keep the history entry so undo can be retried,
+    // and say so instead of wedging on a broken card. 60s, not
+    // 15 (Gemini review): a system consent dialog the user is
+    // still reading must not expire mid-decision.
+    LaunchedEffect(pendingUndo) {
+        val la = pendingUndo ?: return@LaunchedEffect
+        delay(60_000)
+        if (pendingUndo == la) {
+            pendingUndo = null
+            Toast.makeText(
+                context, "恢复没完成，再点一次撤销重试", Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     fun advance(action: OrganizeAction, toPath: String = "") {
+        // No swiping while an undo is unconfirmed: index/history
+        // commit on landing, a swipe now would desync both.
+        if (pendingUndo != null) return
         val item = current ?: return
         history.add(
             LastAction(item, action, fromPath = item.relativePath, toPath = toPath)
@@ -264,23 +324,34 @@ fun OrganizeMode(
             IconButton(
                 onClick = {
                     val la = lastAction ?: return@IconButton
+                    if (pendingUndo != null) return@IconButton
                     com.cjy.gallery.data.GalleryPrefs.unmarkOrganized(
                         context,
                         com.cjy.gallery.data.GalleryPrefs.organizeKey(
                             la.item.id, la.item.sizeBytes, la.item.dateAddedSec
                         )
                     )
-                    undoingId = la.item.id
-                    onUndo(la)
-                    history.removeAt(history.lastIndex)
-                    if (index > 0) index--
+                    // KEEP has nothing to reverse: commit at once.
+                    // Everything else commits in the confirm
+                    // effect once the live item proves it landed.
+                    if (la.action == OrganizeAction.KEEP) {
+                        history.removeAt(history.lastIndex)
+                        if (index > 0) index--
+                    } else {
+                        pendingUndo = la
+                        onUndo(la)
+                    }
                 },
-                enabled = lastAction != null
+                enabled = lastAction != null && pendingUndo == null
             ) {
                 Icon(
                     Icons.Filled.Undo,
                     contentDescription = "撤销",
-                    tint = if (lastAction != null) Color.White else Color.Gray
+                    tint = if (lastAction != null && pendingUndo == null) {
+                        Color.White
+                    } else {
+                        Color.Gray
+                    }
                 )
             }
         }
@@ -383,7 +454,32 @@ fun OrganizeMode(
                         )
                     }
             ) {
-                if (cur.isVideo) {
+                if (cur.isTrashed) {
+                    // Trashed: the content URI is unreadable, so
+                    // don't even attempt a load — a failed load
+                    // latches the painter in Error and the card
+                    // stays broken after the restore lands
+                    // (build-86 report).
+                    Box(
+                        Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = "已在回收站",
+                                tint = Color.LightGray,
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "已在回收站",
+                                color = Color.LightGray,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                } else if (cur.isVideo) {
                     VideoThumb(cur)
                 } else {
                     // Explicit load states: a bare AsyncImage over
@@ -392,12 +488,18 @@ fun OrganizeMode(
                     // field report) — indistinguishable from a
                     // hang. Show progress while loading and a
                     // broken-image mark on failure, like the grid.
+                    // Keyed by isTrashed too (build-87): a request
+                    // remembered by id alone never re-executes
+                    // after trash→restore, so the Error state
+                    // latched forever.
                     val cardContext = LocalContext.current
                     val painter = coil.compose.rememberAsyncImagePainter(
-                        model = remember(cur.id) {
+                        model = remember(cur.id, cur.isTrashed) {
                             coil.request.ImageRequest.Builder(cardContext)
                                 .data(cur.uri)
                                 .size(1080)
+                                .memoryCacheKey("org-${cur.id}-${cur.isTrashed}")
+                                .diskCacheKey("org-${cur.id}-${cur.isTrashed}")
                                 .build()
                         }
                     )
@@ -447,6 +549,30 @@ fun OrganizeMode(
                     offsetX > 60f -> HintBadge("保留", Color(0xFF2E7D32), Alignment.TopStart)
                     offsetX < -60f -> HintBadge("回收站", Color(0xFFC62828), Alignment.TopEnd)
                     offsetY < -60f -> HintBadge("收藏", Color(0xFFAD1457), Alignment.TopCenter)
+                }
+                // Undo in flight: the card on screen is still the
+                // next one (index steps back only when the
+                // reversal lands), so the restoring state is an
+                // overlay on whatever card is showing — an
+                // id-matched placeholder could never render
+                // (Gemini review).
+                if (pendingUndo != null) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = Color.White)
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "恢复中…",
+                                color = Color.White,
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
                 }
                 // Build-40: explicit "open" affordance (tap target
                 // mirrors tapping anywhere on the card).
@@ -977,9 +1103,16 @@ private fun AlbumPickerDialog(
 @Composable
 fun VideoThumb(item: MediaItem) {
     val context = LocalContext.current
-    var bmp by remember(item.id) { mutableStateOf<Bitmap?>(null) }
-    var loadDone by remember(item.id) { mutableStateOf(false) }
-    LaunchedEffect(item.id) {
+    // Keyed by isTrashed too (build-87): keyed by id alone, a
+    // thumbnail attempted while trashed latched loadDone=true
+    // with bmp=null and never retried after restore.
+    var bmp by remember(item.id, item.isTrashed) { mutableStateOf<Bitmap?>(null) }
+    var loadDone by remember(item.id, item.isTrashed) { mutableStateOf(false) }
+    LaunchedEffect(item.id, item.isTrashed) {
+        if (item.isTrashed) {
+            loadDone = true
+            return@LaunchedEffect
+        }
         bmp = withContext(Dispatchers.IO) {
             try {
                 if (Build.VERSION.SDK_INT >= 29) {

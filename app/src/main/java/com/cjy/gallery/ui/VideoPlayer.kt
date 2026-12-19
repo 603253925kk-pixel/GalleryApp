@@ -585,6 +585,11 @@ fun VideoPlayer(
                 android.widget.Toast.makeText(
                     context, "字幕已生成", android.widget.Toast.LENGTH_SHORT
                 ).show()
+            } else {
+                // Build-87: a finished job with zero cues used to
+                // close silently — the user just saw no subtitles
+                // and no reason. Say why.
+                subtitleError = "没识别到语音：这条视频可能没有说话，或声音太小。可以换个模型再试"
             }
         }
         if (st.error != null && showGenSheet) {

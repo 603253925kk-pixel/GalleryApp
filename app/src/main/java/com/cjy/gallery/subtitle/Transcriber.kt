@@ -280,7 +280,13 @@ object Transcriber {
         val cache = cacheFile(context, cacheKey, model)
         if (cache.exists()) {
             try {
-                return Result.success(SubtitleParser.cuesFromJson(cache.readText()))
+                val cached = SubtitleParser.cuesFromJson(cache.readText())
+                if (cached.isNotEmpty()) return Result.success(cached)
+                // Build-87: an empty cache (written by a run that
+                // recognized nothing) poisoned the video forever —
+                // every regenerate returned the empty success.
+                // Treat it as a miss and regenerate below.
+                cache.delete()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -367,6 +373,14 @@ object Transcriber {
                         val c = merged[i]
                         val newEnd = minOf(c.endMs, minOf(nextStart, durationMs))
                         if (newEnd > c.startMs) clamped.add(c.copy(endMs = newEnd))
+                    }
+                    // Build-87: zero cues is a result the user must
+                    // see, not a silent success — and it must never
+                    // be cached (the empty cache poisoned retries).
+                    if (clamped.isEmpty()) {
+                        return@withContext Result.failure(
+                            Exception("没识别到语音：这条视频可能没有说话，或声音太小。可以换个模型再试")
+                        )
                     }
                     runCatching { writeCacheAtomic(cache, SubtitleParser.cuesToJson(clamped)) }
                     onProgress("完成", 1f)
@@ -613,6 +627,13 @@ object Transcriber {
                 }
                 cues.clear()
                 cues.addAll(clamped)
+                // Build-87: same empty-result guard as the cloud
+                // path — surface it, never cache it.
+                if (cues.isEmpty()) {
+                    return@withContext Result.failure(
+                        Exception("没识别到语音：这条视频可能没有说话，或声音太小。可以换个模型再试")
+                    )
+                }
                 // M9: atomic cache write (tmp + fsync + rename) so a
                 // process death mid-write cannot create a corrupt cache.
                 runCatching { writeCacheAtomic(cache, SubtitleParser.cuesToJson(cues)) }
