@@ -1900,7 +1900,7 @@ fun GalleryApp(intentTick: Int = 0) {
                                         scope.launch {
                                             launchConsent(
                                                 MediaRepository.moveToAlbum(
-                                                    context, albumItems.map { it.uri }, "Pictures/"
+                                                    context, albumItems.map { it.uri }, "Pictures/", recordRecent = false
                                                 )
                                             )
                                         }
@@ -1990,6 +1990,18 @@ fun GalleryApp(intentTick: Int = 0) {
                 if (q.isEmpty()) deduped
                 else deduped.filter { it.first.contains(q, ignoreCase = true) }
             }
+            val doMove: (String) -> Unit = { path ->
+                showMovePicker = false
+                val uris = items
+                    .filter { it.id in selection }
+                    .map { it.uri }
+                selection = emptySet()
+                scope.launch {
+                    launchConsent(
+                        MediaRepository.moveToAlbum(context, uris, path)
+                    )
+                }
+            }
             AlertDialog(
                 onDismissRequest = { showMovePicker = false },
                 title = { Text("移动到相册") },
@@ -2013,6 +2025,11 @@ fun GalleryApp(intentTick: Int = 0) {
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(Modifier.height(8.dp))
+                        if (moveQuery.isEmpty()) {
+                            RecentMoveTargetsRow(moveTargets, "") { path, _ ->
+                                doMove(path)
+                            }
+                        }
                         if (visibleTargets.isEmpty()) {
                             Text(
                                 "没有匹配的相册",
@@ -2024,20 +2041,7 @@ fun GalleryApp(intentTick: Int = 0) {
                             lazyItems(visibleTargets, key = { it.second }) { (name, path) ->
                                 Row(
                                     Modifier.fillMaxWidth()
-                                        .clickable {
-                                            showMovePicker = false
-                                            val uris = items
-                                                .filter { it.id in selection }
-                                                .map { it.uri }
-                                            selection = emptySet()
-                                            scope.launch {
-                                                launchConsent(
-                                                    MediaRepository.moveToAlbum(
-                                                        context, uris, path
-                                                    )
-                                                )
-                                            }
-                                        }
+                                        .clickable { doMove(path) }
                                         .padding(vertical = 6.dp, horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -2078,7 +2082,7 @@ fun GalleryApp(intentTick: Int = 0) {
                                 scope.launch {
                                     launchConsent(
                                         MediaRepository.moveToAlbum(
-                                            context, albumItems.map { it.uri }, "Pictures/"
+                                            context, albumItems.map { it.uri }, "Pictures/", recordRecent = false
                                         )
                                     )
                                 }
@@ -2201,7 +2205,7 @@ fun GalleryApp(intentTick: Int = 0) {
                                 scope.launch {
                                     launchConsent(
                                         MediaRepository.moveToAlbum(
-                                            context, albumItems.map { it.uri }, "Pictures/"
+                                            context, albumItems.map { it.uri }, "Pictures/", recordRecent = false
                                         )
                                     )
                                 }

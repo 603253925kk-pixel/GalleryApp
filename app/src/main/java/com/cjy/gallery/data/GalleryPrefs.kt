@@ -92,6 +92,62 @@ object GalleryPrefs {
         saveCustomAlbums(context, customAlbums(context).filter { it.relativePath != relativePath })
     }
 
+    // ---- Recent move targets: where the last moves landed ----
+    // Slidebox-style quick row in the move picker: albums the user
+    // most recently moved items into, newest first, so repeat moves
+    // to the same album are one tap instead of a list hunt.
+    data class MoveTargetStat(
+        val name: String,
+        val path: String,
+        val count: Int,
+        val lastMs: Long
+    )
+
+    fun moveTargetStats(context: Context): List<MoveTargetStat> {
+        val raw = prefs(context).getString("recent_move_targets", "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map {
+                val o = arr.getJSONObject(it)
+                MoveTargetStat(
+                    o.getString("name"),
+                    o.getString("path"),
+                    o.optInt("count", 1),
+                    o.optLong("last", 0L)
+                )
+            }.sortedByDescending { it.lastMs }
+        }.getOrDefault(emptyList())
+    }
+
+    // Synchronized: moves run on IO threads and this is a
+    // read-modify-write of the stored JSON list.
+    @Synchronized
+    fun recordMoveTarget(context: Context, name: String, path: String) {
+        val key = path.trimEnd('/')
+        if (key.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val all = moveTargetStats(context).toMutableList()
+        val idx = all.indexOfFirst { it.path.trimEnd('/') == key }
+        if (idx >= 0) {
+            val old = all.removeAt(idx)
+            all.add(0, old.copy(name = name, count = old.count + 1, lastMs = now))
+        } else {
+            all.add(0, MoveTargetStat(name, path, 1, now))
+        }
+        val arr = JSONArray()
+        all.take(12).forEach {
+            arr.put(
+                JSONObject().put("name", it.name).put("path", it.path)
+                    .put("count", it.count).put("last", it.lastMs)
+            )
+        }
+        prefs(context).edit().putString("recent_move_targets", arr.toString()).apply()
+    }
+
+    /** Recent move destinations (name to path), newest first. */
+    fun recentMoveTargets(context: Context, limit: Int = 6): List<Pair<String, String>> =
+        moveTargetStats(context).take(limit).map { it.name to it.path }
+
     // ---- Organize progress: items already reviewed in organize mode ----
     // Keyed like thumbnails (id+size+date) so a MediaStore id reuse
     // cannot hide a different photo. Stored in a dedicated prefs

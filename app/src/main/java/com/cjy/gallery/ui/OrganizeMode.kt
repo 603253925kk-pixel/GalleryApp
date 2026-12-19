@@ -39,6 +39,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -78,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.cjy.gallery.data.GalleryPrefs
 import com.cjy.gallery.data.MediaItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -686,6 +689,68 @@ fun OrganizeMode(
 
 
 /**
+ * Slidebox-style quick row for the move picker: albums the user
+ * most recently moved items into, newest first (the newest chip is
+ * highlighted). Detected from actual move history recorded in
+ * GalleryPrefs; only albums that still exist and are not the
+ * item's current album are offered. Renders nothing until the
+ * user has moved something at least once.
+ */
+@Composable
+internal fun RecentMoveTargetsRow(
+    albums: List<Pair<String, String>>,
+    currentPath: String,
+    // Pass a value that changes after each move (e.g. the current
+    // card id) so a long-lived rail re-reads the move history
+    // instead of showing a stale order.
+    refreshKey: Any? = Unit,
+    onPick: (path: String, albumName: String) -> Unit
+) {
+    val context = LocalContext.current
+    val recents = remember(albums, currentPath, refreshKey) {
+        val byPath = albums.distinctBy { it.second.trimEnd('/') }
+            .associateBy { it.second.trimEnd('/') }
+        GalleryPrefs.recentMoveTargets(context, 12)
+            .mapNotNull { (_, path) -> byPath[path.trimEnd('/')] }
+            .filter { it.second.trimEnd('/') != currentPath.trimEnd('/') }
+            .take(6)
+    }
+    if (recents.isEmpty()) return
+    Column {
+        Text(
+            "最近挪到",
+            color = Color.Gray, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+        )
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            recents.forEachIndexed { i, (name, path) ->
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (i == 0) Color(0xFF1565C0) else Color(0xFF2A2A32))
+                        .clickable { onPick(path, name) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Folder,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(name, color = Color.White, fontSize = 13.sp, maxLines = 1)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+/**
  * Inner-screen organize target rail: tap an album to move the current
  * card there, or drag the card onto it. Swipe gestures and the bottom
  * buttons keep working exactly as on the cover screen.
@@ -746,6 +811,11 @@ private fun OrganizeAlbumRail(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
         )
         Spacer(Modifier.height(8.dp))
+        if (query.isEmpty()) {
+            Box(Modifier.padding(horizontal = 10.dp)) {
+                RecentMoveTargetsRow(albumPaths, currentPath, refreshKey = currentId, onPick = onPick)
+            }
+        }
         if (visible.isEmpty()) {
             Text(
                 "没有匹配的相册",
@@ -967,6 +1037,9 @@ private fun AlbumPickerDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(8.dp))
+                if (query.isEmpty()) {
+                    RecentMoveTargetsRow(albums, currentPath, onPick)
+                }
                 if (visible.isEmpty()) {
                     Text(
                         "没有匹配的相册",

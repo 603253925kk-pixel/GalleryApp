@@ -1026,7 +1026,12 @@ object MediaRepository {
      * the consent result for *this* request can trigger the retry, and a
      * cancelled consent clears it instead of firing on the next grant.
      */
-    data class PendingMove(val requestId: Long, val uris: List<Uri>, val path: String)
+    data class PendingMove(
+        val requestId: Long,
+        val uris: List<Uri>,
+        val path: String,
+        val recordRecent: Boolean = true
+    )
 
     @Volatile
     var pendingMove: PendingMove? = null
@@ -1037,12 +1042,16 @@ object MediaRepository {
     suspend fun moveToAlbum(
         context: Context,
         uris: List<Uri>,
-        relativePath: String
+        relativePath: String,
+        // Delete-album fallback moves land in Pictures/ without the
+        // user picking it; those must not pollute the recent row.
+        recordRecent: Boolean = true
     ): PendingIntent? = withContext(Dispatchers.IO) {
         val values = ContentValues().apply {
             put(MediaStore.Files.FileColumns.RELATIVE_PATH, relativePath)
         }
         var needsConsent = false
+        var movedAny = false
         val consentUris = mutableListOf<Uri>()
         uris.forEach { uri ->
             // Scanned items carry file:// uris: ContentResolver.update
@@ -1051,7 +1060,10 @@ object MediaRepository {
             // unindexed files move physically + get scanned in.
             val row = resolveRow(context, uri)
             if (row == null) {
-                if (uri.scheme == "file") moveFilePhysically(context, uri, relativePath)
+                if (uri.scheme == "file") {
+                    moveFilePhysically(context, uri, relativePath)
+                    movedAny = true
+                }
                 return@forEach
             }
             try {
@@ -1059,6 +1071,8 @@ object MediaRepository {
                 if (rows == 0) {
                     needsConsent = true
                     consentUris += row.uri
+                } else {
+                    movedAny = true
                 }
             } catch (e: SecurityException) {
                 needsConsent = true
@@ -1067,10 +1081,18 @@ object MediaRepository {
                 android.util.Log.w("MediaRepository", "move update bad uri", e)
             }
         }
+        // Feed the move picker's "recently moved to" quick row.
+        if (movedAny && recordRecent) {
+            GalleryPrefs.recordMoveTarget(
+                context,
+                relativePath.trimEnd('/').substringAfterLast('/'),
+                relativePath
+            )
+        }
         if (!needsConsent) return@withContext null
         if (Build.VERSION.SDK_INT >= 30) {
             if (consentUris.isEmpty()) return@withContext null
-            pendingMove = PendingMove(moveSeq.incrementAndGet(), consentUris, relativePath)
+            pendingMove = PendingMove(moveSeq.incrementAndGet(), consentUris, relativePath, recordRecent)
             runCatching {
                 MediaStore.createWriteRequest(context.contentResolver, consentUris)
             }.onFailure {
@@ -1152,8 +1174,19 @@ object MediaRepository {
             val values = ContentValues().apply {
                 put(MediaStore.Files.FileColumns.RELATIVE_PATH, staged.path)
             }
+            var movedAny = false
             staged.uris.forEach {
-                runCatching { context.contentResolver.update(it, values, null, null) }
+                val rows = runCatching {
+                    context.contentResolver.update(it, values, null, null)
+                }.getOrDefault(0)
+                if (rows > 0) movedAny = true
+            }
+            if (movedAny && staged.recordRecent) {
+                GalleryPrefs.recordMoveTarget(
+                    context,
+                    staged.path.trimEnd('/').substringAfterLast('/'),
+                    staged.path
+                )
             }
         }
     }

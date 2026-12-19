@@ -32,12 +32,12 @@ enum class AsrModel(
     val cloudEngine: String? = null
 ) {
     CLOUD_LARGE(
-        "cloud-large", "联网转写·服务器高精度", "服务器 large-v3 + 本地翻译",
+        "cloud-large", "联网转写·服务器高精度", "服务器 Cohere 2B + 服务器翻译 · 精度最高",
         emptyList(), "", false, 0L, "",
         isCloud = true, cloudEngine = "whisper-large"
     ),
     CLOUD_TURBO(
-        "cloud-turbo", "联网转写·服务器快速", "服务器 turbo · 快一些",
+        "cloud-turbo", "联网转写·服务器快速", "服务器 SenseVoice · 快一些，精度略低",
         emptyList(), "", false, 0L, "",
         isCloud = true, cloudEngine = "whisper-turbo"
     ),
