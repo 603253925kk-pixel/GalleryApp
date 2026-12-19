@@ -10,7 +10,9 @@ import android.graphics.Typeface
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -480,7 +482,7 @@ private fun strokePath(pointsPx: List<Offset>): Path {
             (pointsPx[i].x + pointsPx[i + 1].x) / 2f,
             (pointsPx[i].y + pointsPx[i + 1].y) / 2f
         )
-        path.quadraticTo(pointsPx[i].x, pointsPx[i].y, mid.x, mid.y)
+        path.quadraticBezierTo(pointsPx[i].x, pointsPx[i].y, mid.x, mid.y)
     }
     path.lineTo(pointsPx.last().x, pointsPx.last().y)
     return path
@@ -714,47 +716,73 @@ fun OverlayLayer(
                     )
                 }
                 .pointerInput(state, transform) {
+                    // Manual transform loop: this BOM's
+                    // detectTransformGestures has no start/end
+                    // callbacks, and the element hit-test + history
+                    // push must happen once per gesture.
                     val displayScale = size.width.toFloat() / transform.outW
                     var targetId: Long? = null
                     var pinchOnly = false
-                    detectTransformGestures(
-                        onGestureStart = { centroid ->
-                            val hit = hitTestElement(state.elements, transform, centroid, displayScale)
-                            targetId = hit?.id ?: state.selectedId
-                            pinchOnly = hit == null
-                            if (targetId != null) {
-                                state.selectedId = targetId
-                                state.pushHistory()
+                    var started = false
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                targetId = null
+                                started = false
+                                continue
                             }
-                        },
-                        onGestureEnd = { targetId = null }
-                    ) { _, pan, zoom, rotation ->
-                        val id = targetId ?: return@detectTransformGestures
-                        // A gesture that started off-element may only pinch
-                        // (zoom/rotate) the selected element, not drag it.
-                        if (pinchOnly && zoom == 1f && rotation == 0f) return@detectTransformGestures
-                        val el = state.elements.firstOrNull { it.id == id } ?: return@detectTransformGestures
-                        val (_, mirror) = transform.axisAt(el.center)
-                        val rotDelta = if (mirror) -rotation else rotation
-                        val centerOut = transform.srcToOutNorm(el.center)
-                        val newCenterOut = Offset(
-                            (centerOut.x + pan.x / size.width).coerceIn(-0.1f, 1.1f),
-                            (centerOut.y + pan.y / size.height).coerceIn(-0.1f, 1.1f)
-                        )
-                        val newCenter = transform.outNormToSrc(newCenterOut)
-                        state.updateElement(id) { e ->
-                            when (e) {
-                                is StickerElement -> e.copy(
-                                    center = newCenter,
-                                    sizeRel = (e.sizeRel * zoom).coerceIn(0.01f, 1.5f),
-                                    rotation = e.rotation + rotDelta
+                            if (!started) {
+                                started = true
+                                val centroid = Offset(
+                                    pressed.map { it.position.x }.average().toFloat(),
+                                    pressed.map { it.position.y }.average().toFloat()
                                 )
-                                is TextElement -> e.copy(
-                                    center = newCenter,
-                                    sizeRel = (e.sizeRel * zoom).coerceIn(0.01f, 1.5f),
-                                    rotation = e.rotation + rotDelta
+                                val hit = hitTestElement(
+                                    state.elements, transform, centroid, displayScale
                                 )
-                                is StrokeElement -> e
+                                targetId = hit?.id ?: state.selectedId
+                                pinchOnly = hit == null
+                                if (targetId != null) {
+                                    state.selectedId = targetId
+                                    state.pushHistory()
+                                }
+                            }
+                            val id = targetId ?: continue
+                            val pan = event.calculatePan()
+                            val zoom = event.calculateZoom()
+                            val rotation = event.calculateRotation()
+                            // A gesture that started off-element may
+                            // only pinch (zoom/rotate) the selected
+                            // element, not drag it.
+                            if (pinchOnly && zoom == 1f && rotation == 0f) continue
+                            val el = state.elements.firstOrNull { it.id == id } ?: continue
+                            val (_, mirror) = transform.axisAt(el.center)
+                            val rotDelta = if (mirror) -rotation else rotation
+                            val centerOut = transform.srcToOutNorm(el.center)
+                            val newCenterOut = Offset(
+                                (centerOut.x + pan.x / size.width).coerceIn(-0.1f, 1.1f),
+                                (centerOut.y + pan.y / size.height).coerceIn(-0.1f, 1.1f)
+                            )
+                            val newCenter = transform.outNormToSrc(newCenterOut)
+                            state.updateElement(id) { e ->
+                                when (e) {
+                                    is StickerElement -> e.copy(
+                                        center = newCenter,
+                                        sizeRel = (e.sizeRel * zoom).coerceIn(0.01f, 1.5f),
+                                        rotation = e.rotation + rotDelta
+                                    )
+                                    is TextElement -> e.copy(
+                                        center = newCenter,
+                                        sizeRel = (e.sizeRel * zoom).coerceIn(0.01f, 1.5f),
+                                        rotation = e.rotation + rotDelta
+                                    )
+                                    is StrokeElement -> e
+                                }
+                            }
+                            event.changes.forEach {
+                                if (it.positionChanged()) it.consume()
                             }
                         }
                     }
