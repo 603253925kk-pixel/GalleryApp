@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -482,7 +483,7 @@ private fun strokePath(pointsPx: List<Offset>): Path {
             (pointsPx[i].x + pointsPx[i + 1].x) / 2f,
             (pointsPx[i].y + pointsPx[i + 1].y) / 2f
         )
-        path.quadraticBezierTo(pointsPx[i].x, pointsPx[i].y, mid.x, mid.y)
+        path.quadTo(pointsPx[i].x, pointsPx[i].y, mid.x, mid.y)
     }
     path.lineTo(pointsPx.last().x, pointsPx.last().y)
     return path
