@@ -54,7 +54,7 @@ object ThumbLoader {
     private val failedKeys = java.util.Collections.synchronizedSet(HashSet<String>())
 
     private fun key(item: MediaItem): String =
-        "${item.id}_${item.sizeBytes}_${item.dateAddedSec}_${item.filePath?.hashCode() ?: 0}"
+        "v2_${item.id}_${item.sizeBytes}_${item.dateAddedSec}_${item.filePath?.hashCode() ?: 0}"
 
     private fun diskFile(context: Context, key: String): File {
         val dir = File(context.cacheDir, "thumbs").apply { mkdirs() }
@@ -141,11 +141,19 @@ object ThumbLoader {
             bounds.outHeight / sample > THUMB_PX * 2
         ) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        if (item.filePath != null) {
+        val raw = if (item.filePath != null) {
             BitmapFactory.decodeFile(item.filePath, opts)
         } else {
             context.contentResolver.openInputStream(item.uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
+            }
+        }
+        raw?.let {
+            val path = item.filePath
+            if (path != null) {
+                MediaOps.applyExifOrientation(path, it)
+            } else {
+                MediaOps.applyExifOrientation(context, item.uri, it)
             }
         }
     }.getOrNull()

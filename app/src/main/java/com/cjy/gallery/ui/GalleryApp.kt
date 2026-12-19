@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -91,12 +92,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -4510,19 +4511,16 @@ internal fun ViewerScreen(
             ) { -it } + fadeOut()
         ) {
             Box(
-                Modifier.fillMaxWidth().background(
-                    androidx.compose.ui.graphics.Brush.verticalGradient(
-                        listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)
-                    )
-                )
+                Modifier.fillMaxWidth()
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    // 24dp fade band below the row so the gradient
-                    // dissolves into the photo instead of ending
-                    // at the row's edge.
-                    .padding(bottom = 24.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(28.dp))
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onClose) {
@@ -4627,47 +4625,53 @@ internal fun ViewerScreen(
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Box(
-                Modifier.fillMaxWidth().background(
-                    androidx.compose.ui.graphics.Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))
-                    )
-                )
+                Modifier.fillMaxWidth()
                     .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(top = 24.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
                     .onGloballyPositioned { bottomChromeHeightPx = it.size.height },
                 contentAlignment = Alignment.BottomCenter
             ) {
                 Column(
-                    Modifier.widthIn(max = 720.dp).fillMaxWidth()
-                        .padding(top = 6.dp, bottom = 8.dp)
+                    Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (items.size > 1) {
-                        Filmstrip(
-                            items = items,
-                            currentIndex = pagerState.currentPage,
-                            onJump = { idx ->
-                                scope.launch { pagerState.animateScrollToPage(idx) }
-                            }
-                        )
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(Color.Black.copy(alpha = 0.38f))
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Filmstrip(
+                                items = items,
+                                currentIndex = pagerState.currentPage,
+                                onJump = { idx ->
+                                    scope.launch { pagerState.animateScrollToPage(idx) }
+                                }
+                            )
+                        }
                     }
                     if (current != null) {
                         Row(
-                            Modifier.fillMaxWidth().height(64.dp)
-                                .padding(horizontal = 8.dp),
+                            Modifier.fillMaxWidth().height(58.dp)
+                                .clip(RoundedCornerShape(29.dp))
+                                .background(Color(0xFF17171C).copy(alpha = 0.88f))
+                                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(29.dp))
+                                .padding(horizontal = 10.dp),
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (current.isTrashed) {
                                 ViewerAction(
                                     Icons.Filled.RestoreFromTrash, "恢复",
-                                    showLabel = showLabels
+                                    showLabel = false
                                 ) { onRestore(current) }
                                 ViewerAction(
-                                    Icons.Filled.Info, "详情", showLabel = showLabels
+                                    Icons.Filled.Info, "详情", showLabel = false
                                 ) { showDetails = true }
                                 ViewerAction(
                                     Icons.Filled.Delete, "彻底删除",
-                                    tint = MaterialTheme.colorScheme.error, showLabel = showLabels
+                                    tint = MaterialTheme.colorScheme.error, showLabel = false
                                 ) { pendingDeleteForever = current }
                             } else {
                                 ViewerAction(
@@ -4675,22 +4679,22 @@ internal fun ViewerScreen(
                                     else Icons.Filled.FavoriteBorder,
                                     label = "收藏",
                                     tint = if (current.isFavorite) StatusColors.FavoritePink else Color.White,
-                                    showLabel = showLabels,
+                                    showLabel = false,
                                     pulseKey = current.isFavorite
                                 ) { onFavorite(current) }
                                 ViewerAction(
-                                    Icons.Filled.Edit, "编辑", showLabel = showLabels
+                                    Icons.Filled.Edit, "编辑", showLabel = false
                                 ) { showEditor = true }
                                 ViewerAction(
-                                    Icons.Filled.DriveFileMove, "移动", showLabel = showLabels
-                                ) { moveMode = "move" }
+                                    Icons.Filled.AutoAwesome, "增强", showLabel = false
+                                ) { showEditor = true }
                                 ViewerAction(
-                                    Icons.Filled.Share, "分享", showLabel = showLabels
+                                    Icons.Filled.Share, "分享", showLabel = false
                                 ) {
                                     shareTarget = current
                                 }
                                 ViewerAction(
-                                    Icons.Filled.Delete, "删除", showLabel = showLabels
+                                    Icons.Filled.Delete, "删除", showLabel = false
                                 ) { deleteWithUndo(current) }
                             }
                         }
@@ -4820,8 +4824,11 @@ internal fun ViewerScreen(
             }
             if (current != null) {
                 Row(
-                    Modifier.fillMaxWidth().height(72.dp)
-                        .padding(horizontal = 8.dp),
+                    Modifier.fillMaxWidth().height(64.dp)
+                        .clip(RoundedCornerShape(29.dp))
+                        .background(Color(0xFF17171C).copy(alpha = 0.88f))
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(29.dp))
+                        .padding(horizontal = 10.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -4839,7 +4846,7 @@ internal fun ViewerScreen(
                             tint = if (current.isFavorite) StatusColors.FavoritePink else Color.White
                         ) { onFavorite(current) }
                         ViewerAction(Icons.Filled.Edit, "编辑") { showEditor = true }
-                        ViewerAction(Icons.Filled.DriveFileMove, "移动") { moveMode = "move" }
+                        ViewerAction(Icons.Filled.AutoAwesome, "增强") { showEditor = true }
                         ViewerAction(Icons.Filled.Share, "分享") { shareTarget = current }
                         ViewerAction(Icons.Filled.Delete, "删除") { deleteWithUndo(current) }
                     }
@@ -5062,6 +5069,7 @@ private fun Filmstrip(
     LazyRow(
         state = listState,
         modifier = Modifier.fillMaxWidth().height(heightDp),
+        contentPadding = PaddingValues(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -5080,7 +5088,16 @@ private fun Filmstrip(
             Box(
                 Modifier.size(size.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color.DarkGray)
+                    .background(Color(0xFF1B1B21))
+                    .border(
+                        width = if (selected) 2.dp else 1.dp,
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            Color.White.copy(alpha = 0.08f)
+                        },
+                        shape = RoundedCornerShape(8.dp)
+                    )
                     .clickable { onJump(idx) }
             ) {
                 bmp?.let {

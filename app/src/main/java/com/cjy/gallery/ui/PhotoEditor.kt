@@ -7,6 +7,8 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.widget.Toast
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,28 +20,53 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixOff
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Contrast
+import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.Flip
+import androidx.compose.material.icons.filled.Highlight
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PhotoFilter
 import androidx.compose.material.icons.filled.Redo
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.RotateRight
+import androidx.compose.material.icons.filled.Straighten
+import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,15 +88,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.cjy.gallery.data.MediaItem
 import com.cjy.gallery.data.MediaOps
 import kotlinx.coroutines.Dispatchers
@@ -220,6 +249,20 @@ fun PhotoEditor(
     val transform = remember(source, rotation, flipH, straighten) {
         source?.let { EditorTransform(it.width, it.height, rotation, flipH, straighten) }
     }
+    val filterThumbs = remember(source) {
+        val src = source ?: return@remember emptyList<Bitmap>()
+        val maxDim = 144f
+        val scale = minOf(1f, maxDim / maxOf(src.width, src.height).toFloat())
+        val thumb = Bitmap.createScaledBitmap(
+            src,
+            (src.width * scale).roundToInt().coerceAtLeast(1),
+            (src.height * scale).roundToInt().coerceAtLeast(1),
+            true
+        )
+        FILTERS.map { preset ->
+            applyMatrix(thumb, preset.matrix?.let { ColorMatrix(it) } ?: ColorMatrix())
+        }
+    }
 
     fun currentMatrix(): ColorMatrix {
         var m = ColorMatrix()
@@ -285,60 +328,28 @@ fun PhotoEditor(
         overlays.resetAll()
     }
 
-    Column(Modifier.fillMaxSize().background(Color.Black)) {
-        Row(
-            Modifier.fillMaxWidth().padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(Icons.Filled.Close, contentDescription = "取消", tint = Color.White)
-            }
-            Text("编辑", color = Color.White, fontSize = 17.sp, modifier = Modifier.weight(1f))
-            // Read historyVersion so undo/redo enablement recomposes.
-            val canUndo = overlays.historyVersion.let { overlays.canUndo }
-            val canRedo = overlays.historyVersion.let { overlays.canRedo }
-            IconButton(onClick = { overlays.undo() }, enabled = canUndo) {
-                Icon(
-                    Icons.Filled.Undo, contentDescription = "撤销",
-                    tint = if (canUndo) Color.White else Color.Gray
-                )
-            }
-            IconButton(onClick = { overlays.redo() }, enabled = canRedo) {
-                Icon(
-                    Icons.Filled.Redo, contentDescription = "重做",
-                    tint = if (canRedo) Color.White else Color.Gray
-                )
-            }
-            IconButton(onClick = { showResetConfirm = true }) {
-                Icon(Icons.Filled.RestartAlt, contentDescription = "恢复", tint = Color.White)
-            }
-            TextButton(
-                enabled = source != null && !saving,
-                onClick = {
-                    saving = true
-                    scope.launch {
-                        val out = withContext(Dispatchers.Default) { renderFinal() }
-                        val uri = out?.let { MediaOps.saveBitmapCopy(context, it, item.name) }
-                        saving = false
-                        if (uri != null) {
-                            Toast.makeText(context, "已保存为副本", Toast.LENGTH_SHORT).show()
-                            onSaved()
-                            onClose()
-                        } else {
-                            Toast.makeText(context, "保存失败", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-            ) {
-                Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text(" 保存副本", color = MaterialTheme.colorScheme.primary)
-            }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        val bottomReserve = when (tool) {
+            EditorTool.CROP -> 244.dp
+            EditorTool.STICKER -> 340.dp
+            EditorTool.TEXT -> 308.dp
+            EditorTool.DRAW -> 272.dp
+            EditorTool.ADJUST -> 248.dp
+            EditorTool.FILTER -> 192.dp
+            EditorTool.ENHANCE -> 160.dp
         }
 
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+        // Immersive stage: the picture owns the full screen behind the
+        // floating bars. A tool-dependent bottom reserve keeps crop
+        // handles and overlay elements clear of the control panel.
+        Box(
+            Modifier.fillMaxSize()
+                .padding(top = 88.dp, bottom = bottomReserve),
+            contentAlignment = Alignment.Center
+        ) {
             val src = source
             if (src == null) {
-                Text("加载中…", color = Color.Gray)
+                Text("加载中…", color = Color.White.copy(alpha = 0.72f))
             } else {
                 val preview = remember(
                     src, filterIdx, brightness, contrast, saturation,
@@ -350,9 +361,6 @@ fun PhotoEditor(
                     )
                 }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    // Fitted image rect: overlays and the crop frame map onto
-                    // this rect (not the whole box), so coordinates line up
-                    // with the picture under letterboxing.
                     val imgAspect = preview.width.toFloat() / preview.height
                     val boxAspect = maxWidth / maxHeight
                     val dispW = if (imgAspect > boxAspect) maxWidth else maxHeight * imgAspect
@@ -395,302 +403,498 @@ fun PhotoEditor(
             }
         }
 
-        // Tool panels
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-            when (tool) {
-                EditorTool.ENHANCE -> {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        FilterChip(
-                            selected = enhanced,
-                            onClick = { enhanced = !enhanced },
-                            label = { Text("✨ 一键增强") }
-                        )
-                        FilterChip(
-                            selected = false,
-                            onClick = { rotation = (rotation + 90f) % 360f },
-                            label = { Text("旋转 90°") }
-                        )
-                        FilterChip(
-                            selected = flipH,
-                            onClick = { flipH = !flipH },
-                            label = { Text("水平翻转") }
-                        )
-                    }
-                }
-                EditorTool.FILTER -> {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(FILTERS.indices.toList()) { idx ->
-                            FilterChip(
-                                selected = filterIdx == idx,
-                                onClick = { filterIdx = idx },
-                                label = { Text(FILTERS[idx].name) }
-                            )
+        // Floating top bar.
+        Row(
+            Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color.Black.copy(alpha = 0.56f))
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Filled.Close, contentDescription = "取消", tint = Color.White)
+            }
+            Text(
+                "编辑", color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f)
+            )
+            val canUndo = overlays.historyVersion.let { overlays.canUndo }
+            val canRedo = overlays.historyVersion.let { overlays.canRedo }
+            IconButton(onClick = { overlays.undo() }, enabled = canUndo) {
+                Icon(
+                    Icons.Filled.Undo, contentDescription = "撤销",
+                    tint = if (canUndo) Color.White else Color.White.copy(alpha = 0.32f)
+                )
+            }
+            IconButton(onClick = { overlays.redo() }, enabled = canRedo) {
+                Icon(
+                    Icons.Filled.Redo, contentDescription = "重做",
+                    tint = if (canRedo) Color.White else Color.White.copy(alpha = 0.32f)
+                )
+            }
+            IconButton(onClick = { showResetConfirm = true }) {
+                Icon(Icons.Filled.RestartAlt, contentDescription = "恢复", tint = Color.White)
+            }
+            TextButton(
+                enabled = source != null && !saving,
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        val out = withContext(Dispatchers.Default) { renderFinal() }
+                        val uri = out?.let { MediaOps.saveBitmapCopy(context, it, item.name) }
+                        saving = false
+                        if (uri != null) {
+                            Toast.makeText(context, "已保存为副本", Toast.LENGTH_SHORT).show()
+                            onSaved()
+                            onClose()
+                        } else {
+                            Toast.makeText(context, "保存失败", Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
-                EditorTool.ADJUST -> {
-                    AdjustSlider("亮度", brightness, -80f..80f) { brightness = it }
-                    AdjustSlider("对比度", contrast, 0.5f..1.8f) { contrast = it }
-                    AdjustSlider("饱和度", saturation, 0f..2f) { saturation = it }
-                }
-                EditorTool.CROP -> {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(
-                            listOf<Pair<String, Float?>>(
-                                "自由" to null, "1:1" to 1f, "4:3" to 4f / 3f,
-                                "3:4" to 3f / 4f, "16:9" to 16f / 9f, "9:16" to 9f / 16f
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(" 保存副本", color = MaterialTheme.colorScheme.primary)
+            }
+        }
+
+        // Bottom controls: contextual panel over a compact icon toolbar.
+        Column(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Crossfade(targetState = tool, label = "editorPanel") { currentTool ->
+                Column(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    when (currentTool) {
+                        EditorTool.ENHANCE -> {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = { enhanced = !enhanced },
+                                    modifier = Modifier.weight(1f).height(46.dp),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (enhanced) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        },
+                                        contentColor = if (enhanced) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        }
+                                    )
+                                ) {
+                                    Icon(Icons.Filled.AutoAwesome, contentDescription = null)
+                                    Text("  一键增强")
+                                }
+                                EditorIconAction(Icons.Filled.RotateRight, "旋转 90°") {
+                                    rotation = (rotation + 90f) % 360f
+                                }
+                                EditorIconAction(Icons.Filled.Flip, "水平翻转", selected = flipH) {
+                                    flipH = !flipH
+                                }
+                            }
+                        }
+                        EditorTool.FILTER -> {
+                            if (filterThumbs.isEmpty()) {
+                                Text("加载中…", color = Color.White.copy(alpha = 0.72f))
+                            } else {
+                                val thumbs = filterThumbs
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    items(FILTERS.indices.toList()) { idx ->
+                                        val selected = filterIdx == idx
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier.clickable { filterIdx = idx }
+                                        ) {
+                                            Image(
+                                                bitmap = thumbs[idx].asImageBitmap(),
+                                                contentDescription = FILTERS[idx].name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.size(64.dp)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .border(
+                                                        width = if (selected) 2.dp else 1.dp,
+                                                        color = if (selected) {
+                                                            MaterialTheme.colorScheme.primary
+                                                        } else {
+                                                            Color.White.copy(alpha = 0.16f)
+                                                        },
+                                                        shape = RoundedCornerShape(14.dp)
+                                                    )
+                                            )
+                                            Text(
+                                                FILTERS[idx].name,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    Color.White.copy(alpha = 0.82f)
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                modifier = Modifier.padding(top = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        EditorTool.ADJUST -> {
+                            AdjustSlider(
+                                Icons.Filled.LightMode, "亮度", brightness, -80f..80f,
+                                "${brightness.roundToInt()}"
+                            ) { brightness = it }
+                            AdjustSlider(
+                                Icons.Filled.Contrast, "对比度", contrast, 0.5f..1.8f,
+                                "${(contrast * 100).roundToInt()}%"
+                            ) { contrast = it }
+                            AdjustSlider(
+                                Icons.Filled.Palette, "饱和度", saturation, 0f..2f,
+                                "${(saturation * 100).roundToInt()}%"
+                            ) { saturation = it }
+                        }
+                        EditorTool.CROP -> {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                LazyRow(
+                                    Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(
+                                        listOf<Pair<String, Float?>>(
+                                            "自由" to null, "1:1" to 1f, "3:4" to 3f / 4f,
+                                            "4:3" to 4f / 3f, "9:16" to 9f / 16f, "16:9" to 16f / 9f
+                                        )
+                                    ) { (label, ratio) ->
+                                        EditorPillButton(label, selected = cropRatio == ratio) {
+                                            cropRatio = ratio
+                                            if (ratio != null) {
+                                                val w = 0.8f
+                                                val h = (w / ratio).coerceAtMost(0.8f)
+                                                val ww = h * ratio
+                                                cropRect = Rect(
+                                                    (1f - ww) / 2f, (1f - h) / 2f,
+                                                    (1f + ww) / 2f, (1f + h) / 2f
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                EditorIconAction(Icons.Filled.RotateRight, "旋转 90°") {
+                                    rotation = (rotation + 90f) % 360f
+                                }
+                                EditorIconAction(Icons.Filled.Flip, "水平翻转", selected = flipH) {
+                                    flipH = !flipH
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Filled.Straighten, contentDescription = "拉直",
+                                    tint = Color.White.copy(alpha = 0.86f),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    "拉直 ${"%.1f".format(straighten)}°",
+                                    color = Color.White, style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(start = 6.dp, end = 8.dp)
+                                )
+                                Slider(
+                                    value = straighten,
+                                    onValueChange = { straighten = if (abs(it) < 0.3f) 0f else it },
+                                    valueRange = -15f..15f,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Text(
+                                "拖动边框或四角调整裁剪范围",
+                                color = Color.White.copy(alpha = 0.62f),
+                                style = MaterialTheme.typography.labelMedium
                             )
-                        ) { (label, ratio) ->
-                            FilterChip(
-                                selected = cropRatio == ratio,
-                                onClick = {
-                                    cropRatio = ratio
-                                    if (ratio != null) {
-                                        val w = 0.8f
-                                        val h = (w / ratio).coerceAtMost(0.8f)
-                                        val ww = h * ratio
-                                        cropRect = Rect(
-                                            (1f - ww) / 2f, (1f - h) / 2f,
-                                            (1f + ww) / 2f, (1f + h) / 2f
+                        }
+                        EditorTool.DRAW -> {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                EditorSegmentButton(
+                                    Icons.Filled.Create, "画笔",
+                                    selected = overlays.penKind == PenKind.PEN,
+                                    modifier = Modifier.weight(1f)
+                                ) { overlays.penKind = PenKind.PEN }
+                                EditorSegmentButton(
+                                    Icons.Filled.Highlight, "马克笔",
+                                    selected = overlays.penKind == PenKind.MARKER,
+                                    modifier = Modifier.weight(1f)
+                                ) { overlays.penKind = PenKind.MARKER }
+                                EditorSegmentButton(
+                                    Icons.Filled.AutoFixOff, "橡皮",
+                                    selected = overlays.penKind == PenKind.ERASER,
+                                    modifier = Modifier.weight(1f)
+                                ) { overlays.penKind = PenKind.ERASER }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            ColorRow(selected = overlays.penColor) { overlays.penColor = it }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "粗细", color = Color.White,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(end = 8.dp)
+                                )
+                                Slider(
+                                    value = overlays.penWidthRel,
+                                    onValueChange = { overlays.penWidthRel = it },
+                                    valueRange = 0.002f..0.03f,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "${(overlays.penWidthRel * 1000).roundToInt()}",
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                            Text(
+                                "在图片上拖动绘制，橡皮擦过整条笔画",
+                                color = Color.White.copy(alpha = 0.62f),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        EditorTool.STICKER -> {
+                            val selectedSticker = overlays.selected as? StickerElement
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("形状", "日期", "地点", "表情").forEachIndexed { idx, label ->
+                                    EditorPillButton(label, selected = stickerCategory == idx) {
+                                        stickerCategory = idx
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            when (stickerCategory) {
+                                0 -> LazyVerticalGrid(
+                                    columns = GridCells.Fixed(6),
+                                    modifier = Modifier.fillMaxWidth().height(96.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(SHAPE_STICKERS) { kind ->
+                                        StickerChoice(kind, overlays.stickerColor, null) {
+                                            overlays.addSticker(kind, viewCenterSrc(), null)
+                                        }
+                                    }
+                                }
+                                1 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    StickerChoice(StickerKind.DATE, overlays.stickerColor, dateStickerPayload()) {
+                                        overlays.addSticker(StickerKind.DATE, viewCenterSrc(), dateStickerPayload())
+                                    }
+                                }
+                                2 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    StickerChoice(StickerKind.LOCATION, overlays.stickerColor, LOCATION_STICKER_DEFAULT) {
+                                        overlays.addSticker(
+                                            StickerKind.LOCATION, viewCenterSrc(), LOCATION_STICKER_DEFAULT
                                         )
                                     }
-                                },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "拉直 ${"%.1f".format(straighten)}°",
-                            color = Color.White, fontSize = 13.sp,
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
-                        Slider(
-                            value = straighten,
-                            onValueChange = { straighten = if (abs(it) < 0.3f) 0f else it },
-                            valueRange = -15f..15f,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Text("拖动边框调整裁剪范围", color = Color.Gray, fontSize = 12.sp)
-                }
-                EditorTool.DRAW -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = overlays.penKind == PenKind.PEN,
-                            onClick = { overlays.penKind = PenKind.PEN },
-                            label = { Text("画笔") }
-                        )
-                        FilterChip(
-                            selected = overlays.penKind == PenKind.MARKER,
-                            onClick = { overlays.penKind = PenKind.MARKER },
-                            label = { Text("马克笔") }
-                        )
-                        FilterChip(
-                            selected = overlays.penKind == PenKind.ERASER,
-                            onClick = { overlays.penKind = PenKind.ERASER },
-                            label = { Text("橡皮") }
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    ColorRow(selected = overlays.penColor) { overlays.penColor = it }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("粗细", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
-                        Slider(
-                            value = overlays.penWidthRel,
-                            onValueChange = { overlays.penWidthRel = it },
-                            valueRange = 0.002f..0.03f,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Text("在图片上拖动绘制，橡皮擦过整条笔画", color = Color.Gray, fontSize = 12.sp)
-                }
-                EditorTool.STICKER -> {
-                    val selectedSticker = overlays.selected as? StickerElement
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("形状", "日期", "地点", "表情").forEachIndexed { idx, label ->
-                            FilterChip(
-                                selected = stickerCategory == idx,
-                                onClick = { stickerCategory = idx },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        when (stickerCategory) {
-                            0 -> items(SHAPE_STICKERS) { kind ->
-                                StickerChoice(kind, overlays.stickerColor, null) {
-                                    overlays.addSticker(kind, viewCenterSrc(), null)
+                                }
+                                else -> LazyVerticalGrid(
+                                    columns = GridCells.Fixed(6),
+                                    modifier = Modifier.fillMaxWidth().height(96.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(EMOJI_STICKERS) { emoji ->
+                                        StickerChoice(StickerKind.EMOJI, overlays.stickerColor, emoji) {
+                                            overlays.addSticker(StickerKind.EMOJI, viewCenterSrc(), emoji)
+                                        }
+                                    }
                                 }
                             }
-                            1 -> item {
-                                StickerChoice(StickerKind.DATE, overlays.stickerColor, dateStickerPayload()) {
-                                    overlays.addSticker(StickerKind.DATE, viewCenterSrc(), dateStickerPayload())
+                            Spacer(Modifier.height(10.dp))
+                            ColorRow(selected = overlays.stickerColor) { c ->
+                                overlays.stickerColor = c
+                                selectedSticker?.let { sel ->
+                                    if (sel.kind != StickerKind.EMOJI) {
+                                        overlays.commitUpdate(sel.id) { (it as StickerElement).copy(color = c) }
+                                    }
                                 }
                             }
-                            2 -> item {
-                                StickerChoice(StickerKind.LOCATION, overlays.stickerColor, LOCATION_STICKER_DEFAULT) {
-                                    overlays.addSticker(
-                                        StickerKind.LOCATION, viewCenterSrc(), LOCATION_STICKER_DEFAULT
+                            if (selectedSticker != null) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "大小", color = Color.White,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(end = 8.dp)
+                                    )
+                                    Slider(
+                                        value = selectedSticker.sizeRel,
+                                        onValueChange = { v ->
+                                            if (!sliderActive) {
+                                                overlays.beginGesture()
+                                                sliderActive = true
+                                            }
+                                            overlays.updateElement(selectedSticker.id) {
+                                                (it as StickerElement).copy(sizeRel = v)
+                                            }
+                                        },
+                                        onValueChangeFinished = {
+                                            overlays.endGesture()
+                                            sliderActive = false
+                                        },
+                                        valueRange = 0.02f..0.6f,
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
-                            }
-                            else -> items(EMOJI_STICKERS) { emoji ->
-                                StickerChoice(StickerKind.EMOJI, overlays.stickerColor, emoji) {
-                                    overlays.addSticker(StickerKind.EMOJI, viewCenterSrc(), emoji)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (selectedSticker.kind == StickerKind.LOCATION) {
+                                        EditorPillButton("改字", icon = Icons.Filled.Edit) {
+                                            openTextDialog(
+                                                TextEditTarget.EditSticker(selectedSticker.id),
+                                                selectedSticker.textPayload ?: ""
+                                            )
+                                        }
+                                    }
+                                    EditorPillButton("删除", icon = Icons.Filled.Delete) {
+                                        overlays.deleteSelected()
+                                    }
                                 }
                             }
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    ColorRow(selected = overlays.stickerColor) { c ->
-                        overlays.stickerColor = c
-                        selectedSticker?.let { sel ->
-                            if (sel.kind != StickerKind.EMOJI) {
-                                overlays.commitUpdate(sel.id) { (it as StickerElement).copy(color = c) }
-                            }
-                        }
-                    }
-                    if (selectedSticker != null) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("大小", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
-                            Slider(
-                                value = selectedSticker.sizeRel,
-                                onValueChange = { v ->
-                                    if (!sliderActive) {
-                                        overlays.beginGesture()
-                                        sliderActive = true
-                                    }
-                                    overlays.updateElement(selectedSticker.id) {
-                                        (it as StickerElement).copy(sizeRel = v)
-                                    }
-                                },
-                                onValueChangeFinished = {
-                                    overlays.endGesture()
-                                    sliderActive = false
-                                },
-                                valueRange = 0.02f..0.6f,
-                                modifier = Modifier.weight(1f)
+                            Text(
+                                "点选贴纸后拖动移动，双指缩放旋转",
+                                color = Color.White.copy(alpha = 0.62f),
+                                style = MaterialTheme.typography.labelMedium
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (selectedSticker.kind == StickerKind.LOCATION) {
-                                TextButton(onClick = {
-                                    openTextDialog(
-                                        TextEditTarget.EditSticker(selectedSticker.id),
-                                        selectedSticker.textPayload ?: ""
-                                    )
-                                }) {
-                                    Icon(Icons.Filled.Edit, contentDescription = null, tint = Color.White)
-                                    Text(" 编辑文字", color = Color.White)
+                        EditorTool.TEXT -> {
+                            val selectedText = overlays.selected as? TextElement
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                EditorPillButton("添加文本", icon = Icons.Filled.Add) {
+                                    openTextDialog(TextEditTarget.NewText, "")
+                                }
+                                listOf(
+                                    TextStyleKind.FILL to "填充",
+                                    TextStyleKind.OUTLINE to "描边",
+                                    TextStyleKind.SHADOW to "阴影"
+                                ).forEach { (style, label) ->
+                                    EditorPillButton(
+                                        label,
+                                        selected = (selectedText?.style ?: overlays.textStyle) == style
+                                    ) {
+                                        overlays.textStyle = style
+                                        selectedText?.let { sel ->
+                                            overlays.commitUpdate(sel.id) { (it as TextElement).copy(style = style) }
+                                        }
+                                    }
                                 }
                             }
-                            TextButton(onClick = { overlays.deleteSelected() }) {
-                                Icon(Icons.Filled.Delete, contentDescription = null, tint = Color.White)
-                                Text(" 删除", color = Color.White)
+                            Spacer(Modifier.height(10.dp))
+                            ColorRow(selected = selectedText?.color ?: overlays.textColor) { c ->
+                                overlays.textColor = c
+                                selectedText?.let { sel ->
+                                    overlays.commitUpdate(sel.id) { (it as TextElement).copy(color = c) }
+                                }
                             }
-                        }
-                    }
-                    Text("点选贴纸后拖动移动，双指缩放旋转", color = Color.Gray, fontSize = 12.sp)
-                }
-                EditorTool.TEXT -> {
-                    val selectedText = overlays.selected as? TextElement
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { openTextDialog(TextEditTarget.NewText, "") }) {
-                            Icon(Icons.Filled.Add, contentDescription = null, tint = Color.White)
-                            Text(" 添加文本", color = Color.White)
-                        }
-                        listOf(
-                            TextStyleKind.FILL to "填充",
-                            TextStyleKind.OUTLINE to "描边",
-                            TextStyleKind.SHADOW to "阴影"
-                        ).forEach { (style, label) ->
-                            FilterChip(
-                                selected = (selectedText?.style ?: overlays.textStyle) == style,
-                                onClick = {
-                                    overlays.textStyle = style
-                                    selectedText?.let { sel ->
-                                        overlays.commitUpdate(sel.id) { (it as TextElement).copy(style = style) }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Filled.TextFields, contentDescription = "字号",
+                                    tint = Color.White.copy(alpha = 0.86f),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    "字号", color = Color.White,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(start = 6.dp, end = 8.dp)
+                                )
+                                Slider(
+                                    value = selectedText?.sizeRel ?: overlays.textSizeRel,
+                                    onValueChange = { v ->
+                                        if (selectedText != null) {
+                                            if (!sliderActive) {
+                                                overlays.beginGesture()
+                                                sliderActive = true
+                                            }
+                                            overlays.updateElement(selectedText.id) {
+                                                (it as TextElement).copy(sizeRel = v)
+                                            }
+                                        } else {
+                                            overlays.textSizeRel = v
+                                        }
+                                    },
+                                    onValueChangeFinished = {
+                                        overlays.endGesture()
+                                        sliderActive = false
+                                    },
+                                    valueRange = 0.02f..0.25f,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "${((selectedText?.sizeRel ?: overlays.textSizeRel) * 100).roundToInt()}%",
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                            if (selectedText != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    EditorPillButton("编辑", icon = Icons.Filled.Edit) {
+                                        openTextDialog(TextEditTarget.EditText(selectedText.id), selectedText.text)
                                     }
-                                },
-                                label = { Text(label) }
+                                    EditorPillButton("删除", icon = Icons.Filled.Delete) {
+                                        overlays.deleteSelected()
+                                    }
+                                }
+                            }
+                            Text(
+                                "点选文本后拖动移动，双指缩放旋转，再点一次重新编辑",
+                                color = Color.White.copy(alpha = 0.62f),
+                                style = MaterialTheme.typography.labelMedium
                             )
                         }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    ColorRow(selected = selectedText?.color ?: overlays.textColor) { c ->
-                        overlays.textColor = c
-                        selectedText?.let { sel ->
-                            overlays.commitUpdate(sel.id) { (it as TextElement).copy(color = c) }
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("字号", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
-                        Slider(
-                            value = selectedText?.sizeRel ?: overlays.textSizeRel,
-                            onValueChange = { v ->
-                                if (selectedText != null) {
-                                    if (!sliderActive) {
-                                        overlays.beginGesture()
-                                        sliderActive = true
-                                    }
-                                    overlays.updateElement(selectedText.id) {
-                                        (it as TextElement).copy(sizeRel = v)
-                                    }
-                                } else {
-                                    overlays.textSizeRel = v
-                                }
-                            },
-                            onValueChangeFinished = {
-                                overlays.endGesture()
-                                sliderActive = false
-                            },
-                            valueRange = 0.02f..0.25f,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    if (selectedText != null) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = {
-                                openTextDialog(TextEditTarget.EditText(selectedText.id), selectedText.text)
-                            }) {
-                                Icon(Icons.Filled.Edit, contentDescription = null, tint = Color.White)
-                                Text(" 编辑", color = Color.White)
-                            }
-                            TextButton(onClick = { overlays.deleteSelected() }) {
-                                Icon(Icons.Filled.Delete, contentDescription = null, tint = Color.White)
-                                Text(" 删除", color = Color.White)
-                            }
-                        }
-                    }
-                    Text("点选文本后拖动移动，双指缩放旋转，再点一次重新编辑", color = Color.Gray, fontSize = 12.sp)
                 }
             }
-            Spacer(Modifier.height(8.dp))
+
+            val toolState = rememberLazyListState()
+            LaunchedEffect(tool) { toolState.animateScrollToItem(tool.ordinal) }
             LazyRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                state = toolState,
+                modifier = Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color.Black.copy(alpha = 0.82f))
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 items(
                     listOf(
-                        EditorTool.ENHANCE to "增强",
-                        EditorTool.FILTER to "滤镜",
-                        EditorTool.ADJUST to "调整",
-                        EditorTool.CROP to "裁剪",
-                        EditorTool.DRAW to "绘图",
-                        EditorTool.STICKER to "贴纸",
-                        EditorTool.TEXT to "文本"
+                        Triple(EditorTool.ENHANCE, "增强", Icons.Filled.AutoAwesome),
+                        Triple(EditorTool.FILTER, "滤镜", Icons.Filled.PhotoFilter),
+                        Triple(EditorTool.ADJUST, "调整", Icons.Filled.Tune),
+                        Triple(EditorTool.CROP, "裁剪", Icons.Filled.Crop),
+                        Triple(EditorTool.DRAW, "绘图", Icons.Filled.Brush),
+                        Triple(EditorTool.STICKER, "贴纸", Icons.Filled.EmojiEmotions),
+                        Triple(EditorTool.TEXT, "文本", Icons.Filled.TextFields)
                     )
-                ) { (t, label) ->
-                    FilterChip(
-                        selected = tool == t,
-                        onClick = { tool = t },
-                        label = { Text(label) }
-                    )
+                ) { (t, label, icon) ->
+                    EditorToolButton(icon, label, selected = tool == t) { tool = t }
                 }
             }
         }
@@ -766,17 +970,178 @@ fun PhotoEditor(
 }
 
 @Composable
+private fun EditorToolButton(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.width(58.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                if (selected) MaterialTheme.colorScheme.primary else Color.Transparent
+            )
+            .clickable { onClick() }
+            .padding(vertical = 6.dp)
+    ) {
+        Icon(
+            icon, contentDescription = label,
+            tint = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                Color.White.copy(alpha = 0.78f)
+            },
+            modifier = Modifier.size(22.dp)
+        )
+        Text(
+            label,
+            color = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                Color.White.copy(alpha = 0.78f)
+            },
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun EditorPillButton(
+    label: String,
+    selected: Boolean = false,
+    icon: ImageVector? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.clip(RoundedCornerShape(50))
+            .background(
+                if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f)
+            )
+            .border(
+                1.dp,
+                if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f),
+                RoundedCornerShape(50)
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        if (icon != null) {
+            Icon(
+                icon, contentDescription = null,
+                tint = if (selected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    Color.White.copy(alpha = 0.9f)
+                },
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(
+            label,
+            color = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                Color.White.copy(alpha = 0.9f)
+            },
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun EditorSegmentButton(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = modifier.clip(RoundedCornerShape(14.dp))
+            .background(
+                if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f)
+            )
+            .border(
+                1.dp,
+                if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f),
+                RoundedCornerShape(14.dp)
+            )
+            .clickable { onClick() }
+            .padding(vertical = 9.dp)
+    ) {
+        Icon(
+            icon, contentDescription = null,
+            tint = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                Color.White.copy(alpha = 0.9f)
+            },
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            label,
+            color = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                Color.White.copy(alpha = 0.9f)
+            },
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun EditorIconAction(
+    icon: ImageVector,
+    description: String,
+    selected: Boolean = false,
+    onClick: () -> Unit
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.size(46.dp)
+            .clip(CircleShape)
+            .background(
+                if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f)
+            )
+    ) {
+        Icon(
+            icon, contentDescription = description,
+            tint = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                Color.White.copy(alpha = 0.92f)
+            }
+        )
+    }
+}
+
+@Composable
 private fun ColorRow(selected: Color, onPick: (Color) -> Unit) {
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         items(EDITOR_PALETTE) { c ->
+            val isSelected = c == selected
             Box(
                 Modifier
-                    .size(30.dp)
+                    .size(if (isSelected) 36.dp else 28.dp)
                     .clip(CircleShape)
                     .background(c)
                     .border(
-                        width = if (c == selected) 2.dp else 1.dp,
-                        color = if (c == selected) MaterialTheme.colorScheme.primary else Color.Gray,
+                        width = if (isSelected) 2.dp else 1.dp,
+                        color = if (isSelected) Color.White else Color.White.copy(alpha = 0.24f),
                         shape = CircleShape
                     )
                     .clickable { onPick(c) }
@@ -794,26 +1159,44 @@ private fun StickerChoice(
 ) {
     Box(
         Modifier
-            .size(52.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color.DarkGray)
+            .size(54.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.08f))
+            .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(14.dp))
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        StickerPreview(kind, color, payload, Modifier.fillMaxSize().padding(5.dp))
+        StickerPreview(kind, color, payload, Modifier.fillMaxSize().padding(6.dp))
     }
 }
 
 @Composable
 private fun AdjustSlider(
+    icon: ImageVector,
     label: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    valueText: String,
     onChange: (Float) -> Unit
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(end = 8.dp))
+        Icon(
+            icon, contentDescription = label,
+            tint = Color.White.copy(alpha = 0.86f),
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            label, color = Color.White,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(start = 6.dp, end = 8.dp)
+        )
         Slider(value = value, onValueChange = onChange, valueRange = range, modifier = Modifier.weight(1f))
+        Text(
+            valueText,
+            color = Color.White.copy(alpha = 0.72f),
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.width(44.dp)
+        )
     }
 }
 
@@ -823,23 +1206,103 @@ private fun CropOverlay(rect: Rect, ratio: Float?, onRect: (Rect) -> Unit) {
         val density = LocalDensity.current
         val wPx = with(density) { maxWidth.toPx() }
         val hPx = with(density) { maxHeight.toPx() }
-        val left = (rect.left * wPx).roundToInt()
-        val top = (rect.top * hPx).roundToInt()
-        val w = (rect.width * wPx).roundToInt()
-        val h = (rect.height * hPx).roundToInt()
+        val left = rect.left * wPx
+        val top = rect.top * hPx
+        val right = rect.right * wPx
+        val bottom = rect.bottom * hPx
+        val w = right - left
+        val h = bottom - top
 
-        // Dim outside
+        fun emit(r: Rect, corner: Int) {
+            val minSize = 0.05f
+            var l = r.left.coerceIn(0f, 1f - minSize)
+            var t = r.top.coerceIn(0f, 1f - minSize)
+            var rr = r.right.coerceIn(l + minSize, 1f)
+            var bb = r.bottom.coerceIn(t + minSize, 1f)
+            if (ratio != null) {
+                when (corner) {
+                    0 -> { // anchor bottom-right
+                        var height = (rr - l) / ratio
+                        t = bb - height
+                        if (t < 0f) {
+                            t = 0f
+                            height = bb
+                            l = (rr - height * ratio).coerceAtLeast(0f)
+                        }
+                    }
+                    1 -> { // anchor bottom-left
+                        var height = (rr - l) / ratio
+                        t = bb - height
+                        if (t < 0f) {
+                            t = 0f
+                            height = bb
+                            rr = (l + height * ratio).coerceAtMost(1f)
+                        }
+                    }
+                    2 -> { // anchor top-right
+                        var height = (rr - l) / ratio
+                        bb = t + height
+                        if (bb > 1f) {
+                            bb = 1f
+                            height = bb - t
+                            l = (rr - height * ratio).coerceAtLeast(0f)
+                        }
+                    }
+                    else -> { // anchor top-left
+                        var height = (rr - l) / ratio
+                        bb = t + height
+                        if (bb > 1f) {
+                            bb = 1f
+                            height = bb - t
+                            rr = (l + height * ratio).coerceAtMost(1f)
+                        }
+                    }
+                }
+                if (rr - l < minSize || bb - t < minSize) return
+            }
+            onRect(Rect(l, t, rr, bb))
+        }
+
+        Canvas(Modifier.fillMaxSize()) {
+            val dim = Color.Black.copy(alpha = 0.48f)
+            drawRect(dim, Offset(0f, 0f), Size(size.width, top))
+            drawRect(dim, Offset(0f, bottom), Size(size.width, size.height - bottom))
+            drawRect(dim, Offset(0f, top), Size(left, h))
+            drawRect(dim, Offset(right, top), Size(size.width - right, h))
+
+            drawRect(
+                color = Color.White,
+                topLeft = Offset(left, top),
+                size = Size(w, h),
+                style = Stroke(width = 1.5.dp.toPx())
+            )
+            val grid = Color.White.copy(alpha = 0.55f)
+            val gridStroke = 0.75.dp.toPx()
+            drawLine(grid, Offset(left + w / 3f, top), Offset(left + w / 3f, bottom), gridStroke)
+            drawLine(grid, Offset(left + w * 2f / 3f, top), Offset(left + w * 2f / 3f, bottom), gridStroke)
+            drawLine(grid, Offset(left, top + h / 3f), Offset(right, top + h / 3f), gridStroke)
+            drawLine(grid, Offset(left, top + h * 2f / 3f), Offset(right, top + h * 2f / 3f), gridStroke)
+
+            val corner = 24.dp.toPx()
+            val stroke = 3.dp.toPx()
+            // Top-left
+            drawLine(Color.White, Offset(left, top), Offset(left + corner, top), stroke)
+            drawLine(Color.White, Offset(left, top), Offset(left, top + corner), stroke)
+            // Top-right
+            drawLine(Color.White, Offset(right - corner, top), Offset(right, top), stroke)
+            drawLine(Color.White, Offset(right, top), Offset(right, top + corner), stroke)
+            // Bottom-left
+            drawLine(Color.White, Offset(left, bottom - corner), Offset(left, bottom), stroke)
+            drawLine(Color.White, Offset(left, bottom), Offset(left + corner, bottom), stroke)
+            // Bottom-right
+            drawLine(Color.White, Offset(right - corner, bottom), Offset(right, bottom), stroke)
+            drawLine(Color.White, Offset(right, bottom - corner), Offset(right, bottom), stroke)
+        }
+
+        // Drag inside to move the whole frame.
         Box(
             Modifier
-                .offset { IntOffset(left, top) }
-                .size(with(density) { w.toDp() }, with(density) { h.toDp() })
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color.White.copy(alpha = 0.08f))
-        )
-        // Border + corner handles (drag corners to resize, drag inside to move)
-        Box(
-            Modifier
-                .offset { IntOffset(left, top) }
+                .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
                 .size(with(density) { w.toDp() }, with(density) { h.toDp() })
                 .pointerInput(rect) {
                     detectDragGestures { change, drag ->
@@ -854,41 +1317,39 @@ private fun CropOverlay(rect: Rect, ratio: Float?, onRect: (Rect) -> Unit) {
                     }
                 }
         )
-        // Bottom-right handle
-        Box(
-            Modifier
-                .offset { IntOffset(left + w - 14, top + h - 14) }
-                .size(28.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color.White)
-                .pointerInput(rect) {
-                    detectDragGestures { change, drag ->
-                        change.consume()
-                        var nr = (rect.right + drag.x / wPx).coerceIn(rect.left + 0.05f, 1f)
-                        var nb = (rect.bottom + drag.y / hPx).coerceIn(rect.top + 0.05f, 1f)
-                        if (ratio != null) {
-                            nb = (rect.top + (nr - rect.left) / ratio).coerceAtMost(1f)
-                            nr = rect.left + (nb - rect.top) * ratio
-                        }
-                        onRect(Rect(rect.left, rect.top, nr, nb))
-                    }
+
+        val handle = 40.dp
+        val half = with(density) { (handle / 2).toPx() }.roundToInt()
+        fun Modifier.cornerDrag(corner: Int): Modifier = pointerInput(rect, ratio) {
+            detectDragGestures { change, drag ->
+                change.consume()
+                val dx = drag.x / wPx
+                val dy = drag.y / hPx
+                val next = when (corner) {
+                    0 -> Rect(rect.left + dx, rect.top + dy, rect.right, rect.bottom)
+                    1 -> Rect(rect.left, rect.top + dy, rect.right + dx, rect.bottom)
+                    2 -> Rect(rect.left + dx, rect.top, rect.right, rect.bottom + dy)
+                    else -> Rect(rect.left, rect.top, rect.right + dx, rect.bottom + dy)
                 }
+                emit(next, corner)
+            }
+        }
+
+        Box(
+            Modifier.offset { IntOffset(left.roundToInt() - half, top.roundToInt() - half) }
+                .size(handle).cornerDrag(0)
         )
-        // Top-left handle
         Box(
-            Modifier
-                .offset { IntOffset(left - 14, top - 14) }
-                .size(28.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color.White)
-                .pointerInput(rect) {
-                    detectDragGestures { change, drag ->
-                        change.consume()
-                        val nl = (rect.left + drag.x / wPx).coerceIn(0f, rect.right - 0.05f)
-                        val nt = (rect.top + drag.y / hPx).coerceIn(0f, rect.bottom - 0.05f)
-                        onRect(Rect(nl, nt, rect.right, rect.bottom))
-                    }
-                }
+            Modifier.offset { IntOffset(right.roundToInt() - half, top.roundToInt() - half) }
+                .size(handle).cornerDrag(1)
+        )
+        Box(
+            Modifier.offset { IntOffset(left.roundToInt() - half, bottom.roundToInt() - half) }
+                .size(handle).cornerDrag(2)
+        )
+        Box(
+            Modifier.offset { IntOffset(right.roundToInt() - half, bottom.roundToInt() - half) }
+                .size(handle).cornerDrag(3)
         )
     }
 }

@@ -247,9 +247,10 @@ object SmartIndexer {
             var sample = 1
             while (maxDim / sample > 1024) sample *= 2
             val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sample }
-            context.contentResolver.openInputStream(item.uri)?.use {
+            val raw = context.contentResolver.openInputStream(item.uri)?.use {
                 BitmapFactory.decodeStream(it, null, decodeOptions)
             }
+            raw?.let { MediaOps.applyExifOrientation(context, item.uri, it) }
         }.getOrNull()
     }
 
@@ -261,10 +262,11 @@ object SmartIndexer {
             val maxDim = maxOf(options.outWidth, options.outHeight).coerceAtLeast(1)
             var sample = 1
             while (maxDim / sample > 1024) sample *= 2
-            BitmapFactory.decodeFile(
+            val raw = BitmapFactory.decodeFile(
                 path,
                 BitmapFactory.Options().apply { inSampleSize = sample }
             )
+            raw?.let { MediaOps.applyExifOrientation(path, it) }
         }.getOrNull()
     }
 

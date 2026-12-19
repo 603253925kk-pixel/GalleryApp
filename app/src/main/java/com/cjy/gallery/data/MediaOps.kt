@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -155,11 +156,60 @@ object MediaOps {
                     sample *= 2
                 }
                 val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                context.contentResolver.openInputStream(item.uri)?.use {
+                val raw = context.contentResolver.openInputStream(item.uri)?.use {
                     BitmapFactory.decodeStream(it, null, opts)
                 }
+                raw?.let { applyExifOrientation(context, item.uri, it) }
             }.getOrNull()
         }
+
+    internal fun readExifOrientation(context: Context, uri: Uri): Int =
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                ExifInterface(input).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+    internal fun readExifOrientation(path: String): Int =
+        runCatching {
+            ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    internal fun applyExifOrientation(context: Context, uri: Uri, raw: Bitmap): Bitmap =
+        applyExifOrientation(raw, readExifOrientation(context, uri))
+
+    internal fun applyExifOrientation(path: String, raw: Bitmap): Bitmap =
+        applyExifOrientation(raw, readExifOrientation(path))
+
+    internal fun applyExifOrientation(raw: Bitmap, orientation: Int): Bitmap {
+        if (orientation == ExifInterface.ORIENTATION_NORMAL ||
+            orientation == ExifInterface.ORIENTATION_UNDEFINED
+        ) {
+            return raw
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            else -> return raw
+        }
+        val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+        if (oriented !== raw) raw.recycle()
+        return oriented
+    }
 
     /** L8: staged rename, tagged so only its own consent result retries it. */
     data class PendingRename(val requestId: Long, val uri: Uri, val finalName: String)
