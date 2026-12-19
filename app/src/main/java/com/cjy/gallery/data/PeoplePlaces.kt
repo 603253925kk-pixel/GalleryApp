@@ -468,6 +468,8 @@ object PeoplePlaces {
             store.personNames.remove(fromId)
             saveStore(context, store)
         }
+        // 自动添加相册里对源簇的引用跟随到目标簇。
+        GalleryPrefs.remapAutoPerson(context, fromId, intoId)
     }
 
     /**
@@ -1019,6 +1021,8 @@ class PeoplePlacesWorker(
         if (firstPass) runCatching { setForeground(foregroundInfo(context)) }
         return try {
             PeoplePlaces.runPass(context)
+            // 自动添加相册：本轮有新命中的照片时发增量通知。
+            runCatching { AutoAlbums.checkAndNotify(context) }
             setProgress(workDataOf(KEY_STAGE to "完成", KEY_FRACTION to 1f))
             Result.success()
         } catch (e: Exception) {

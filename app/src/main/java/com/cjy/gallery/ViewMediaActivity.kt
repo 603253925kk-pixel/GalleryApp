@@ -132,6 +132,9 @@ private fun ExternalViewerHost(
     var afterConsent by remember { mutableStateOf<(() -> Unit)?>(null) }
     var afterConsentCancelled by remember { mutableStateOf<(() -> Unit)?>(null) }
     var consentMoveId by remember { mutableLongStateOf(-1L) }
+    var consentMoveOutcome by remember {
+        mutableStateOf<MediaRepository.MoveOutcome?>(null)
+    }
     var consentRenameId by remember { mutableLongStateOf(-1L) }
     var consentTrashId by remember { mutableLongStateOf(-1L) }
     var consentDeleteId by remember { mutableLongStateOf(-1L) }
@@ -153,7 +156,10 @@ private fun ExternalViewerHost(
         consentFavoriteId = -1L
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
-                if (moveId >= 0) MediaRepository.retryPendingMove(context, moveId)
+                if (moveId >= 0) {
+                    consentMoveOutcome =
+                        MediaRepository.retryPendingMove(context, moveId)
+                }
                 if (renameId >= 0) MediaOps.retryPendingRename(context, renameId)
                 if (trashId >= 0) {
                     val outcome = MediaRepository.retryPendingTrash(context, trashId)
@@ -294,10 +300,39 @@ private fun ExternalViewerHost(
                             },
                             onMove = { moved, path ->
                                 scope.launch {
+                                    val outcome = MediaRepository.moveToAlbum(
+                                        context, listOf(moved.uri), path
+                                    )
+                                    val targetName = path.trimEnd('/')
+                                        .substringAfterLast('/')
                                     launchConsent(
-                                        MediaRepository.moveToAlbum(
-                                            context, listOf(moved.uri), path
-                                        )
+                                        outcome.consent,
+                                        after = {
+                                            val retry = consentMoveOutcome
+                                            consentMoveOutcome = null
+                                            val moved = outcome.movedCount +
+                                                (retry?.movedCount ?: 0)
+                                            Toast.makeText(
+                                                context,
+                                                if (moved > 0) {
+                                                    "已移动到「$targetName」"
+                                                } else {
+                                                    "没能移动这张照片"
+                                                },
+                                                if (moved > 0) {
+                                                    Toast.LENGTH_SHORT
+                                                } else {
+                                                    Toast.LENGTH_LONG
+                                                }
+                                            ).show()
+                                        },
+                                        onCancelled = {
+                                            consentMoveOutcome = null
+                                            Toast.makeText(
+                                                context, "移动已取消",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     )
                                 }
                             },

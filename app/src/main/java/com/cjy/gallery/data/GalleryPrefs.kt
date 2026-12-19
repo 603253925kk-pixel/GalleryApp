@@ -8,7 +8,20 @@ enum class SortMode { DATE_NEW, DATE_OLD, NAME, SIZE }
 enum class GroupMode { DAY, MONTH, NONE }
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
-data class CustomAlbum(val name: String, val relativePath: String)
+data class CustomAlbum(
+    val name: String,
+    val relativePath: String,
+    // 自动添加规则：绑定的 人物簇 id / 地点 id / 场景 key。
+    // 成员 = 手动移入的照片 + 规则命中的照片（虚拟成员，不动文件）。
+    val autoPersonIds: List<Int> = emptyList(),
+    val autoPlaceIds: List<String> = emptyList(),
+    val autoSceneKeys: List<String> = emptyList(),
+    val autoNotify: Boolean = true
+) {
+    val hasAutoRule: Boolean
+        get() = autoPersonIds.isNotEmpty() || autoPlaceIds.isNotEmpty() ||
+            autoSceneKeys.isNotEmpty()
+}
 
 /** User preferences + custom album registry + hidden-album PIN. */
 object GalleryPrefs {
@@ -67,7 +80,20 @@ object GalleryPrefs {
             val arr = JSONArray(raw)
             (0 until arr.length()).map {
                 val o = arr.getJSONObject(it)
-                CustomAlbum(o.getString("name"), o.getString("path"))
+                CustomAlbum(
+                    name = o.getString("name"),
+                    relativePath = o.getString("path"),
+                    autoPersonIds = o.optJSONArray("autoPersons")?.let { a ->
+                        (0 until a.length()).map { a.optInt(it) }
+                    } ?: emptyList(),
+                    autoPlaceIds = o.optJSONArray("autoPlaces")?.let { a ->
+                        (0 until a.length()).map { a.optString(it) }
+                    } ?: emptyList(),
+                    autoSceneKeys = o.optJSONArray("autoScenes")?.let { a ->
+                        (0 until a.length()).map { a.optString(it) }
+                    } ?: emptyList(),
+                    autoNotify = o.optBoolean("autoNotify", true)
+                )
             }
         }.getOrDefault(emptyList())
     }
@@ -75,7 +101,13 @@ object GalleryPrefs {
     private fun saveCustomAlbums(context: Context, albums: List<CustomAlbum>) {
         val arr = JSONArray()
         albums.forEach {
-            arr.put(JSONObject().put("name", it.name).put("path", it.relativePath))
+            arr.put(
+                JSONObject().put("name", it.name).put("path", it.relativePath)
+                    .put("autoPersons", JSONArray(it.autoPersonIds))
+                    .put("autoPlaces", JSONArray(it.autoPlaceIds))
+                    .put("autoScenes", JSONArray(it.autoSceneKeys))
+                    .put("autoNotify", it.autoNotify)
+            )
         }
         prefs(context).edit().putString("custom_albums", arr.toString()).apply()
     }
@@ -90,6 +122,76 @@ object GalleryPrefs {
 
     fun removeCustomAlbum(context: Context, relativePath: String) {
         saveCustomAlbums(context, customAlbums(context).filter { it.relativePath != relativePath })
+        // 自动添加的已见集合随相册一起清掉。
+        context.getSharedPreferences("auto_albums_seen", Context.MODE_PRIVATE)
+            .edit().remove("seen_" + relativePath).apply()
+        // 移出排除集合同样随相册清掉。
+        autoExclPrefs(context).edit().remove("excl_" + relativePath).apply()
+    }
+
+    // ---- 自动添加移出排除 ----
+    // 自动规则成员是虚拟的：把照片从带规则的相册移走后，规则
+    // 仍会命中它，照片看起来「没移走」。用户手动移出时把照片
+    // 签名记入排除集合，规则计算时跳过；手动移入时清掉排除。
+    private fun autoExclPrefs(context: Context) =
+        context.getSharedPreferences("auto_album_exclusions", Context.MODE_PRIVATE)
+
+    fun autoExclusions(context: Context, relativePath: String): Set<String> =
+        autoExclPrefs(context).getStringSet("excl_" + relativePath, emptySet())
+            ?: emptySet()
+
+    fun addAutoExclusions(context: Context, relativePath: String, keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        val next = autoExclusions(context, relativePath) + keys
+        autoExclPrefs(context).edit()
+            .putStringSet("excl_" + relativePath, HashSet(next)).apply()
+    }
+
+    fun removeAutoExclusions(context: Context, relativePath: String, keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        val current = autoExclusions(context, relativePath)
+        if (current.isEmpty()) return
+        autoExclPrefs(context).edit()
+            .putStringSet("excl_" + relativePath, HashSet(current - keys.toSet()))
+            .apply()
+    }
+
+    /** 设置/清除某自建相册的自动添加规则（空列表 = 关闭规则）。 */
+    fun setCustomAlbumRule(
+        context: Context,
+        relativePath: String,
+        personIds: List<Int>,
+        placeIds: List<String>,
+        sceneKeys: List<String>,
+        notify: Boolean
+    ) {
+        saveCustomAlbums(
+            context,
+            customAlbums(context).map {
+                if (it.relativePath == relativePath) it.copy(
+                    autoPersonIds = personIds.distinct(),
+                    autoPlaceIds = placeIds.distinct(),
+                    autoSceneKeys = sceneKeys.distinct(),
+                    autoNotify = notify
+                ) else it
+            }
+        )
+    }
+
+    /** 人物合并后，把规则里对源簇的引用跟随到目标簇。 */
+    fun remapAutoPerson(context: Context, fromId: Int, intoId: Int) {
+        val all = customAlbums(context)
+        if (all.none { fromId in it.autoPersonIds }) return
+        saveCustomAlbums(
+            context,
+            all.map {
+                if (fromId in it.autoPersonIds) it.copy(
+                    autoPersonIds = it.autoPersonIds
+                        .map { pid -> if (pid == fromId) intoId else pid }
+                        .distinct()
+                ) else it
+            }
+        )
     }
 
     // ---- Recent move targets: where the last moves landed ----

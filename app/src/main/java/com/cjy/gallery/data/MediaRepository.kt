@@ -1039,6 +1039,21 @@ object MediaRepository {
 
     private val moveSeq = java.util.concurrent.atomic.AtomicLong(0)
 
+    /**
+     * Result of a move batch. [consent] is non-null when some items
+     * still need the user's write approval; [movedCount] counts
+     * items already moved (verified), [failedCount] items that
+     * definitively did not move. Callers must surface failures —
+     * a move that silently does nothing reads as "the app lost my
+     * photos" (2026-12-19 recording: 3 photos "moved" with no
+     * consent dialog, no toast, and no actual move).
+     */
+    data class MoveOutcome(
+        val consent: PendingIntent?,
+        val movedCount: Int,
+        val failedCount: Int
+    )
+
     suspend fun moveToAlbum(
         context: Context,
         uris: List<Uri>,
@@ -1046,12 +1061,12 @@ object MediaRepository {
         // Delete-album fallback moves land in Pictures/ without the
         // user picking it; those must not pollute the recent row.
         recordRecent: Boolean = true
-    ): PendingIntent? = withContext(Dispatchers.IO) {
+    ): MoveOutcome = withContext(Dispatchers.IO) {
         val values = ContentValues().apply {
             put(MediaStore.Files.FileColumns.RELATIVE_PATH, relativePath)
         }
-        var needsConsent = false
-        var movedAny = false
+        var moved = 0
+        var failed = 0
         val consentUris = mutableListOf<Uri>()
         uris.forEach { uri ->
             // Scanned items carry file:// uris: ContentResolver.update
@@ -1061,96 +1076,128 @@ object MediaRepository {
             val row = resolveRow(context, uri)
             if (row == null) {
                 if (uri.scheme == "file") {
-                    moveFilePhysically(context, uri, relativePath)
-                    movedAny = true
+                    // Physical move result decides success — the old
+                    // code marked movedAny=true unconditionally, so a
+                    // failed rename/copy still fed the recent row
+                    // and reported nothing.
+                    if (moveFilePhysically(context, uri, relativePath)) {
+                        moved++
+                    } else {
+                        failed++
+                    }
+                } else {
+                    // Unresolvable content uri: previously skipped
+                    // silently; count it as failed so the UI can
+                    // tell the user.
+                    android.util.Log.w(
+                        "MediaRepository", "move: unresolvable uri $uri"
+                    )
+                    failed++
                 }
                 return@forEach
             }
             try {
                 val rows = context.contentResolver.update(row.uri, values, null, null)
                 if (rows == 0) {
-                    needsConsent = true
                     consentUris += row.uri
                 } else {
-                    movedAny = true
+                    moved++
                 }
             } catch (e: SecurityException) {
-                needsConsent = true
                 consentUris += row.uri
             } catch (e: IllegalArgumentException) {
                 android.util.Log.w("MediaRepository", "move update bad uri", e)
+                failed++
             }
         }
-        // Feed the move picker's "recently moved to" quick row.
-        if (movedAny && recordRecent) {
+        // Feed the move picker's "recently moved to" quick row —
+        // only for moves that verifiably landed.
+        if (moved > 0 && recordRecent) {
             GalleryPrefs.recordMoveTarget(
                 context,
                 relativePath.trimEnd('/').substringAfterLast('/'),
                 relativePath
             )
         }
-        if (!needsConsent) return@withContext null
-        if (Build.VERSION.SDK_INT >= 30) {
-            if (consentUris.isEmpty()) return@withContext null
-            pendingMove = PendingMove(moveSeq.incrementAndGet(), consentUris, relativePath, recordRecent)
-            runCatching {
-                MediaStore.createWriteRequest(context.contentResolver, consentUris)
-            }.onFailure {
-                android.util.Log.w("MediaRepository", "createWriteRequest failed", it)
-                pendingMove = null
-            }.getOrNull()
-        } else null
+        if (consentUris.isEmpty()) {
+            return@withContext MoveOutcome(null, moved, failed)
+        }
+        if (Build.VERSION.SDK_INT < 30) {
+            return@withContext MoveOutcome(null, moved, failed + consentUris.size)
+        }
+        pendingMove = PendingMove(moveSeq.incrementAndGet(), consentUris, relativePath, recordRecent)
+        val intent = runCatching {
+            MediaStore.createWriteRequest(context.contentResolver, consentUris)
+        }.onFailure {
+            android.util.Log.w("MediaRepository", "createWriteRequest failed", it)
+            pendingMove = null
+        }.getOrNull()
+        if (intent == null) {
+            // Consent could not even be requested (provider rejected
+            // the uris): those items failed, say so.
+            failed += consentUris.size
+        }
+        MoveOutcome(intent, moved, failed)
     }
 
-    /** Move an unindexed file into [relativePath] and scan it in. */
-    private fun moveFilePhysically(context: Context, uri: Uri, relativePath: String) {
-        runCatching {
-            val srcPath = uri.path ?: return
-            val src = java.io.File(srcPath)
-            if (!src.exists()) return
-            // Destination root follows the source volume: moving an
-            // SD-card file to internal storage forces a cross-volume
-            // copy whose source delete then fails under scoped
-            // storage, silently duplicating the file.
-            val volumeRoot = volumeRootOf(src)
-            val destDir = java.io.File(volumeRoot, relativePath)
-            destDir.mkdirs()
-            var dest = java.io.File(destDir, src.name)
-            // /sdcard and /storage/emulated/0 alias the same file:
-            // compare canonical paths, not raw strings.
-            if (dest.canonicalPath == src.canonicalPath) return
-            var n = 1
-            while (dest.exists()) {
-                val base = src.nameWithoutExtension
-                val ext = src.extension
-                dest = java.io.File(
-                    destDir, if (ext.isEmpty()) "$base ($n)" else "$base ($n).$ext"
-                )
-                n++
-            }
-            val moved = src.renameTo(dest) || run {
-                src.copyTo(dest, overwrite = false)
-                if (src.delete()) {
-                    true
-                } else {
-                    // Source could not be removed: roll back the copy
-                    // instead of silently turning the move into a
-                    // duplicate.
-                    runCatching { dest.delete() }
-                    false
-                }
-            }
-            if (moved) {
-                android.media.MediaScannerConnection.scanFile(
-                    context, arrayOf(dest.absolutePath), null, null
-                )
-            } else {
-                android.util.Log.w("MediaRepository", "physical move failed for $srcPath")
-            }
-        }.onFailure {
-            android.util.Log.w("MediaRepository", "physical move failed", it)
+    /**
+     * Move an unindexed file into [relativePath] and scan it in.
+     * Returns true only when the destination exists and the source
+     * is gone — callers report the result instead of assuming.
+     */
+    private fun moveFilePhysically(
+        context: Context,
+        uri: Uri,
+        relativePath: String
+    ): Boolean = runCatching {
+        val srcPath = uri.path ?: return@runCatching false
+        val src = java.io.File(srcPath)
+        if (!src.exists()) return@runCatching false
+        // Destination root follows the source volume: moving an
+        // SD-card file to internal storage forces a cross-volume
+        // copy whose source delete then fails under scoped
+        // storage, silently duplicating the file.
+        val volumeRoot = volumeRootOf(src)
+        val destDir = java.io.File(volumeRoot, relativePath)
+        destDir.mkdirs()
+        var dest = java.io.File(destDir, src.name)
+        // /sdcard and /storage/emulated/0 alias the same file:
+        // compare canonical paths, not raw strings. Already in the
+        // target folder counts as moved (nothing to do).
+        if (dest.canonicalPath == src.canonicalPath) return@runCatching true
+        var n = 1
+        while (dest.exists()) {
+            val base = src.nameWithoutExtension
+            val ext = src.extension
+            dest = java.io.File(
+                destDir, if (ext.isEmpty()) "$base ($n)" else "$base ($n).$ext"
+            )
+            n++
         }
-    }
+        val moved = src.renameTo(dest) || run {
+            src.copyTo(dest, overwrite = false)
+            if (src.delete()) {
+                true
+            } else {
+                // Source could not be removed: roll back the copy
+                // instead of silently turning the move into a
+                // duplicate.
+                runCatching { dest.delete() }
+                false
+            }
+        }
+        if (moved && dest.exists() && !src.exists()) {
+            android.media.MediaScannerConnection.scanFile(
+                context, arrayOf(dest.absolutePath), null, null
+            )
+            true
+        } else {
+            android.util.Log.w("MediaRepository", "physical move failed for $srcPath")
+            false
+        }
+    }.onFailure {
+        android.util.Log.w("MediaRepository", "physical move failed", it)
+    }.getOrDefault(false)
 
     /** Storage volume root containing [file] (internal or SD card). */
     private fun volumeRootOf(file: java.io.File): java.io.File {
@@ -1166,28 +1213,30 @@ object MediaRepository {
     }
 
     /** Retry only if [requestId] is the staged move's id (consent approved). */
-    suspend fun retryPendingMove(context: Context, requestId: Long) {
-        val staged = pendingMove ?: return
-        if (staged.requestId != requestId) return
+    suspend fun retryPendingMove(context: Context, requestId: Long): MoveOutcome {
+        val staged = pendingMove ?: return MoveOutcome(null, 0, 0)
+        if (staged.requestId != requestId) return MoveOutcome(null, 0, 0)
         pendingMove = null
-        withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             val values = ContentValues().apply {
                 put(MediaStore.Files.FileColumns.RELATIVE_PATH, staged.path)
             }
-            var movedAny = false
+            var moved = 0
+            var failed = 0
             staged.uris.forEach {
                 val rows = runCatching {
                     context.contentResolver.update(it, values, null, null)
                 }.getOrDefault(0)
-                if (rows > 0) movedAny = true
+                if (rows > 0) moved++ else failed++
             }
-            if (movedAny && staged.recordRecent) {
+            if (moved > 0 && staged.recordRecent) {
                 GalleryPrefs.recordMoveTarget(
                     context,
                     staged.path.trimEnd('/').substringAfterLast('/'),
                     staged.path
                 )
             }
+            MoveOutcome(null, moved, failed)
         }
     }
 
@@ -1285,6 +1334,12 @@ object MediaRepository {
             // Cache-dir files must never enter the library, even
             // from a stale scan batch (see excludedDirNames).
             if (FormatSupport.isExcludedPath(s.file?.absolutePath)) continue
+            // Stale-batch guard: the walk may have listed a file
+            // that has since been moved or deleted (move during
+            // scan). Re-adding it resurrects a ghost tile in the
+            // source album, making a successful move look failed
+            // (2026-12-19 recording).
+            if (s.file != null && !s.file.exists()) continue
             // Undecodable image stubs (bounds decode failed at scan
             // time, incl. rows indexed before that validation
             // existed) must never enter the library as gray tiles.

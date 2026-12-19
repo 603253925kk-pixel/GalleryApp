@@ -130,6 +130,7 @@ import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -362,6 +363,11 @@ fun GalleryApp(intentTick: Int = 0) {
     var themeMode by remember { mutableStateOf(GalleryPrefs.themeMode(context)) }
     var dynamicColor by remember { mutableStateOf(GalleryPrefs.dynamicColor(context)) }
     var showCreateAlbum by remember { mutableStateOf(false) }
+    // 自动添加规则编辑目标 + 成员集合缓存（path -> cacheKeys）。
+    var ruleEditorTarget by remember {
+        mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
+    }
+    var autoRefresh by remember { mutableIntStateOf(0) }
     var sortMenuOpen by remember { mutableStateOf(false) }
     var albumMenuTarget by remember { mutableStateOf<com.cjy.gallery.data.Album?>(null) }
     // Batch subtitle sheet: preselect key like "bucket:123" /
@@ -395,6 +401,21 @@ fun GalleryApp(intentTick: Int = 0) {
     }
     var showManageMediaTip by remember { mutableStateOf(false) }
 
+    // Move exit animation: ids currently shrinking out of the grid
+    // after a successful move. reload() defers while this is
+    // non-empty so the tiles finish animating before the list
+    // refreshes (2026-12-19: moves gave no visible feedback).
+    var exitingIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    // Consent-approved move retry result, read by the move's
+    // after-consent callback to report final counts.
+    var consentMoveOutcome by remember {
+        mutableStateOf<MediaRepository.MoveOutcome?>(null)
+    }
+    // Pull-to-refresh spinner reflects only user pulls; the
+    // background folder scan has its own pill + progress bar and
+    // must not spin the PTR indicator for minutes.
+    var pullRefreshing by remember { mutableStateOf(false) }
+
     // M15: guarded reload with error state; trash loads lazily.
     var reloading by remember { mutableStateOf(false) }
     var trashStale by remember { mutableStateOf(true) }
@@ -413,6 +434,11 @@ fun GalleryApp(intentTick: Int = 0) {
     /** Returns true when the library id-set actually changed. */
     suspend fun reload(): Boolean {
         if (reloading) return false
+        // A move exit animation is playing: defer the refresh so
+        // tiles finish shrinking out; finishMove reloads right
+        // after clearing exitingIds. Without this the MediaStore
+        // observer's reload yanked tiles mid-animation.
+        if (exitingIds.isNotEmpty()) return false
         reloading = true
         var changed = false
         try {
@@ -501,7 +527,10 @@ fun GalleryApp(intentTick: Int = 0) {
         consentFavoriteId = -1L
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
-                if (moveId >= 0) MediaRepository.retryPendingMove(context, moveId)
+                if (moveId >= 0) {
+                    consentMoveOutcome =
+                        MediaRepository.retryPendingMove(context, moveId)
+                }
                 if (renameId >= 0) MediaOps.retryPendingRename(context, renameId)
                 if (trashId >= 0) {
                     // Build-44: approval must RETRY the trash write
@@ -574,6 +603,129 @@ fun GalleryApp(intentTick: Int = 0) {
             consentFavoriteId = MediaRepository.pendingFavorite?.requestId ?: -1L
             consentLauncher.launch(
                 IntentSenderRequest.Builder(pending.intentSender).build()
+            )
+        }
+    }
+
+    /**
+     * Move completion: shrink the moved tiles out of the grid,
+     * then refresh and confirm with a toast. Failures are always
+     * reported — a silent no-op move is what the 2026-12-19
+     * recording showed.
+     */
+    fun finishMove(
+        moving: List<MediaItem>,
+        targetName: String,
+        outcome: MediaRepository.MoveOutcome,
+        sourcePath: String?,
+        targetPath: String,
+        animateExit: Boolean,
+        successToast: Boolean
+    ) {
+        if (outcome.movedCount <= 0) {
+            Toast.makeText(
+                context,
+                if (moving.size == 1) "没能移动这张照片"
+                else "没能移动这 ${moving.size} 张照片",
+                Toast.LENGTH_LONG
+            ).show()
+            scope.launch { reload() }
+            return
+        }
+        // Full success only: per-item attribution is unknown on a
+        // partial batch, so exclusions/animation apply to the
+        // whole batch only when every item landed.
+        val fullSuccess = outcome.failedCount == 0
+        if (fullSuccess) {
+            // Auto-rule albums keep virtual members: a photo moved
+            // OUT must stay out, a photo moved IN must not stay
+            // excluded.
+            val keys = moving.map {
+                com.cjy.gallery.data.AutoAlbums.exclusionKey(it)
+            }
+            if (sourcePath != null) {
+                GalleryPrefs.addAutoExclusions(context, sourcePath, keys)
+            }
+            GalleryPrefs.removeAutoExclusions(context, targetPath, keys)
+            autoRefresh++
+        }
+        val myExiting = if (animateExit && fullSuccess) {
+            moving.mapTo(HashSet()) { it.id }
+        } else {
+            emptySet()
+        }
+        if (myExiting.isNotEmpty()) exitingIds = myExiting
+        scope.launch {
+            if (myExiting.isNotEmpty()) delay(340)
+            // A newer move may have replaced the exiting set;
+            // only clear our own.
+            if (exitingIds == myExiting) exitingIds = emptySet()
+            if (reload()) {
+                com.cjy.gallery.data.AnalysisWorker
+                    .enqueueIncremental(context)
+            }
+            if (successToast || !fullSuccess) {
+                Toast.makeText(
+                    context,
+                    if (fullSuccess) {
+                        "已移动 ${outcome.movedCount} 张到「$targetName」"
+                    } else {
+                        "已移动 ${outcome.movedCount} 张到「$targetName」，" +
+                            "${outcome.failedCount} 张没能移动"
+                    },
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Single move entry point for every UI path (picker, recent
+     * row, viewer, rail drop, organize): runs the move, chains
+     * consent when needed, then finishes with animation + toast
+     * via [finishMove]. Keeping one path guarantees the recent-row
+     * shortcut behaves exactly like the main picker.
+     */
+    fun moveWithFeedback(
+        moving: List<MediaItem>,
+        path: String,
+        targetName: String,
+        animateExit: Boolean = true,
+        successToast: Boolean = true,
+        recordRecent: Boolean = true
+    ) {
+        if (moving.isEmpty()) return
+        // albums list is derived later in composition; derive the
+        // source bucket path from items directly.
+        val sourcePath = albumPathFilter
+            ?: items.firstOrNull { it.bucketId == albumFilter }?.relativePath
+        scope.launch {
+            val outcome = MediaRepository.moveToAlbum(
+                context, moving.map { it.uri }, path,
+                recordRecent = recordRecent
+            )
+            launchConsent(
+                outcome.consent,
+                after = {
+                    val retry = consentMoveOutcome
+                    consentMoveOutcome = null
+                    val finalOutcome = if (retry == null) outcome
+                    else MediaRepository.MoveOutcome(
+                        null,
+                        outcome.movedCount + retry.movedCount,
+                        outcome.failedCount + retry.failedCount
+                    )
+                    finishMove(
+                        moving, targetName, finalOutcome,
+                        sourcePath, path, animateExit, successToast
+                    )
+                },
+                onCancelled = {
+                    consentMoveOutcome = null
+                    Toast.makeText(
+                        context, "移动已取消", Toast.LENGTH_SHORT
+                    ).show()
+                }
             )
         }
     }
@@ -1010,15 +1162,28 @@ fun GalleryApp(intentTick: Int = 0) {
         val liveViewerItems = remember(viewerIds, itemsById) {
             viewerIds.mapNotNull { itemsById[it] }
         }
+        // 自动添加成员集合：后台整理状态变化或规则改动时重算，
+        // 相册详情把虚拟成员并入手动成员一起显示。
+        val ppShellState by com.cjy.gallery.data.PeoplePlaces.state
+            .collectAsState()
+        var autoAlbumKeys by remember {
+            mutableStateOf<Map<String, Set<String>>>(emptyMap())
+        }
+        LaunchedEffect(items, ppShellState.running, autoRefresh) {
+            autoAlbumKeys =
+                com.cjy.gallery.data.AutoAlbums.autoKeysByPath(context, items)
+        }
         // H9: the shown (filtered) list is computed once at shell level so
         // select-all and the grid always agree on the same set.
         val shown = remember(
             items, albumFilter, albumPathFilter, collectionFilter,
-            searchQuery, typeFilter, sortMode
+            searchQuery, typeFilter, sortMode, autoAlbumKeys
         ) {
             applyFilters(
                 items, albumFilter, albumPathFilter, collectionFilter,
-                searchQuery, typeFilter, sortMode
+                searchQuery, typeFilter, sortMode,
+                autoKeys = albumPathFilter?.let { autoAlbumKeys[it] }
+                    ?: emptySet()
             )
         }
 
@@ -1029,15 +1194,11 @@ fun GalleryApp(intentTick: Int = 0) {
             val idSet = ids.toSet()
             val targets = items.filter { it.id in idSet }
             if (targets.isEmpty()) return
-            scope.launch {
-                launchConsent(
-                    MediaRepository.moveToAlbum(context, targets.map { it.uri }, path)
-                )
-            }
             selection = emptySet()
-            Toast.makeText(
-                context, "移动 ${targets.size} 项到「$name」", Toast.LENGTH_SHORT
-            ).show()
+            // Feedback comes from finishMove after the move is
+            // verified — the old code toasted success before the
+            // move even ran.
+            moveWithFeedback(targets, path, name)
         }
 
         @Composable
@@ -1076,7 +1237,10 @@ fun GalleryApp(intentTick: Int = 0) {
                     showPeoplePlaces = true
                 },
                 onCreateAlbum = { showCreateAlbum = true },
-                onDropMedia = { ids, path, name -> onDropMedia(ids, path, name) }
+                onDropMedia = { ids, path, name -> onDropMedia(ids, path, name) },
+                autoAlbumKeys = autoAlbumKeys,
+                autoRefresh = autoRefresh,
+                onAutoSettings = { ruleEditorTarget = it }
             )
         }
 
@@ -1116,12 +1280,27 @@ fun GalleryApp(intentTick: Int = 0) {
                         }
                     )
                 }
+                // PTR spinner = user pull only. Background scans
+                // (startup walk) used to spin it for minutes, which
+                // read as a stuck loader; the scan pill + progress
+                // bar already communicate background work.
+                LaunchedEffect(scanning) {
+                    if (!scanning) pullRefreshing = false
+                }
                 androidx.compose.material3.pulltorefresh.PullToRefreshBox(
-                    isRefreshing = scanning,
+                    isRefreshing = pullRefreshing,
                     onRefresh = {
+                        pullRefreshing = true
                         scope.launch {
                             reload()
                             runFolderScan()
+                            // runFolderScan flips `scanning` from
+                            // its own coroutine; give it a beat,
+                            // then clear if no scan actually runs
+                            // (the LaunchedEffect above clears when
+                            // a running scan finishes).
+                            delay(300)
+                            if (!scanning) pullRefreshing = false
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -1143,6 +1322,7 @@ fun GalleryApp(intentTick: Int = 0) {
                         } else gridColumns,
                         groupMode = groupMode,
                         selection = selection,
+                        exitingIds = exitingIds,
                         dragEnabled = twoPane,
                         animatePlacement = !scanning,
                         sharedScope = sharedScope,
@@ -1258,11 +1438,11 @@ fun GalleryApp(intentTick: Int = 0) {
                             )
                         },
                         onMove = { item, path ->
-                            scope.launch {
-                                launchConsent(
-                                    MediaRepository.moveToAlbum(context, listOf(item.uri), path)
-                                )
-                            }
+                            moveWithFeedback(
+                                listOf(item), path,
+                                path.trimEnd('/').substringAfterLast('/'),
+                                animateExit = false
+                            )
                         },
                         onHide = { item ->
                             scope.launch {
@@ -1539,6 +1719,21 @@ fun GalleryApp(intentTick: Int = 0) {
                                 if (tab == Tab.ALBUMS) {
                                     IconButton(onClick = { showCreateAlbum = true }) {
                                         Icon(Icons.Filled.Add, contentDescription = "新建相册")
+                                    }
+                                }
+                                // 相册详情：自建相册的自动添加设置入口。
+                                val detailCustom = albumPathFilter?.let { p ->
+                                    GalleryPrefs.customAlbums(context)
+                                        .firstOrNull { it.relativePath == p }
+                                }
+                                if (detailCustom != null) {
+                                    IconButton(onClick = {
+                                        ruleEditorTarget = detailCustom
+                                    }) {
+                                        Icon(
+                                            Icons.Filled.AutoAwesome,
+                                            contentDescription = "自动添加设置"
+                                        )
                                     }
                                 }
                                 IconButton(onClick = { showDuplicates = true }) {
@@ -1858,7 +2053,10 @@ fun GalleryApp(intentTick: Int = 0) {
                         onOpenPeoplePlaces = { route ->
                             peoplePlacesRoute = route
                             showPeoplePlaces = true
-                        }
+                        },
+                        autoAlbumKeys = autoAlbumKeys,
+                        autoRefresh = autoRefresh,
+                        onAutoSettings = { ruleEditorTarget = it }
                     )
                     Tab.ORGANIZE -> {
                         Column(Modifier.fillMaxSize()) {
@@ -1908,13 +2106,14 @@ fun GalleryApp(intentTick: Int = 0) {
                                     )
                                 },
                                 onMove = { item, path ->
-                                    scope.launch {
-                                        launchConsent(
-                                            MediaRepository.moveToAlbum(
-                                                context, listOf(item.uri), path
-                                            )
-                                        )
-                                    }
+                                    // Card already flew out; only
+                                    // failures need a toast here.
+                                    moveWithFeedback(
+                                        listOf(item), path,
+                                        path.trimEnd('/').substringAfterLast('/'),
+                                        animateExit = false,
+                                        successToast = false
+                                    )
                                 },
                                 onBackup = { item ->
                                     val baidu =
@@ -1956,13 +2155,13 @@ fun GalleryApp(intentTick: Int = 0) {
                                                 context, listOf(last.item.uri), false
                                             )
                                         )
-                                        OrganizeAction.MOVE -> scope.launch {
-                                            launchConsent(
-                                                MediaRepository.moveToAlbum(
-                                                    context, listOf(last.item.uri), last.fromPath
-                                                )
-                                            )
-                                        }
+                                        OrganizeAction.MOVE -> moveWithFeedback(
+                                            listOf(last.item), last.fromPath,
+                                            last.fromPath.trimEnd('/')
+                                                .substringAfterLast('/'),
+                                            animateExit = false,
+                                            successToast = false
+                                        )
                                         OrganizeAction.KEEP -> {}
                                     }
                                 },
@@ -1978,13 +2177,12 @@ fun GalleryApp(intentTick: Int = 0) {
                                 onDeleteAlbum = { path, name ->
                                     val albumItems = items.filter { it.relativePath == path }
                                     if (albumItems.isNotEmpty()) {
-                                        scope.launch {
-                                            launchConsent(
-                                                MediaRepository.moveToAlbum(
-                                                    context, albumItems.map { it.uri }, "Pictures/", recordRecent = false
-                                                )
-                                            )
-                                        }
+                                        moveWithFeedback(
+                                            albumItems, "Pictures/", "Pictures",
+                                            animateExit = false,
+                                            successToast = false,
+                                            recordRecent = false
+                                        )
                                     }
                                     GalleryPrefs.removeCustomAlbum(context, path)
                                     // Rebuild the organize session so the
@@ -2075,14 +2273,28 @@ fun GalleryApp(intentTick: Int = 0) {
             }
             val doMove: (String) -> Unit = { path ->
                 showMovePicker = false
-                val uris = items
-                    .filter { it.id in selection }
-                    .map { it.uri }
+                val moving = items.filter { it.id in selection }
+                val sourcePath = albumPathFilter
+                    ?: items.firstOrNull { it.bucketId == albumFilter }
+                        ?.relativePath
                 selection = emptySet()
-                scope.launch {
-                    launchConsent(
-                        MediaRepository.moveToAlbum(context, uris, path)
-                    )
+                if (moving.isNotEmpty()) {
+                    if (sourcePath != null &&
+                        sourcePath.trimEnd('/').equals(
+                            path.trimEnd('/'), ignoreCase = true
+                        )
+                    ) {
+                        Toast.makeText(
+                            context, "已经在这个相册里了", Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        val targetName = moveTargets
+                            .firstOrNull {
+                                it.second.trimEnd('/') == path.trimEnd('/')
+                            }?.first
+                            ?: path.trimEnd('/').substringAfterLast('/')
+                        moveWithFeedback(moving, path, targetName)
+                    }
                 }
             }
             AlertDialog(
@@ -2109,9 +2321,17 @@ fun GalleryApp(intentTick: Int = 0) {
                         )
                         Spacer(Modifier.height(8.dp))
                         if (moveQuery.isEmpty()) {
-                            RecentMoveTargetsRow(moveTargets, "", onPick = { path, _ ->
-                                doMove(path)
-                            })
+                            // Pass the current album so the recent
+                            // row never offers moving photos into
+                            // the album they already sit in.
+                            val currentAlbumPath = albumPathFilter
+                                ?: items.firstOrNull {
+                                    it.bucketId == albumFilter
+                                }?.relativePath ?: ""
+                            RecentMoveTargetsRow(
+                                moveTargets, currentAlbumPath,
+                                onPick = { path, _ -> doMove(path) }
+                            )
                         }
                         if (visibleTargets.isEmpty()) {
                             Text(
@@ -2171,13 +2391,12 @@ fun GalleryApp(intentTick: Int = 0) {
                         TextButton(onClick = {
                             val albumItems = items.filter { it.relativePath == delPath }
                             if (albumItems.isNotEmpty()) {
-                                scope.launch {
-                                    launchConsent(
-                                        MediaRepository.moveToAlbum(
-                                            context, albumItems.map { it.uri }, "Pictures/", recordRecent = false
-                                        )
-                                    )
-                                }
+                                moveWithFeedback(
+                                    albumItems, "Pictures/", "Pictures",
+                                    animateExit = false,
+                                    successToast = false,
+                                    recordRecent = false
+                                )
                             }
                             GalleryPrefs.removeCustomAlbum(context, delPath)
                             pendingDeleteAlbum = null
@@ -2196,28 +2415,81 @@ fun GalleryApp(intentTick: Int = 0) {
 
         if (showCreateAlbum) {
             var albumName by remember { mutableStateOf("") }
+            var autoAfterCreate by remember { mutableStateOf(false) }
             AlertDialog(
                 onDismissRequest = { showCreateAlbum = false },
                 title = { Text("新建相册", style = MaterialTheme.typography.titleMedium) },
                 text = {
-                    OutlinedTextField(
-                        value = albumName,
-                        onValueChange = { albumName = it },
-                        label = { Text("相册名称") },
-                        singleLine = true
-                    )
+                    Column {
+                        OutlinedTextField(
+                            value = albumName,
+                            onValueChange = { albumName = it },
+                            label = { Text("相册名称") },
+                            singleLine = true
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(top = 8.dp)
+                        ) {
+                            Checkbox(
+                                checked = autoAfterCreate,
+                                onCheckedChange = { autoAfterCreate = it }
+                            )
+                            Text(
+                                "自动添加人物/地点/场景的照片",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(onClick = {
                         if (albumName.isNotBlank()) {
-                            GalleryPrefs.addCustomAlbum(context, albumName)
+                            val created =
+                                GalleryPrefs.addCustomAlbum(context, albumName)
                             showCreateAlbum = false
-                            Toast.makeText(context, "相册已创建，把照片移进来即可", Toast.LENGTH_SHORT).show()
+                            autoRefresh++
+                            if (autoAfterCreate) {
+                                ruleEditorTarget = created
+                            } else {
+                                Toast.makeText(context, "相册已创建，把照片移进来即可", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }) { Text("创建") }
                 },
                 dismissButton = {
                     TextButton(onClick = { showCreateAlbum = false }) { Text("取消") }
+                }
+            )
+        }
+
+        ruleEditorTarget?.let { target ->
+            AutoAlbumRuleSheet(
+                album = target,
+                items = items,
+                onDismiss = { ruleEditorTarget = null },
+                onSave = { personIds, placeIds, sceneKeys, notify ->
+                    GalleryPrefs.setCustomAlbumRule(
+                        context, target.relativePath,
+                        personIds, placeIds, sceneKeys, notify
+                    )
+                    val updated = GalleryPrefs.customAlbums(context)
+                        .firstOrNull { it.relativePath == target.relativePath }
+                        ?: target
+                    scope.launch {
+                        com.cjy.gallery.data.AutoAlbums.seedSeen(context, updated)
+                    }
+                    autoRefresh++
+                    ruleEditorTarget = null
+                    Toast.makeText(
+                        context,
+                        if (updated.hasAutoRule) {
+                            "自动添加已开启，符合的照片会自己进来"
+                        } else {
+                            "自动添加已关闭，相册只保留手动移入的照片"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             )
         }
@@ -2246,6 +2518,18 @@ fun GalleryApp(intentTick: Int = 0) {
                             showBatchSubtitles = true
                             albumMenuTarget = null
                         }) { Text("批量生成字幕") }
+                        val matchedCustom = GalleryPrefs.customAlbums(context)
+                            .firstOrNull {
+                                it.relativePath.equals(
+                                    album.relativePath, ignoreCase = true
+                                )
+                            }
+                        if (matchedCustom != null) {
+                            TextButton(onClick = {
+                                albumMenuTarget = null
+                                ruleEditorTarget = matchedCustom
+                            }) { Text("自动添加设置") }
+                        }
                         TextButton(onClick = { showDelete = true }) {
                             Text("删除相册（照片保留）", color = MaterialTheme.colorScheme.error)
                         }
@@ -2272,13 +2556,10 @@ fun GalleryApp(intentTick: Int = 0) {
                             val newPath = "Pictures/${renameText.trim()}/"
                             val albumItems = items.filter { it.bucketId == album.bucketId }
                             if (albumItems.isNotEmpty()) {
-                                scope.launch {
-                                    launchConsent(
-                                        MediaRepository.moveToAlbum(
-                                            context, albumItems.map { it.uri }, newPath
-                                        )
-                                    )
-                                }
+                                moveWithFeedback(
+                                    albumItems, newPath, renameText.trim(),
+                                    animateExit = false
+                                )
                             }
                             GalleryPrefs.renameCustomAlbum(context, album.relativePath, renameText)
                             showRename = false
@@ -2299,13 +2580,12 @@ fun GalleryApp(intentTick: Int = 0) {
                         TextButton(onClick = {
                             val albumItems = items.filter { it.bucketId == album.bucketId }
                             if (albumItems.isNotEmpty()) {
-                                scope.launch {
-                                    launchConsent(
-                                        MediaRepository.moveToAlbum(
-                                            context, albumItems.map { it.uri }, "Pictures/", recordRecent = false
-                                        )
-                                    )
-                                }
+                                moveWithFeedback(
+                                    albumItems, "Pictures/", "Pictures",
+                                    animateExit = false,
+                                    successToast = false,
+                                    recordRecent = false
+                                )
                             }
                             GalleryPrefs.removeCustomAlbum(context, album.relativePath)
                             showDelete = false
@@ -2663,6 +2943,8 @@ private fun PhotoGrid(
     columns: Int,
     groupMode: GroupMode,
     selection: Set<Long>,
+    /** Ids playing the move exit animation (shrink + fade). */
+    exitingIds: Set<Long> = emptySet(),
     dragEnabled: Boolean = false,
     /** False during bulk scan inserts: placement springs make
      *  tiles overlap/show stale bitmaps while items stream in. */
@@ -2702,8 +2984,11 @@ private fun PhotoGrid(
         }
     }
     var pinchAccum by remember { mutableFloatStateOf(1f) }
+    // Hard floor/ceiling: a transient bad column count (stale
+    // pref, fold transition) must never collapse the grid.
+    val safeColumns = columns.coerceIn(2, 8)
     LazyVerticalGrid(
-        columns = GridCells.Fixed(columns),
+        columns = GridCells.Fixed(safeColumns),
         state = gridState,
         modifier = Modifier.fillMaxSize()
             .pointerInput(columns) {
@@ -2723,7 +3008,7 @@ private fun PhotoGrid(
     ) {
         grouped.forEach { (label, group) ->
             if (label.isNotEmpty()) {
-                item(span = { GridItemSpan(columns) }, key = "h_$label") {
+                item(span = { GridItemSpan(safeColumns) }, key = "h_$label") {
                     Text(
                         label,
                         color = MaterialTheme.colorScheme.onBackground,
@@ -2739,6 +3024,7 @@ private fun PhotoGrid(
                 GridThumb(
                     item = item,
                     selected = item.id in selection,
+                    exiting = item.id in exitingIds,
                     selection = selection,
                     dragEnabled = dragEnabled,
                     sharedScope = sharedScope,
@@ -2746,12 +3032,18 @@ private fun PhotoGrid(
                     onClick = { onOpen(item) },
                     onLongClick = { onLongPress(item) },
                     modifier = Modifier.animateItem(
+                        // During scan churn every spec is off:
+                        // fade/placement animations restarting on
+                        // each 300ms merge left tiles mid-flight
+                        // (overlapping, half-faded) until scroll.
+                        fadeInSpec = if (animatePlacement) tween(180) else null,
                         placementSpec = if (animatePlacement) {
                             spring(
                                 dampingRatio = Spring.DampingRatioNoBouncy,
                                 stiffness = Spring.StiffnessMediumLow
                             )
-                        } else null
+                        } else null,
+                        fadeOutSpec = if (animatePlacement) tween(250) else null
                     )
                 )
             }
@@ -2764,6 +3056,8 @@ private fun PhotoGrid(
 private fun GridThumb(
     item: MediaItem,
     selected: Boolean,
+    /** True while this tile plays the move exit animation. */
+    exiting: Boolean = false,
     selection: Set<Long> = emptySet(),
     dragEnabled: Boolean = false,
     sharedScope: SharedTransitionScope,
@@ -2782,9 +3076,27 @@ private fun GridThumb(
         }
     }
     val placeholder = MaterialTheme.colorScheme.surfaceVariant
+    // Move exit: shrink + fade so the user sees the photo leave
+    // (matches the organize card fly-out feel). finishMove waits
+    // ~340ms before refreshing the list.
+    val exitScale by animateFloatAsState(
+        targetValue = if (exiting) 0.55f else 1f,
+        animationSpec = tween(300),
+        label = "moveExitScale"
+    )
+    val exitAlpha by animateFloatAsState(
+        targetValue = if (exiting) 0f else 1f,
+        animationSpec = tween(300),
+        label = "moveExitAlpha"
+    )
     Box(
         modifier
             .aspectRatio(1f)
+            .graphicsLayer {
+                scaleX = exitScale
+                scaleY = exitScale
+                alpha = exitAlpha
+            }
             .background(placeholder)
             // Inner screen: long-press drag onto an album rail entry
             // moves the item (or the whole selection).
@@ -3376,7 +3688,10 @@ private fun AlbumRail(
     onBatchSubtitles: (String) -> Unit = {},
     onOpenPeoplePlaces: (String) -> Unit = {},
     onCreateAlbum: () -> Unit,
-    onDropMedia: (List<Long>, String, String) -> Unit
+    onDropMedia: (List<Long>, String, String) -> Unit,
+    autoAlbumKeys: Map<String, Set<String>> = emptyMap(),
+    autoRefresh: Int = 0,
+    onAutoSettings: (com.cjy.gallery.data.CustomAlbum) -> Unit = {}
 ) {
     val context = LocalContext.current
     var collectionMenu by remember { mutableStateOf<CollectionKind?>(null) }
@@ -3391,7 +3706,7 @@ private fun AlbumRail(
     var deleteCustom by remember {
         mutableStateOf<com.cjy.gallery.data.CustomAlbum?>(null)
     }
-    val custom = remember(items, customRefresh) {
+    val custom = remember(items, customRefresh, autoRefresh) {
         GalleryPrefs.customAlbums(context)
     }
     var dropHighlight by remember { mutableStateOf<String?>(null) }
@@ -3625,12 +3940,18 @@ private fun AlbumRail(
                 }
             }
             lazyItems(custom, key = { "c_" + it.relativePath }) { c ->
+                val autoKeys = autoAlbumKeys[c.relativePath] ?: emptySet()
                 val albumItems = items.filter {
-                    it.relativePath.startsWith(c.relativePath, ignoreCase = true)
+                    it.relativePath.startsWith(c.relativePath, ignoreCase = true) ||
+                        it.cacheKey in autoKeys
                 }
                 RailRow(
                     name = c.name,
-                    subtitle = "${albumItems.size} 项 · 长按拖照片到这里移动",
+                    subtitle = if (c.hasAutoRule) {
+                        "${albumItems.size} 项 · 自动添加"
+                    } else {
+                        "${albumItems.size} 项 · 长按拖照片到这里移动"
+                    },
                     coverItem = albumItems.firstOrNull(),
                     selected = albumPathFilter == c.relativePath,
                     dropPath = c.relativePath,
@@ -3701,6 +4022,10 @@ private fun AlbumRail(
                         customMenu = null
                         onBatchSubtitles("path:${c.relativePath}")
                     }) { Text("批量生成字幕") }
+                    TextButton(onClick = {
+                        customMenu = null
+                        onAutoSettings(c)
+                    }) { Text("自动添加设置") }
                     TextButton(onClick = {
                         customMenu = null
                         deleteCustom = c
@@ -3793,7 +4118,10 @@ private fun AlbumList(
     onOpenHidden: () -> Unit,
     onAlbumMenu: (com.cjy.gallery.data.Album) -> Unit,
     onBatchSubtitles: (String) -> Unit = {},
-    onOpenPeoplePlaces: (String) -> Unit = {}
+    onOpenPeoplePlaces: (String) -> Unit = {},
+    autoAlbumKeys: Map<String, Set<String>> = emptyMap(),
+    autoRefresh: Int = 0,
+    onAutoSettings: (com.cjy.gallery.data.CustomAlbum) -> Unit = {}
 ) {
     val context = LocalContext.current
     // 人物/地点/场景 summary, refreshed when the library or the
@@ -3802,8 +4130,13 @@ private fun AlbumList(
         mutableStateOf<com.cjy.gallery.data.PeoplePlaces.Summary?>(null)
     }
     val ppState by com.cjy.gallery.data.PeoplePlaces.state.collectAsState()
+    var ppSnapshot by remember {
+        mutableStateOf<com.cjy.gallery.data.PeoplePlaces.Snapshot?>(null)
+    }
     LaunchedEffect(items, ppState.running) {
         ppSummary = com.cjy.gallery.data.PeoplePlaces.summary(context, items)
+        ppSnapshot =
+            com.cjy.gallery.data.PeoplePlaces.loadSnapshot(context, items)
     }
     // Long-press menus for smart collections / custom albums
     // (system albums use the host menu). Custom albums get
@@ -3823,7 +4156,7 @@ private fun AlbumList(
     }
     // Re-read custom albums whenever items change so a just-created album
     // appears without leaving the tab.
-    val custom = remember(items, customRefresh) {
+    val custom = remember(items, customRefresh, autoRefresh) {
         GalleryPrefs.customAlbums(context)
     }
     val collections = listOf(
@@ -3979,8 +4312,10 @@ private fun AlbumList(
         // M20: custom albums always render, with live count/cover — they
         // used to vanish from "我的相册" as soon as photos moved in.
         items(custom, key = { "c_" + it.relativePath }) { c ->
+            val autoKeys = autoAlbumKeys[c.relativePath] ?: emptySet()
             val albumItems = items.filter {
-                it.relativePath.startsWith(c.relativePath, ignoreCase = true)
+                it.relativePath.startsWith(c.relativePath, ignoreCase = true) ||
+                    it.cacheKey in autoKeys
             }
             AlbumCard(
                 name = c.name,
@@ -3991,6 +4326,9 @@ private fun AlbumList(
                 },
                 coverItem = albumItems.firstOrNull(),
                 count = albumItems.size,
+                badge = com.cjy.gallery.data.AutoAlbums.badgeLabel(
+                    c, ppSnapshot
+                ),
                 onClick = { onOpenPath(c.relativePath) },
                 onLongClick = { customMenu = c }
             )
@@ -4049,6 +4387,10 @@ private fun AlbumList(
                         customMenu = null
                         onBatchSubtitles("path:${c.relativePath}")
                     }) { Text("批量生成字幕") }
+                    TextButton(onClick = {
+                        customMenu = null
+                        onAutoSettings(c)
+                    }) { Text("自动添加设置") }
                     TextButton(onClick = {
                         customMenu = null
                         deleteCustom = c
@@ -4136,6 +4478,7 @@ private fun AlbumCard(
     coverItem: MediaItem?,
     lockIcon: Boolean = false,
     count: Int? = null,
+    badge: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -4190,6 +4533,23 @@ private fun AlbumCard(
                         modifier = Modifier.size(36.dp)
                     )
                 }
+            }
+            if (badge != null) {
+                Text(
+                    badge,
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .background(
+                            MaterialTheme.colorScheme.primary
+                                .copy(alpha = 0.85f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
             }
             if (count != null && count > 0) {
                 Text(
@@ -5899,14 +6259,17 @@ private fun applyFilters(
     collection: CollectionKind?,
     query: String,
     type: TypeFilter,
-    sort: SortMode
+    sort: SortMode,
+    // 自动添加虚拟成员（cacheKey 集合），仅相册详情按路径打开时传入。
+    autoKeys: Set<String> = emptySet()
 ): List<MediaItem> {
     var result = items
     if (albumFilter != null) result = result.filter { it.bucketId == albumFilter }
     if (albumPathFilter != null) {
         result = result.filter {
             it.relativePath.equals(albumPathFilter, ignoreCase = true) ||
-                it.relativePath.startsWith(albumPathFilter, ignoreCase = true)
+                it.relativePath.startsWith(albumPathFilter, ignoreCase = true) ||
+                it.cacheKey in autoKeys
         }
     }
     result = when (collection) {
