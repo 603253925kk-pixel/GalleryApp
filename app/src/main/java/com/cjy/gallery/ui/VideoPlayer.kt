@@ -2872,20 +2872,31 @@ private data class SubtitleLine(val text: String, val main: Boolean)
  */
 @Composable
 private fun SubtitleBlock(lines: List<SubtitleLine>, fontSize: Float, bgAlpha: Float) {
+    // Display caps (2026-12-20 field report): a degenerate cue with
+    // hundreds of repeated characters covered half the screen. Each
+    // line shows at most 2 wrapped rows with ellipsis, at most 2
+    // lines render, and the whole block stays within ~18% of the
+    // screen height. The relay also collapses repeats server-side;
+    // this guards embedded/legacy cues too.
+    val screenHeightDp =
+        androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
     Column(
         Modifier
+            .heightIn(max = (screenHeightDp * 0.18f).dp)
             .background(Color.Black.copy(alpha = bgAlpha), RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        lines.forEach { line ->
+        lines.take(2).forEach { line ->
             Text(
                 line.text,
                 color = if (line.main) Color.White else Color.White.copy(alpha = 0.75f),
                 fontSize = if (line.main) fontSize.sp else (fontSize * 0.78f).sp,
                 fontWeight = if (line.main) FontWeight.SemiBold else FontWeight.Normal,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                maxLines = 2,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
             )
         }
     }
