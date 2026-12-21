@@ -41,6 +41,8 @@ object LibrarySnapshot {
                         .put("h", item.height)
                         .put("badge", item.badge ?: JSONObject.NULL)
                         .put("playable", item.playable)
+                        .put("grd", item.gameResidueDir ?: JSONObject.NULL)
+                        .put("grr", item.gameResidueRoot ?: JSONObject.NULL)
                 )
             }
             file(context).writeText(arr.toString())
@@ -103,7 +105,11 @@ object LibrarySnapshot {
                         width = o.optInt("w"),
                         height = o.optInt("h"),
                         badge = if (o.isNull("badge")) null else o.optString("badge"),
-                        playable = o.optBoolean("playable", true)
+                        playable = o.optBoolean("playable", true),
+                        gameResidueDir = if (o.isNull("grd")) null
+                        else o.optString("grd"),
+                        gameResidueRoot = if (o.isNull("grr")) null
+                        else o.optString("grr")
                     )
                 )
             }

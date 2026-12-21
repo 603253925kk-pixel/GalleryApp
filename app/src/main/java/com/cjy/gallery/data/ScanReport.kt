@@ -19,6 +19,12 @@ object ScanReport {
         val noneRecovered: Int = 0,
         /** IMAGE/VIDEO rows rejected by extension/header validation. */
         val typeRejected: Int = 0,
+        /** Media hidden as installed-game data (never shown). */
+        val gameHidden: Int = 0,
+        /** Orphan game-residue folders (uninstalled games' leftovers). */
+        val gameResidueDirs: Int = 0,
+        /** Total bytes across orphan game-residue folders. */
+        val gameResidueBytes: Long = 0L,
         val walkCount: Int = 0,
         val safCount: Int = 0,
         val total: Int = 0,
@@ -62,6 +68,9 @@ object ScanReport {
                 mediaStoreCount = o.optInt("mediaStore"),
                 noneRecovered = o.optInt("noneRecovered"),
                 typeRejected = o.optInt("typeRejected"),
+                gameHidden = o.optInt("gameHidden"),
+                gameResidueDirs = o.optInt("gameResidueDirs"),
+                gameResidueBytes = o.optLong("gameResidueBytes"),
                 walkCount = o.optInt("walk"),
                 safCount = o.optInt("saf"),
                 total = o.optInt("total"),
@@ -85,6 +94,9 @@ object ScanReport {
             .put("mediaStore", report.mediaStoreCount)
             .put("noneRecovered", report.noneRecovered)
             .put("typeRejected", report.typeRejected)
+            .put("gameHidden", report.gameHidden)
+            .put("gameResidueDirs", report.gameResidueDirs)
+            .put("gameResidueBytes", report.gameResidueBytes)
             .put("walk", report.walkCount)
             .put("saf", report.safCount)
             .put("total", report.total)
@@ -93,5 +105,69 @@ object ScanReport {
             .put("lastScanMs", report.lastScanMs)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY, o.toString()).apply()
+        writeExternalSummary(context, report)
+    }
+
+    /**
+     * Refresh only the game-recognition numbers (classification
+     * runs on every reload, not just full scans) without touching
+     * the last-scan timestamp or per-source counts.
+     */
+    fun updateGameStats(
+        context: Context,
+        gameHidden: Int,
+        gameResidueDirs: Int,
+        gameResidueBytes: Long
+    ) {
+        val cur = _report.value
+        if (cur.gameHidden == gameHidden &&
+            cur.gameResidueDirs == gameResidueDirs &&
+            cur.gameResidueBytes == gameResidueBytes
+        ) return
+        save(
+            context,
+            cur.copy(
+                gameHidden = gameHidden,
+                gameResidueDirs = gameResidueDirs,
+                gameResidueBytes = gameResidueBytes
+            )
+        )
+    }
+
+    /**
+     * Mirror the report (plus orphan game dirs) into the app's
+     * external files dir as scan-summary.json, so the numbers the
+     * user sees in Settings can be verified from outside the app.
+     */
+    private fun writeExternalSummary(context: Context, report: Report) {
+        runCatching {
+            val dir = context.getExternalFilesDir(null) ?: return
+            val orphans = org.json.JSONArray()
+            GameDataDetector.orphanDirs.value.forEach { d ->
+                orphans.put(
+                    JSONObject()
+                        .put("path", d.path)
+                        .put("name", d.displayName)
+                        .put("bytes", d.totalBytes)
+                        .put("files", d.fileCount)
+                        .put("media", d.mediaCount)
+                        .put("reason", d.reason)
+                )
+            }
+            val o = JSONObject()
+                .put("mediaStore", report.mediaStoreCount)
+                .put("noneRecovered", report.noneRecovered)
+                .put("typeRejected", report.typeRejected)
+                .put("gameHidden", report.gameHidden)
+                .put("gameResidueDirs", report.gameResidueDirs)
+                .put("gameResidueBytes", report.gameResidueBytes)
+                .put("walk", report.walkCount)
+                .put("saf", report.safCount)
+                .put("total", report.total)
+                .put("dirs", report.dirsScanned)
+                .put("lastScanMs", report.lastScanMs)
+                .put("orphanGameDirs", orphans)
+            java.io.File(dir, "scan-summary.json").writeText(o.toString())
+        }
     }
 }

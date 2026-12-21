@@ -98,6 +98,13 @@ import kotlin.math.roundToInt
 
 enum class OrganizeAction { KEEP, TRASH, FAVORITE, MOVE }
 
+private fun formatResidueSize(bytes: Long): String = when {
+    bytes >= 1_073_741_824L -> "%.2f GB".format(bytes / 1_073_741_824.0)
+    bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
+    bytes >= 1024L -> "%.1f KB".format(bytes / 1024.0)
+    else -> "$bytes B"
+}
+
 data class LastAction(
     val item: MediaItem,
     val action: OrganizeAction,
@@ -137,6 +144,10 @@ fun OrganizeMode(
     session: OrganizeSessionState,
     albumPaths: List<Pair<String, String>>, // (display name, relativePath)
     onTrash: (MediaItem) -> Unit,
+    // Trash the whole orphan game-residue folder of the current
+    // card (one trash entry, restorable). Only offered on cards
+    // tagged 游戏残留.
+    onTrashGameFolder: (MediaItem) -> Unit = {},
     onFavorite: (MediaItem) -> Unit,
     onMove: (MediaItem, String) -> Unit,
     onBackup: (MediaItem) -> Unit = {},
@@ -162,6 +173,8 @@ fun OrganizeMode(
     val history = session.history
     val lastAction = history.lastOrNull()
     var showAlbumPicker by remember { mutableStateOf(false) }
+    // Orphan game-residue card awaiting whole-folder trash confirm.
+    var pendingGameFolder by remember { mutableStateOf<MediaItem?>(null) }
     // Undo in flight: the reversal (restore/unfavorite/move-back)
     // lands asynchronously — direct write, consent dialog, then
     // reload. Build-87: index and history only commit once the
@@ -226,6 +239,15 @@ fun OrganizeMode(
                 snapItem.filePath ?: snapItem.relativePath
             )
         ) {
+            index++
+            return@LaunchedEffect
+        }
+        // Game-residue cards whose whole folder was trashed:
+        // skip silently too — per-item undo cannot restore one
+        // file out of a folder entry (restore lives in the
+        // trash tab, for the folder as a whole).
+        val residueRoot = snapItem.gameResidueRoot
+        if (residueRoot != null && !java.io.File(residueRoot).exists()) {
             index++
             return@LaunchedEffect
         }
@@ -618,6 +640,31 @@ fun OrganizeMode(
                         }
                     }
                 }
+                // Orphan game-residue badge on the card itself.
+                if (cur.gameResidueDir != null) {
+                    Row(
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Filled.Folder,
+                            contentDescription = null,
+                            tint = Color(0xFFFFCC80),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "游戏残留",
+                            color = Color(0xFFFFCC80),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
                 // Build-40: explicit "open" affordance (tap target
                 // mirrors tapping anywhere on the card).
                 IconButton(
@@ -679,6 +726,48 @@ fun OrganizeMode(
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 16.dp)
         )
+        // Orphan game residue: badge + whole-folder trash. The
+        // folder belongs to a game that is no longer installed,
+        // so deleting it folder-by-folder frees the space
+        // without hundreds of single-card swipes.
+        if (current.gameResidueDir != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.errorContainer)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Folder,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "游戏残留 · ${current.gameResidueDir}",
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = { pendingGameFolder = current },
+                    enabled = !exiting && pendingUndo == null
+                ) {
+                    Text(
+                        "删除整个文件夹",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
         Spacer(Modifier.height(8.dp))
 
         // Portrait (cover screen): the recent-move quick row sits
@@ -741,6 +830,35 @@ fun OrganizeMode(
             color = Color.Gray,
             style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 10.dp)
+        )
+    }
+
+    pendingGameFolder?.let { target ->
+        val dirInfo = com.cjy.gallery.data.GameDataDetector.orphanDirs.value
+            .firstOrNull { it.path == target.gameResidueRoot }
+        AlertDialog(
+            onDismissRequest = { pendingGameFolder = null },
+            title = { Text("删除整个游戏残留文件夹？", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "「${target.gameResidueDir}」是已卸载游戏留下的文件夹" +
+                        (dirInfo?.let {
+                            "，共 ${it.fileCount} 个文件（其中图片/视频 ${it.mediaCount} 个），" +
+                                "占用 ${formatResidueSize(it.totalBytes)}"
+                        } ?: "") +
+                        "。整个文件夹将移入回收站，在回收站里可以恢复；" +
+                        "彻底删除需要在回收站里再确认。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingGameFolder = null
+                    onTrashGameFolder(target)
+                }) { Text("移入回收站", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingGameFolder = null }) { Text("取消") }
+            }
         )
     }
 

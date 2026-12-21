@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -144,7 +145,10 @@ fun SettingsScreen(
     onOpenNetworkVideo: (String) -> Unit,
     onThemeChanged: () -> Unit = {},
     onOpenDefaultPage: () -> Unit = {},
-    onBatchSubtitles: () -> Unit = {}
+    onBatchSubtitles: () -> Unit = {},
+    // Orphan game-residue folders were trashed from the residue
+    // list: the library must reload so their media leaves.
+    onGameResidueChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -171,6 +175,7 @@ fun SettingsScreen(
     var networkUrl by remember { mutableStateOf("") }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showCrashLog by remember { mutableStateOf(false) }
+    var showGameResidue by remember { mutableStateOf(false) }
 
     val subPrefs = remember {
         context.getSharedPreferences("subtitle_settings", android.content.Context.MODE_PRIVATE)
@@ -713,6 +718,32 @@ fun SettingsScreen(
                                     "去重后总共 ${scanReport.total} 个照片和视频",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
                             )
+                            // Game-data recognition: installed games'
+                            // media is hidden (防误删); uninstalled
+                            // games' leftovers are listed for cleanup.
+                            if (scanReport.gameHidden > 0) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "已隐藏游戏文件 ${scanReport.gameHidden} 个" +
+                                        "（已安装游戏的资源不显示，防止误删）",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                            if (scanReport.gameResidueDirs > 0) {
+                                Spacer(Modifier.height(4.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "游戏残留：${scanReport.gameResidueDirs} 个文件夹，" +
+                                            "共 ${formatBytes(scanReport.gameResidueBytes)}",
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = { showGameResidue = true }) {
+                                        Text("查看残留清单")
+                                    }
+                                }
+                            }
                             if (scanReport.skippedByExt.isNotEmpty()) {
                                 Spacer(Modifier.height(6.dp))
                                 Text("跳过的文件（不是照片/视频）：", color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium)
@@ -1267,6 +1298,12 @@ fun SettingsScreen(
         }
     }
 
+    if (showGameResidue) {
+        GameResidueDialog(
+            onDismiss = { showGameResidue = false },
+            onTrashed = onGameResidueChanged
+        )
+    }
     if (showDiagnostics) {
         PlaybackDiagnosticsScreen(onClose = { showDiagnostics = false })
     }
@@ -1703,5 +1740,203 @@ fun DuplicatesScreen(
                 }
             }
         }
+    }
+}
+
+/**
+ * Orphan game-residue list (from the scan report): folders left
+ * behind by games that are no longer installed, largest first.
+ * Selected folders trash as whole units (restorable from the
+ * trash tab); permanent deletion stays behind the trash tab's
+ * confirm dialog, per the app-wide trash rules.
+ */
+@Composable
+private fun GameResidueDialog(
+    onDismiss: () -> Unit,
+    onTrashed: () -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val orphanDirs by com.cjy.gallery.data.GameDataDetector.orphanDirs
+        .collectAsState()
+    var selected by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf<Set<String>>(emptySet())
+    }
+    var initialized by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
+    var confirmTrash by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
+    var trashing by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
+    // Fresh sizes on open; default-select everything once.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val fresh = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.cjy.gallery.data.GameDataDetector.refreshOrphanStats(context)
+        }
+        if (!initialized) {
+            selected = fresh.map { it.path }.toSet()
+            initialized = true
+        }
+    }
+    val totalSelectedBytes = orphanDirs
+        .filter { it.path in selected }.sumOf { it.totalBytes }
+    AlertDialog(
+        onDismissRequest = { if (!trashing) onDismiss() },
+        title = { Text("游戏残留清单", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column {
+                Text(
+                    "这些文件夹属于已经卸载的游戏，删掉可以腾出空间。" +
+                        "删除会先移入回收站，可以恢复；彻底删除在回收站里确认。",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(8.dp))
+                if (orphanDirs.isEmpty()) {
+                    Text(
+                        "没有游戏残留了。",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "共 ${orphanDirs.size} 个文件夹 · " +
+                                formatBytes(orphanDirs.sumOf { it.totalBytes }),
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            selected = if (selected.size == orphanDirs.size) {
+                                emptySet()
+                            } else {
+                                orphanDirs.map { it.path }.toSet()
+                            }
+                        }) {
+                            Text(
+                                if (selected.size == orphanDirs.size) "全不选"
+                                else "全选"
+                            )
+                        }
+                    }
+                    LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                        items(orphanDirs, key = { it.path }) { dir ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable {
+                                        selected = if (dir.path in selected) {
+                                            selected - dir.path
+                                        } else selected + dir.path
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = dir.path in selected,
+                                    onCheckedChange = { checked ->
+                                        selected = if (checked) {
+                                            selected + dir.path
+                                        } else selected - dir.path
+                                    }
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        dir.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        dir.path,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        "${formatBytes(dir.totalBytes)} · " +
+                                            "${dir.fileCount} 个文件（图片/视频 ${dir.mediaCount}）· " +
+                                            dir.reason,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { confirmTrash = true },
+                enabled = selected.isNotEmpty() && !trashing
+            ) {
+                Text(
+                    "删除所选（${formatBytes(totalSelectedBytes)}）",
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !trashing) {
+                Text("关闭")
+            }
+        }
+    )
+    if (confirmTrash) {
+        AlertDialog(
+            onDismissRequest = { confirmTrash = false },
+            title = { Text("移入回收站？", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "所选 ${selected.size} 个游戏残留文件夹（共 " +
+                        "${formatBytes(totalSelectedBytes)}）将移入回收站，" +
+                        "在回收站里可以恢复。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmTrash = false
+                    trashing = true
+                    scope.launch {
+                        var failed = 0
+                        val targets = orphanDirs.filter { it.path in selected }
+                        for (dir in targets) {
+                            val ok = kotlinx.coroutines.withContext(
+                                kotlinx.coroutines.Dispatchers.IO
+                            ) {
+                                com.cjy.gallery.data.AppTrash
+                                    .trashFolder(context, dir.path)
+                            }
+                            if (ok) {
+                                kotlinx.coroutines.withContext(
+                                    kotlinx.coroutines.Dispatchers.IO
+                                ) {
+                                    com.cjy.gallery.data.GameDataDetector
+                                        .forgetOrphan(context, dir.path)
+                                }
+                            } else failed++
+                        }
+                        trashing = false
+                        selected = emptySet()
+                        android.widget.Toast.makeText(
+                            context,
+                            if (failed == 0) "已移入回收站"
+                            else "有 $failed 个文件夹没能移入回收站",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        onTrashed()
+                        if (com.cjy.gallery.data.GameDataDetector
+                                .orphanDirs.value.isEmpty()
+                        ) onDismiss()
+                    }
+                }) { Text("移入回收站", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmTrash = false }) { Text("取消") }
+            }
+        )
     }
 }

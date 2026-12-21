@@ -37,7 +37,11 @@ data class MediaItem(
     val width: Int = 0,
     val height: Int = 0,
     val badge: String? = null,
-    val playable: Boolean = true
+    val playable: Boolean = true,
+    /** Orphan game-residue folder display name, when tagged. */
+    val gameResidueDir: String? = null,
+    /** Absolute path of the orphan game-residue root folder. */
+    val gameResidueRoot: String? = null
 ) {
     val displayDateMs: Long get() = if (dateTakenMs > 0) dateTakenMs else dateAddedSec * 1000
     val size: Long get() = sizeBytes
@@ -146,6 +150,11 @@ object MediaRepository {
      */
     @Volatile
     var lastTypeRejected: Int = 0
+        private set
+
+    /** Media hidden as installed-game data in the most recent load. */
+    @Volatile
+    var lastGameHidden: Int = 0
         private set
 
     suspend fun loadMedia(context: Context, trashedOnly: Boolean = false): List<MediaItem> =
@@ -360,7 +369,18 @@ object MediaRepository {
             lastTypeRejected = typeRejected
         }
         runCatching { indexCache?.close() }
-        return items.sortedByDescending { it.displayDateMs }
+        val sorted = items.sortedByDescending { it.displayDateMs }
+        if (trashedOnly) return sorted
+        // Game-data recognition: hide installed games' media so it
+        // can never be deleted by mistake; tag orphan residue from
+        // uninstalled games (2026-12-21 user request). Cached per
+        // directory, so this stays cheap on plain reloads. Never
+        // let a detector failure break the library load.
+        val classified = runCatching {
+            GameDataDetector.classify(context, sorted)
+        }.getOrNull() ?: return sorted
+        lastGameHidden = classified.hiddenCount
+        return classified.items
     }
 
     fun albumsOf(items: List<MediaItem>): List<Album> =
