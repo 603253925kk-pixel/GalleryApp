@@ -259,6 +259,21 @@ object Transcriber {
         return false
     }
 
+    /**
+     * Delete every generated-subtitle cache for this video (all
+     * model tiers). After this, generation runs fresh instead of
+     * hitting the old model's cache — the user's route to
+     * regenerate with a newer model. Returns files deleted.
+     */
+    fun deleteCachedSubtitles(context: Context, cacheKey: String): Int {
+        var deleted = 0
+        for (model in AsrModel.entries) {
+            val f = cacheFile(context, cacheKey, model)
+            if (f.exists() && f.delete()) deleted++
+        }
+        return deleted
+    }
+
     suspend fun transcribeVideo(
         context: Context,
         uri: android.net.Uri,
