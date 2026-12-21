@@ -456,6 +456,17 @@ object GameDataDetector {
             val path = item.filePath ?: continue
             if (ownDataPrefix != null && path.startsWith(ownDataPrefix)) continue
             val (rootPath, pkg) = packageRootOf(path) ?: continue
+            // User-download subtrees inside a package dir （迅雷 /
+            // 百度网盘 …/files/Download) are user content, not
+            // game resources: never claim them, whatever the
+            // package's install state.
+            val belowPkg = path.removePrefix(rootPath)
+                .split('/').filter { it.isNotEmpty() }
+            if (belowPkg.any {
+                    it.equals("download", true) ||
+                        it.equals("downloads", true)
+                }
+            ) continue
             routeARoots[rootPath] = pkg
             itemRoot[item.id] = rootPath
         }
