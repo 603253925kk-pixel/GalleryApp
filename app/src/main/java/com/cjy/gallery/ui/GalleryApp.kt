@@ -202,6 +202,7 @@ import com.cjy.gallery.data.GroupMode
 import com.cjy.gallery.data.MediaItem
 import com.cjy.gallery.data.MediaOps
 import com.cjy.gallery.data.MediaRepository
+import com.cjy.gallery.data.dedupedForDisplay
 import com.cjy.gallery.data.SortMode
 import com.cjy.gallery.data.ThemeMode
 import com.cjy.gallery.data.ThumbLoader
@@ -395,6 +396,9 @@ fun GalleryApp(intentTick: Int = 0) {
                     .filter {
                         GalleryPrefs.organizeKey(it.id, it.sizeBytes, it.dateAddedSec) !in organized
                     }
+                    // One card per content: physical copies （按人+按玩法）
+                    // count once in the queue and its progress total.
+                    .dedupedForDisplay()
             )
             organizeSessionKey = key
         }
@@ -1278,12 +1282,17 @@ fun GalleryApp(intentTick: Int = 0) {
             items, albumFilter, albumPathFilter, collectionFilter,
             searchQuery, typeFilter, sortMode, autoAlbumKeys
         ) {
+            // Display de-duplication (2026-12-21): the collection's
+            // 按人+按玩法 physical copies of one file used to render
+            // as several identical tiles. Collapse by content
+            // fingerprint; selection/select-all share this list, so
+            // they stay consistent.
             applyFilters(
                 items, albumFilter, albumPathFilter, collectionFilter,
                 searchQuery, typeFilter, sortMode,
                 autoKeys = albumPathFilter?.let { autoAlbumKeys[it] }
                     ?: emptySet()
-            )
+            ).dedupedForDisplay()
         }
 
         // ---- Foldable two-pane pieces (inner screen) ----

@@ -1424,14 +1424,11 @@ fun VideoThumb(item: MediaItem) {
         }
         bmp = withContext(Dispatchers.IO) {
             try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    context.contentResolver.loadThumbnail(item.uri, Size(720, 720), null)
-                } else {
-                    val opts = BitmapFactory.Options()
-                    context.contentResolver.openInputStream(item.uri)?.use {
-                        BitmapFactory.decodeStream(it, null, opts)
-                    }
-                }
+                // Full fallback chain (disk cache → MediaStore thumb →
+                // MediaMetadataRetriever mid-frame → mpv). The old
+                // loadThumbnail-only path latched "封面无法显示" on
+                // files MediaStore had not thumbnailed yet (2026-12-21).
+                com.cjy.gallery.data.ThumbLoader.loadCover(context, item)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // Swallowing cancellation here flipped the card
                 // into a false "broken" state while being swiped

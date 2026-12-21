@@ -24,6 +24,7 @@ import java.security.MessageDigest
  */
 object ThumbLoader {
     private const val THUMB_PX = 360
+    private const val COVER_PX = 720
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(4))
     // maxMemory/16 (~32MB on a 512MB heap): this cache stacks on
     // top of Coil's memory cache, and thumbnails also live in the
@@ -49,12 +50,16 @@ object ThumbLoader {
     }
     private val inFlight = mutableMapOf<String, Deferred<Bitmap?>>()
 
-    // Files that produced no thumbnail this session: don't retry them
-    // on every scroll pass (mpv probes are expensive).
-    private val failedKeys = java.util.Collections.synchronizedSet(HashSet<String>())
+    // Files that produced no thumbnail recently: don't retry them on
+    // every scroll pass (mpv probes are expensive), but DO retry after
+    // a cooldown — a file copied in by curl may simply not have a
+    // MediaStore thumbnail yet, and latching the failure for the whole
+    // session left permanent gray tiles (2026-12-21 cover bug).
+    private val failedAt = java.util.Collections.synchronizedMap(HashMap<String, Long>())
+    private const val FAIL_RETRY_MS = 60_000L
 
-    private fun key(item: MediaItem): String =
-        "v2_${item.id}_${item.sizeBytes}_${item.dateAddedSec}_${item.filePath?.hashCode() ?: 0}"
+    private fun key(item: MediaItem, px: Int = THUMB_PX): String =
+        "v2_${item.id}_${item.sizeBytes}_${item.dateAddedSec}_${item.filePath?.hashCode() ?: 0}_$px"
 
     private fun diskFile(context: Context, key: String): File {
         val dir = File(context.cacheDir, "thumbs").apply { mkdirs() }
@@ -65,13 +70,33 @@ object ThumbLoader {
 
     fun peek(item: MediaItem): Bitmap? = memCache.get(key(item))
 
-    suspend fun load(context: Context, item: MediaItem): Bitmap? {
-        val k = key(item)
+    suspend fun load(context: Context, item: MediaItem): Bitmap? =
+        loadPx(context, item, THUMB_PX, retryFailedNow = false)
+
+    /**
+     * Large cover for organize cards / detail surfaces. Same pipeline
+     * as [load] but at cover resolution, and a recent failure does not
+     * block the retry: re-entering the card re-attempts extraction
+     * instead of latching the broken state.
+     */
+    suspend fun loadCover(context: Context, item: MediaItem): Bitmap? =
+        loadPx(context, item, COVER_PX, retryFailedNow = true)
+
+    private suspend fun loadPx(
+        context: Context,
+        item: MediaItem,
+        px: Int,
+        retryFailedNow: Boolean
+    ): Bitmap? {
+        val k = key(item, px)
         memCache.get(k)?.let { return it }
-        if (k in failedKeys) return null
+        val failedTs = failedAt[k]
+        if (failedTs != null && !retryFailedNow &&
+            System.currentTimeMillis() - failedTs < FAIL_RETRY_MS
+        ) return null
         val deferred = synchronized(inFlight) {
             inFlight.getOrPut(k) {
-                scope.async { loadInternal(context, item, k) }
+                scope.async { loadInternal(context, item, k, px) }
             }
         }
         return try {
@@ -81,7 +106,12 @@ object ThumbLoader {
         }
     }
 
-    private suspend fun loadInternal(context: Context, item: MediaItem, k: String): Bitmap? {
+    private suspend fun loadInternal(
+        context: Context,
+        item: MediaItem,
+        k: String,
+        px: Int
+    ): Bitmap? {
         // 1) Disk cache
         val disk = diskFile(context, k)
         if (disk.exists() && disk.length() > 0) {
@@ -94,16 +124,20 @@ object ThumbLoader {
         var bmp: Bitmap? = null
         if (item.uri.scheme == "content") {
             bmp = runCatching {
-                context.contentResolver.loadThumbnail(item.uri, Size(THUMB_PX, THUMB_PX), null)
+                context.contentResolver.loadThumbnail(item.uri, Size(px, px), null)
             }.getOrNull()
         }
-        // 3) Fallback decode at grid size
+        // 3) Fallback decode: videos extract a mid-point frame via
+        // MediaMetadataRetriever (first frames are often black or
+        // missing entirely on freshly copied files).
         if (bmp == null) {
-            bmp = if (item.isVideo) videoFrame(context, item) else decodeImage(context, item)
+            bmp = if (item.isVideo) videoFrame(context, item, px)
+            else decodeImage(context, item)
         }
         if (bmp != null) {
-            val scaled = scaleTo(bmp, THUMB_PX)
+            val scaled = scaleTo(bmp, px)
             memCache.put(k, scaled)
+            failedAt.remove(k)
             runCatching {
                 FileOutputStream(disk).use {
                     scaled.compress(Bitmap.CompressFormat.JPEG, 80, it)
@@ -112,7 +146,7 @@ object ThumbLoader {
             }
             return scaled
         }
-        failedKeys.add(k)
+        failedAt[k] = System.currentTimeMillis()
         return null
     }
 
@@ -158,8 +192,11 @@ object ThumbLoader {
         }
     }.getOrNull()
 
-    private fun videoFrame(context: Context, item: MediaItem): Bitmap? {
+    private fun videoFrame(context: Context, item: MediaItem, px: Int): Bitmap? {
         val r = MediaMetadataRetriever()
+        // Mid-point frame first: frame 0 is black on many clips and
+        // some containers refuse t=0 extraction outright.
+        val midUs = if (item.durationMs > 0) item.durationMs * 500 else 0L
         return try {
             when {
                 item.uri.scheme == "http" || item.uri.scheme == "https" ->
@@ -168,7 +205,10 @@ object ThumbLoader {
                 else -> r.setDataSource(context, item.uri)
             }
             r.getScaledFrameAtTime(
-                0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, THUMB_PX, THUMB_PX
+                midUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, px, px
+            ) ?: r.getFrameAtTime(midUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: r.getScaledFrameAtTime(
+                0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, px, px
             ) ?: r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         } catch (e: Exception) {
             null

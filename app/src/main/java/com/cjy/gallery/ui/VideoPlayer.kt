@@ -2672,6 +2672,37 @@ fun VideoPlayer(
                             onClick = { subtitlePicker.launch(arrayOf("*/*")) },
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("选择字幕文件…") }
+                        HorizontalDivider(color = Color.DarkGray)
+                        Text(
+                            "字幕列表（点一句跳播）", color = Color.White,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        val listCues = subtitleTracks.getOrNull(activeTrack)?.second
+                        when {
+                            embeddedActive -> Text(
+                                "内嵌字幕暂不支持列表跳播",
+                                color = Color.Gray,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            listCues.isNullOrEmpty() -> Text(
+                                "暂无字幕：生成或选择字幕文件后，这里会出现可点跳播的字幕列表",
+                                color = Color.Gray,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            else -> SubtitleCueList(
+                                cues = listCues,
+                                positionState = positionState,
+                                subOffsetMs = subOffsetMs,
+                                subtitleMode = subtitleMode,
+                                modifier = Modifier.weight(1f),
+                                onSeek = { cue ->
+                                    player.seekTo(
+                                        (cue.startMs + subOffsetMs).coerceAtLeast(0)
+                                    )
+                                    player.play()
+                                }
+                            )
+                        }
                         if (activeTrack >= 0 && !embeddedActive) {
                             androidx.compose.material3.OutlinedButton(
                                 onClick = {
@@ -2863,6 +2894,98 @@ private suspend fun captureEnhancedFrame(
 }
 
 /** One rendered subtitle line; [main] lines are full-size semibold. */
+/**
+ * Tappable subtitle cue list (2026-12-21): tap a line to seek the
+ * video to that line; the playing line is highlighted and the list
+ * auto-scrolls to follow it. A manual scroll pauses following for
+ * a few seconds so the list never fights the user's finger.
+ */
+@Composable
+private fun SubtitleCueList(
+    cues: List<com.cjy.gallery.subtitle.SubtitleCue>,
+    positionState: androidx.compose.runtime.MutableLongState,
+    subOffsetMs: Long,
+    subtitleMode: com.cjy.gallery.subtitle.SubtitleMode,
+    modifier: Modifier = Modifier,
+    onSeek: (com.cjy.gallery.subtitle.SubtitleCue) -> Unit
+) {
+    val listState = rememberLazyListState()
+    val currentIndex by remember(cues, subOffsetMs) {
+        derivedStateOf {
+            val pos = positionState.longValue - subOffsetMs
+            cues.indexOfFirst { pos in it.startMs..it.endMs }
+        }
+    }
+    var followPausedUntil by remember { mutableLongStateOf(0L) }
+    var autoScrolling by remember { mutableStateOf(false) }
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress && !autoScrolling) {
+            followPausedUntil = System.currentTimeMillis() + 5_000
+        }
+    }
+    LaunchedEffect(currentIndex) {
+        if (currentIndex >= 0 &&
+            System.currentTimeMillis() >= followPausedUntil
+        ) {
+            autoScrolling = true
+            try {
+                listState.animateScrollToItem(currentIndex)
+            } finally {
+                autoScrolling = false
+            }
+        }
+    }
+    androidx.compose.foundation.lazy.LazyColumn(modifier) {
+        androidx.compose.foundation.lazy.itemsIndexed(
+            cues, key = { idx, cue -> "$idx-${cue.startMs}" }
+        ) { idx, cue ->
+            val active = idx == currentIndex
+            Row(
+                Modifier.fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .background(
+                        if (active) Color.White.copy(alpha = 0.12f)
+                        else Color.Transparent
+                    )
+                    .clickable { onSeek(cue) }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    formatTime(cue.startMs),
+                    color = if (active) MaterialTheme.colorScheme.primary
+                    else Color.Gray,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    val mainText = when (subtitleMode) {
+                        com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL -> cue.text
+                        else -> cue.translated ?: cue.text
+                    }
+                    Text(
+                        mainText,
+                        color = if (active) Color.White else Color.LightGray,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2
+                    )
+                    if (subtitleMode ==
+                        com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL &&
+                        cue.translated != null
+                    ) {
+                        Text(
+                            cue.text,
+                            color = Color.Gray,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 private data class SubtitleLine(val text: String, val main: Boolean)
 
 /**

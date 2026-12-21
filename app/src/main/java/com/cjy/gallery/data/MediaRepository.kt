@@ -36,6 +36,36 @@ data class MediaItem(
     val dateAdded: Long get() = dateAddedSec
     /** Stable key for subtitle cache: id + size + date. */
     val cacheKey: String get() = "$id-$sizeBytes-$dateAddedSec-${filePath ?: uri}"
+
+    /**
+     * Fast content fingerprint for display de-duplication: name +
+     * size + duration (videos) / dimensions (images). Deliberately
+     * NOT a file hash — hashing thousands of files would jank the
+     * grid (the user's top complaint). Items without reliable
+     * metadata get a unique key so they are never collapsed.
+     */
+    val contentKey: String
+        get() = when {
+            sizeBytes <= 0 -> "u|$id"
+            isVideo && durationMs > 0 ->
+                "v|${name.lowercase()}|$sizeBytes|$durationMs"
+            !isVideo && width > 0 && height > 0 ->
+                "i|${name.lowercase()}|$sizeBytes|${width}x$height"
+            else -> "u|$id"
+        }
+}
+
+/**
+ * Collapse physical copies of the same content (the phone
+ * collection keeps 按人 + 按玩法 copies of one file) into a single
+ * display entry. Keeps the first occurrence; the kept item is a
+ * real file, so trash/move act on that copy only and never touch
+ * its siblings.
+ */
+fun List<MediaItem>.dedupedForDisplay(): List<MediaItem> {
+    if (size < 2) return this
+    val seen = HashSet<String>(size)
+    return filter { seen.add(it.contentKey) }
 }
 
 data class Album(
