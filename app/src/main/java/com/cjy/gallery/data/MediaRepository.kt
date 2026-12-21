@@ -41,7 +41,9 @@ data class MediaItem(
     /** Orphan game-residue folder display name, when tagged. */
     val gameResidueDir: String? = null,
     /** Absolute path of the orphan game-residue root folder. */
-    val gameResidueRoot: String? = null
+    val gameResidueRoot: String? = null,
+    /** Inside a protected collection folder （合集保护）. */
+    val isProtected: Boolean = false
 ) {
     val displayDateMs: Long get() = if (dateTakenMs > 0) dateTakenMs else dateAddedSec * 1000
     val size: Long get() = sizeBytes
@@ -378,9 +380,14 @@ object MediaRepository {
         // let a detector failure break the library load.
         val classified = runCatching {
             GameDataDetector.classify(context, sorted)
-        }.getOrNull() ?: return sorted
-        lastGameHidden = classified.hiddenCount
-        return classified.items
+        }.getOrNull()
+        val visible = classified?.items ?: sorted
+        if (classified != null) lastGameHidden = classified.hiddenCount
+        // Collection protection tagging （合集保护）: protected
+        // files stay in the library but leave the organize queue.
+        return runCatching {
+            ProtectedFolders.applyTo(context, visible)
+        }.getOrDefault(visible)
     }
 
     fun albumsOf(items: List<MediaItem>): List<Album> =

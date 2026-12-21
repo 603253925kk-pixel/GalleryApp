@@ -43,6 +43,7 @@ object LibrarySnapshot {
                         .put("playable", item.playable)
                         .put("grd", item.gameResidueDir ?: JSONObject.NULL)
                         .put("grr", item.gameResidueRoot ?: JSONObject.NULL)
+                        .put("prot", item.isProtected)
                 )
             }
             file(context).writeText(arr.toString())
@@ -109,7 +110,8 @@ object LibrarySnapshot {
                         gameResidueDir = if (o.isNull("grd")) null
                         else o.optString("grd"),
                         gameResidueRoot = if (o.isNull("grr")) null
-                        else o.optString("grr")
+                        else o.optString("grr"),
+                        isProtected = o.optBoolean("prot")
                     )
                 )
             }

@@ -393,10 +393,21 @@ fun GalleryApp(intentTick: Int = 0) {
         val key = listOf(organizeFilter, organizeAlbum, organizeMonth)
         if (tab == Tab.ORGANIZE && !loading && organizeSessionKey != key) {
             val organized = GalleryPrefs.organizedKeys(context)
+            val protectedDirs =
+                com.cjy.gallery.data.ProtectedFolders.paths(context)
             organizeSession = OrganizeSessionState(
                 filterForOrganize(items, organizeFilter, organizeAlbum, organizeMonth)
                     .filter {
                         GalleryPrefs.organizeKey(it.id, it.sizeBytes, it.dateAddedSec) !in organized
+                    }
+                    // Collection protection （合集保护）: protected
+                    // files never enter the organize queue — an
+                    // organize move is a real file move and would
+                    // tear the collection apart.
+                    .filter {
+                        !it.isProtected &&
+                            com.cjy.gallery.data.ProtectedFolders
+                                .folderOfIn(protectedDirs, it.filePath) == null
                     }
                     // One card per content: physical copies （按人+按玩法）
                     // count once in the queue and its progress total.
@@ -802,6 +813,26 @@ fun GalleryApp(intentTick: Int = 0) {
         }
     }
 
+    // Collection-protection confirmation （合集保护）: staged
+    // message + deferred action when a move/delete touches
+    // protected files. Returns true when the action was deferred
+    // behind the dialog.
+    var protectedConfirm by remember {
+        mutableStateOf<Pair<String, () -> Unit>?>(null)
+    }
+
+    fun guardProtected(
+        targets: List<MediaItem>,
+        verb: String,
+        action: () -> Unit
+    ): Boolean {
+        val n = targets.count { it.isProtected }
+        if (n == 0) return false
+        protectedConfirm =
+            "其中 $n 个文件在受保护合集里，${verb}后会离开合集，确定继续吗？" to action
+        return true
+    }
+
     /**
      * Single move entry point for every UI path (picker, recent
      * row, viewer, rail drop, organize): runs the move, chains
@@ -810,6 +841,30 @@ fun GalleryApp(intentTick: Int = 0) {
      * shortcut behaves exactly like the main picker.
      */
     fun moveWithFeedback(
+        moving: List<MediaItem>,
+        path: String,
+        targetName: String,
+        animateExit: Boolean = true,
+        successToast: Boolean = true,
+        recordRecent: Boolean = true
+    ) {
+        if (moving.isEmpty()) return
+        // Collection protection: moving a protected file out of
+        // its collection needs one explicit confirmation.
+        if (guardProtected(moving, "移动") {
+                moveWithFeedbackUnchecked(
+                    moving, path, targetName, animateExit, successToast,
+                    recordRecent
+                )
+            }
+        ) return
+        moveWithFeedbackUnchecked(
+            moving, path, targetName, animateExit, successToast,
+            recordRecent
+        )
+    }
+
+    fun moveWithFeedbackUnchecked(
         moving: List<MediaItem>,
         path: String,
         targetName: String,
@@ -864,6 +919,17 @@ fun GalleryApp(intentTick: Int = 0) {
     // Build-44: every trash/restore action goes through the
     // verified engine; failures toast instead of vanishing silently.
     fun trashWithFeedback(toTrash: List<MediaItem>, trash: Boolean = true) {
+        if (toTrash.isEmpty()) return
+        // Deleting a protected file out of its collection needs
+        // one explicit confirmation (restoring never does).
+        if (trash && guardProtected(toTrash, "删除") {
+                doTrashWithFeedback(toTrash, trash)
+            }
+        ) return
+        doTrashWithFeedback(toTrash, trash)
+    }
+
+    fun doTrashWithFeedback(toTrash: List<MediaItem>, trash: Boolean = true) {
         if (toTrash.isEmpty()) return
         scope.launch {
             val outcome = MediaRepository.trashItems(context, toTrash, trash)
@@ -1037,6 +1103,15 @@ fun GalleryApp(intentTick: Int = 0) {
                     }.getOrNull()
                 }
                 if (gameResult != null) items = gameResult.items
+                // Collection-protection tagging over the merged
+                // library (scanned items included).
+                items = withContext(Dispatchers.IO) {
+                    runCatching {
+                        com.cjy.gallery.data.ProtectedFolders.applyTo(
+                            context, items
+                        )
+                    }.getOrDefault(items)
+                }
                 com.cjy.gallery.data.LibrarySnapshot.markWalked(context, items)
                 // Persist the merged library (incl. scanned items) so
                 // the next cold start shows them immediately.
@@ -1057,6 +1132,12 @@ fun GalleryApp(intentTick: Int = 0) {
                         gameResidueDirs = gameResult?.orphanDirs?.size ?: 0,
                         gameResidueBytes = gameResult?.orphanDirs
                             ?.sumOf { it.totalBytes } ?: 0L,
+                        protectionSkipped = items.count { it.isProtected },
+                        protectionDirs = items
+                            .mapNotNull {
+                                com.cjy.gallery.data.ProtectedFolders
+                                    .folderOf(context, it.filePath)
+                            }.distinct().size,
                         walkCount = walkFound,
                         safCount = safFound,
                         total = items.size,
@@ -2893,6 +2974,11 @@ fun GalleryApp(intentTick: Int = 0) {
                     onGameResidueChanged = {
                         scope.launch { reload() }
                     },
+                    albumPaths = albums.map { it.name to it.relativePath },
+                    onProtectionChanged = {
+                        organizeSessionKey = null
+                        scope.launch { reload() }
+                    },
                     onOpenNetworkVideo = { url ->
                         showSettings = false
                         networkItem = networkVideoItem(url)
@@ -3049,6 +3135,30 @@ fun GalleryApp(intentTick: Int = 0) {
             }
         }
         } // Box (shell + overlays)
+
+        protectedConfirm?.let { (message, action) ->
+            AlertDialog(
+                onDismissRequest = { protectedConfirm = null },
+                title = {
+                    Text(
+                        "合集保护",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                },
+                text = { Text(message) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        protectedConfirm = null
+                        action()
+                    }) { Text("确定") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { protectedConfirm = null }) {
+                        Text("取消")
+                    }
+                }
+            )
+        }
 
         if (showManageMediaTip) {
             AlertDialog(
@@ -3453,6 +3563,22 @@ private fun GridThumb(
                     .background(Color(0xCCB71C1C), RoundedCornerShape(8.dp))
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             )
+        }
+        if (item.isProtected) {
+            // Collection-protection lock （合集保护）.
+            Box(
+                Modifier.align(Alignment.BottomStart).padding(4.dp)
+                    .size(20.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Lock,
+                    contentDescription = "合集保护",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
         }
         AnimatedVisibility(
             visible = selected,

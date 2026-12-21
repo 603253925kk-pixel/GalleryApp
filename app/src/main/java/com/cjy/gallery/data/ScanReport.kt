@@ -25,6 +25,10 @@ object ScanReport {
         val gameResidueDirs: Int = 0,
         /** Total bytes across orphan game-residue folders. */
         val gameResidueBytes: Long = 0L,
+        /** Files kept out of the organize queue by 合集保护. */
+        val protectionSkipped: Int = 0,
+        /** Protected folders that contain library files. */
+        val protectionDirs: Int = 0,
         val walkCount: Int = 0,
         val safCount: Int = 0,
         val total: Int = 0,
@@ -71,6 +75,8 @@ object ScanReport {
                 gameHidden = o.optInt("gameHidden"),
                 gameResidueDirs = o.optInt("gameResidueDirs"),
                 gameResidueBytes = o.optLong("gameResidueBytes"),
+                protectionSkipped = o.optInt("protectionSkipped"),
+                protectionDirs = o.optInt("protectionDirs"),
                 walkCount = o.optInt("walk"),
                 safCount = o.optInt("saf"),
                 total = o.optInt("total"),
@@ -97,6 +103,8 @@ object ScanReport {
             .put("gameHidden", report.gameHidden)
             .put("gameResidueDirs", report.gameResidueDirs)
             .put("gameResidueBytes", report.gameResidueBytes)
+            .put("protectionSkipped", report.protectionSkipped)
+            .put("protectionDirs", report.protectionDirs)
             .put("walk", report.walkCount)
             .put("saf", report.safCount)
             .put("total", report.total)
@@ -134,6 +142,25 @@ object ScanReport {
         )
     }
 
+    /** Refresh only the 合集保护 numbers (same pattern as game stats). */
+    fun updateProtectionStats(
+        context: Context,
+        protectionSkipped: Int,
+        protectionDirs: Int
+    ) {
+        val cur = _report.value
+        if (cur.protectionSkipped == protectionSkipped &&
+            cur.protectionDirs == protectionDirs
+        ) return
+        save(
+            context,
+            cur.copy(
+                protectionSkipped = protectionSkipped,
+                protectionDirs = protectionDirs
+            )
+        )
+    }
+
     /**
      * Mirror the report (plus orphan game dirs) into the app's
      * external files dir as scan-summary.json, so the numbers the
@@ -161,6 +188,9 @@ object ScanReport {
                 .put("gameHidden", report.gameHidden)
                 .put("gameResidueDirs", report.gameResidueDirs)
                 .put("gameResidueBytes", report.gameResidueBytes)
+                .put("protectionSkipped", report.protectionSkipped)
+                .put("protectionDirs", report.protectionDirs)
+                .put("protectedFolders", org.json.JSONArray(ProtectedFolders.paths(context)))
                 .put("walk", report.walkCount)
                 .put("saf", report.safCount)
                 .put("total", report.total)

@@ -148,7 +148,11 @@ fun SettingsScreen(
     onBatchSubtitles: () -> Unit = {},
     // Orphan game-residue folders were trashed from the residue
     // list: the library must reload so their media leaves.
-    onGameResidueChanged: () -> Unit = {}
+    onGameResidueChanged: () -> Unit = {},
+    // Albums (name to relativePath) offered as protection targets.
+    albumPaths: List<Pair<String, String>> = emptyList(),
+    // Protected-folder set changed: retag + rebuild organize queue.
+    onProtectionChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -176,6 +180,11 @@ fun SettingsScreen(
     var showDiagnostics by remember { mutableStateOf(false) }
     var showCrashLog by remember { mutableStateOf(false) }
     var showGameResidue by remember { mutableStateOf(false) }
+    // Collection protection （合集保护） management state.
+    var protectedFolders by remember {
+        mutableStateOf(com.cjy.gallery.data.ProtectedFolders.paths(context))
+    }
+    var showProtectionPicker by remember { mutableStateOf(false) }
 
     val subPrefs = remember {
         context.getSharedPreferences("subtitle_settings", android.content.Context.MODE_PRIVATE)
@@ -744,6 +753,18 @@ fun SettingsScreen(
                                     }
                                 }
                             }
+                            // Collection protection: files in
+                            // protected folders skip the organize
+                            // queue (real moves would tear the
+                            // collection apart).
+                            if (scanReport.protectionSkipped > 0) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "合集保护：跳过 ${scanReport.protectionSkipped} 个文件" +
+                                        "（${scanReport.protectionDirs} 个文件夹，不进整理队列）",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                             if (scanReport.skippedByExt.isNotEmpty()) {
                                 Spacer(Modifier.height(6.dp))
                                 Text("跳过的文件（不是照片/视频）：", color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium)
@@ -757,6 +778,61 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+            }
+            item {
+                // Collection protection （合集保护）: protected
+                // folders' files never enter the organize queue —
+                // organize moves are real file moves and once
+                // emptied a collection by mistake.
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text("合集保护", color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        "受保护文件夹里的文件不进整理队列，防止整理时误移误" +
+                            "删；网格里正常显示（带小锁），移动/删除前会先确认。",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    if (protectedFolders.isEmpty()) {
+                        Text(
+                            "暂无受保护文件夹。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    protectedFolders.forEach { path ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    path.substringAfterLast('/'),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                                Text(
+                                    path,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            }
+                            TextButton(onClick = {
+                                com.cjy.gallery.data.ProtectedFolders
+                                    .remove(context, path)
+                                protectedFolders = com.cjy.gallery.data
+                                    .ProtectedFolders.paths(context)
+                                onProtectionChanged()
+                            }) { Text("取消保护") }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = { showProtectionPicker = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("添加保护文件夹") }
                 }
             }
             item {
@@ -1304,6 +1380,20 @@ fun SettingsScreen(
             onTrashed = onGameResidueChanged
         )
     }
+    if (showProtectionPicker) {
+        ProtectionPickerDialog(
+            albumPaths = albumPaths,
+            alreadyProtected = protectedFolders,
+            onDismiss = { showProtectionPicker = false },
+            onPick = { path ->
+                com.cjy.gallery.data.ProtectedFolders.add(context, path)
+                protectedFolders =
+                    com.cjy.gallery.data.ProtectedFolders.paths(context)
+                showProtectionPicker = false
+                onProtectionChanged()
+            }
+        )
+    }
     if (showDiagnostics) {
         PlaybackDiagnosticsScreen(onClose = { showDiagnostics = false })
     }
@@ -1751,6 +1841,90 @@ fun DuplicatesScreen(
  * confirm dialog, per the app-wide trash rules.
  */
 @Composable
+/**
+ * 合集保护 picker: choose an album folder to protect. Each row
+ * can protect the album folder itself or its parent (collections
+ * keep files in subfolders, so protecting the parent covers the
+ * whole collection).
+ */
+@Composable
+private fun ProtectionPickerDialog(
+    albumPaths: List<Pair<String, String>>,
+    alreadyProtected: List<String>,
+    onDismiss: () -> Unit,
+    onPick: (String) -> Unit
+) {
+    val root = Environment.getExternalStorageDirectory().absolutePath
+    fun absoluteOf(rel: String): String {
+        val r = rel.trim().trim('/')
+        return if (rel.startsWith("/")) rel.trimEnd('/')
+        else if (r.isEmpty()) root else "$root/$r"
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("添加保护文件夹", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column {
+                Text(
+                    "选一个相册文件夹保护起来：里面的文件不进整理队列。" +
+                        "合集类文件夹请选「保护上级」，把整个合集一起保护。",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                if (albumPaths.isEmpty()) {
+                    Text("还没有相册可添加。")
+                }
+                LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                    items(albumPaths) { (name, rel) ->
+                        val abs = absoluteOf(rel)
+                        val parent = abs.substringBeforeLast('/', "")
+                        val covered = alreadyProtected.any { dir ->
+                            abs == dir || abs.startsWith("$dir/")
+                        }
+                        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                            Text(
+                                name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                            Text(
+                                abs,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                            if (covered) {
+                                Text(
+                                    "已受保护",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Row {
+                                    TextButton(onClick = { onPick(abs) }) {
+                                        Text("保护此文件夹")
+                                    }
+                                    if (parent.length > root.length) {
+                                        TextButton(onClick = { onPick(parent) }) {
+                                            Text("保护上级：${parent.substringAfterLast('/')}")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+}
+
 private fun GameResidueDialog(
     onDismiss: () -> Unit,
     onTrashed: () -> Unit
