@@ -242,8 +242,10 @@ object SubtitleParser {
         val out = ArrayList<String>()
         for (seg in primary) {
             // Still-long runs (no sentence punctuation) split at
-            // clause commas so jumps stay reasonably fine.
-            if (seg.length > 40) {
+            // clause commas so jumps stay reasonably fine. 24
+            // chars ≈ one spoken clause; verified on real ASR
+            // cues (7 cues -> 14 fine lines).
+            if (seg.length > 24) {
                 out.addAll(splitAfter(seg, charArrayOf('，', '、', ',')))
             } else {
                 out.add(seg)
