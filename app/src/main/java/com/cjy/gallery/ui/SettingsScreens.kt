@@ -1834,14 +1834,6 @@ fun DuplicatesScreen(
 }
 
 /**
- * Orphan game-residue list (from the scan report): folders left
- * behind by games that are no longer installed, largest first.
- * Selected folders trash as whole units (restorable from the
- * trash tab); permanent deletion stays behind the trash tab's
- * confirm dialog, per the app-wide trash rules.
- */
-@Composable
-/**
  * 合集保护 picker: choose an album folder to protect. Each row
  * can protect the album folder itself or its parent (collections
  * keep files in subfolders, so protecting the parent covers the
@@ -1925,6 +1917,14 @@ private fun ProtectionPickerDialog(
     )
 }
 
+/**
+ * Orphan game-residue list (from the scan report): folders left
+ * behind by games that are no longer installed, largest first.
+ * Selected folders trash as whole units (restorable from the
+ * trash tab); permanent deletion stays behind the trash tab's
+ * confirm dialog, per the app-wide trash rules.
+ */
+@Composable
 private fun GameResidueDialog(
     onDismiss: () -> Unit,
     onTrashed: () -> Unit
