@@ -50,7 +50,16 @@ object FormatSupport {
         "part", "crdownload", "download", "torrent", "exe", "dll", "so",
         "dex", "odex", "oat", "vdex", "art", "bin", "dat", "cache", "bak",
         "mp3", "aac", "ogg", "flac", "wav", "m4a", "opus", "amr", "mid",
-        "srt", "ass", "ssa", "vtt", "lrc", "ttf", "otf", "woff", "woff2"
+        "srt", "ass", "ssa", "vtt", "lrc", "ttf", "otf", "woff", "woff2",
+        // Game/engine resource files. Samsung MediaStore mistypes
+        // these as MEDIA_TYPE_IMAGE, so an unpacked game data dir
+        // (e.g. KingdomRush .plist/.atlas/.skel) floods the library
+        // with unrenderable tiles (2026-12-21 field report: 2,256
+        // such files in organize mode). No image/video format uses
+        // these extensions, so skipping them cannot hurt real media.
+        "plist", "atlas", "skel", "pvr", "ccz", "fnt", "tmx", "tsx",
+        "unity3d", "assetbundle", "bundle", "pak", "obb", "wad", "bsp",
+        "res"
     )
     /** Containers ExoPlayer (Media3) has extractors for. */
     val exoPlayableVideoExts = setOf(

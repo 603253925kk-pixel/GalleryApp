@@ -967,6 +967,7 @@ fun GalleryApp(intentTick: Int = 0) {
                     com.cjy.gallery.data.ScanReport.Report(
                         mediaStoreCount = MediaRepository.lastMediaStoreCount,
                         noneRecovered = MediaRepository.lastNoneRecovered,
+                        typeRejected = MediaRepository.lastTypeRejected,
                         walkCount = walkFound,
                         safCount = safFound,
                         total = items.size,

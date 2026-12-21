@@ -17,6 +17,8 @@ object ScanReport {
         val mediaStoreCount: Int = 0,
         /** MEDIA_TYPE_NONE rows recovered by extension/sniff classification. */
         val noneRecovered: Int = 0,
+        /** IMAGE/VIDEO rows rejected by extension/header validation. */
+        val typeRejected: Int = 0,
         val walkCount: Int = 0,
         val safCount: Int = 0,
         val total: Int = 0,
@@ -59,6 +61,7 @@ object ScanReport {
             Report(
                 mediaStoreCount = o.optInt("mediaStore"),
                 noneRecovered = o.optInt("noneRecovered"),
+                typeRejected = o.optInt("typeRejected"),
                 walkCount = o.optInt("walk"),
                 safCount = o.optInt("saf"),
                 total = o.optInt("total"),
@@ -81,6 +84,7 @@ object ScanReport {
         val o = JSONObject()
             .put("mediaStore", report.mediaStoreCount)
             .put("noneRecovered", report.noneRecovered)
+            .put("typeRejected", report.typeRejected)
             .put("walk", report.walkCount)
             .put("saf", report.safCount)
             .put("total", report.total)

@@ -705,7 +705,8 @@ fun SettingsScreen(
                             Text(
                                 "上次扫描：$timeText\n" +
                                     "MediaStore 找到 ${scanReport.mediaStoreCount} 个" +
-                                    "（其中冷门格式找回 ${scanReport.noneRecovered} 个）\n" +
+                                    "（其中冷门格式找回 ${scanReport.noneRecovered} 个，" +
+                                    "误标文件剔除 ${scanReport.typeRejected} 个）\n" +
                                     "文件扫描找到 ${scanReport.walkCount} 个" +
                                     "（走了 ${scanReport.dirsScanned} 个文件夹）\n" +
                                     "手动添加的文件夹 ${scanReport.safCount} 个\n" +

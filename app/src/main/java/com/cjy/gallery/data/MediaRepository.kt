@@ -125,6 +125,15 @@ object MediaRepository {
     var lastNoneRecovered: Int = 0
         private set
 
+    /**
+     * Rows whose MediaStore type (IMAGE/VIDEO) was rejected by
+     * extension/header validation in the most recent load — e.g.
+     * game resource files Samsung mistypes as images.
+     */
+    @Volatile
+    var lastTypeRejected: Int = 0
+        private set
+
     suspend fun loadMedia(context: Context, trashedOnly: Boolean = false): List<MediaItem> =
         loadMediaResult(context, trashedOnly).getOrDefault(emptyList())
 
@@ -140,6 +149,7 @@ object MediaRepository {
         val items = mutableListOf<MediaItem>()
         val seenPaths = HashSet<String>()
         var noneRecovered = 0
+        var typeRejected = 0
         // Index cache for mpv-format duration backfill (best-effort).
         val indexCache = runCatching { IndexDb(context) }.getOrNull()
         // No MEDIA_TYPE filter: MediaStore types exotic containers
@@ -189,8 +199,58 @@ object MediaRepository {
                     var isVideo: Boolean
                     var recovered = false
                     when (mediaType) {
-                        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> isVideo = true
-                        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> isVideo = false
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO,
+                        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> {
+                            // Do not trust the MediaStore type blindly:
+                            // Samsung's scanner mistypes game resource
+                            // files (.plist/.atlas/.skel...) as IMAGE,
+                            // and they flooded organize mode with
+                            // unrenderable tiles (2026-12-21 report).
+                            // Validate by extension, then by header
+                            // sniff when the extension is not a known
+                            // media extension for the claimed type.
+                            val typedVideo =
+                                mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                            val ext = FormatSupport.extOf(name)
+                            if (ext in FormatSupport.knownNonMediaExts) {
+                                typeRejected++
+                                continue
+                            }
+                            val extMatches = if (typedVideo) {
+                                ext in FormatSupport.videoExts
+                            } else {
+                                ext in FormatSupport.imageExts
+                            }
+                            if (extMatches) {
+                                isVideo = typedVideo
+                            } else {
+                                // Extension disagrees with the type:
+                                // trust the file header instead. No
+                                // readable path or no media header ->
+                                // skip (counted), never guess.
+                                val sniffed = dataPath?.let {
+                                    FormatSupport.sniffExt(java.io.File(it))
+                                }
+                                when {
+                                    sniffed == null -> {
+                                        typeRejected++
+                                        continue
+                                    }
+                                    sniffed in FormatSupport.videoExts -> {
+                                        isVideo = true
+                                        recovered = true
+                                    }
+                                    sniffed in FormatSupport.imageExts -> {
+                                        isVideo = false
+                                        recovered = true
+                                    }
+                                    else -> {
+                                        typeRejected++
+                                        continue
+                                    }
+                                }
+                            }
+                        }
                         else -> {
                             // MEDIA_TYPE_NONE etc.: classify by extension,
                             // then by header sniff when a path is readable.
@@ -283,6 +343,7 @@ object MediaRepository {
         if (!trashedOnly) {
             lastMediaStoreCount = items.size
             lastNoneRecovered = noneRecovered
+            lastTypeRejected = typeRejected
         }
         runCatching { indexCache?.close() }
         return items.sortedByDescending { it.displayDateMs }
