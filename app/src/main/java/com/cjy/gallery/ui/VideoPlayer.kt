@@ -85,6 +85,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -1387,7 +1390,7 @@ fun VideoPlayer(
                             }
                             if (subtitleTracks.isNotEmpty()) {
                                 DropdownMenuItem(
-                                    text = { Text("字幕列表（点句跳播）") },
+                                    text = { Text("字幕列表（点字跳播）") },
                                     onClick = {
                                         showTrackMenu = false
                                         showCueSheet = true
@@ -2159,7 +2162,7 @@ fun VideoPlayer(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "字幕列表（点一句跳播）",
+                        "字幕列表（点字跳播）",
                         color = Color.White,
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f)
@@ -2185,7 +2188,7 @@ fun VideoPlayer(
                         subOffsetMs = subOffsetMs,
                         subtitleMode = subtitleMode,
                         modifier = Modifier.weight(1f),
-                        onSeek = { cue ->
+                        onSeek = { targetMs ->
                             if (listTrackIdx >= 0) {
                                 activeTrack = listTrackIdx
                                 embeddedActive = false
@@ -2196,7 +2199,7 @@ fun VideoPlayer(
                                         ).build()
                             }
                             player.seekTo(
-                                (cue.startMs + subOffsetMs).coerceAtLeast(0)
+                                (targetMs + subOffsetMs).coerceAtLeast(0)
                             )
                             player.play()
                         }
@@ -2932,7 +2935,7 @@ fun VideoPlayer(
                         ) { Text("选择字幕文件…") }
                         HorizontalDivider(color = Color.DarkGray)
                         Text(
-                            "字幕列表（点一句跳播）", color = Color.White,
+                            "字幕列表（点字跳播）", color = Color.White,
                             style = MaterialTheme.typography.titleMedium
                         )
                         when {
@@ -2952,7 +2955,7 @@ fun VideoPlayer(
                                 subOffsetMs = subOffsetMs,
                                 subtitleMode = subtitleMode,
                                 modifier = Modifier.weight(1f),
-                                onSeek = { cue ->
+                                onSeek = { targetMs ->
                                     if (listTrackIdx >= 0) {
                                         activeTrack = listTrackIdx
                                         embeddedActive = false
@@ -2963,7 +2966,7 @@ fun VideoPlayer(
                                                 ).build()
                                     }
                                     player.seekTo(
-                                        (cue.startMs + subOffsetMs).coerceAtLeast(0)
+                                        (targetMs + subOffsetMs).coerceAtLeast(0)
                                     )
                                     player.play()
                                 }
@@ -3168,9 +3171,14 @@ private suspend fun captureEnhancedFrame(
 /** One rendered subtitle line; [main] lines are full-size semibold. */
 /**
  * Tappable subtitle cue list (2026-12-21): tap a line to seek the
- * video to that line; the playing line is highlighted and the list
- * auto-scrolls to follow it. A manual scroll pauses following for
- * a few seconds so the list never fights the user's finger.
+ * video to that line; tap a single character to seek to that
+ * character's moment (char times interpolated by spoken weight
+ * inside the cue — our subtitle data carries no word timestamps).
+ * The playing line is highlighted with a karaoke-style
+ * current-character marker and the list auto-scrolls to follow
+ * it. A manual scroll pauses following for a few seconds so the
+ * list never fights the user's finger. [onSeek] receives a target
+ * time in cue-time domain (before the subtitle offset is added).
  */
 @Composable
 private fun SubtitleCueList(
@@ -3179,7 +3187,7 @@ private fun SubtitleCueList(
     subOffsetMs: Long,
     subtitleMode: com.cjy.gallery.subtitle.SubtitleMode,
     modifier: Modifier = Modifier,
-    onSeek: (com.cjy.gallery.subtitle.SubtitleCue) -> Unit
+    onSeek: (Long) -> Unit
 ) {
     val listState = rememberLazyListState()
     val currentIndex by remember(cues, subOffsetMs) {
@@ -3193,6 +3201,15 @@ private fun SubtitleCueList(
     }
     var followPausedUntil by remember { mutableLongStateOf(0L) }
     var autoScrolling by remember { mutableStateOf(false) }
+    // (cue index, char index) of the last character tap; flashes
+    // briefly so the user sees exactly which character was hit.
+    var tappedChar by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    LaunchedEffect(tappedChar) {
+        if (tappedChar != null) {
+            kotlinx.coroutines.delay(700)
+            tappedChar = null
+        }
+    }
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress && !autoScrolling) {
             followPausedUntil = System.currentTimeMillis() + 5_000
@@ -3235,7 +3252,7 @@ private fun SubtitleCueList(
                         if (active) Color.White.copy(alpha = 0.18f)
                         else Color.Transparent
                     )
-                    .clickable { onSeek(cue) }
+                    .clickable { onSeek(cue.startMs) }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -3251,14 +3268,19 @@ private fun SubtitleCueList(
                         com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL -> cue.text
                         else -> cue.translated ?: cue.text
                     }
-                    Text(
-                        mainText,
-                        color = if (active) Color.White
-                        else Color.White.copy(alpha = 0.88f),
-                        fontWeight = if (active) FontWeight.SemiBold
-                        else FontWeight.Normal,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 2
+                    CueCharText(
+                        text = mainText,
+                        cue = cue,
+                        active = active,
+                        positionState = positionState,
+                        subOffsetMs = subOffsetMs,
+                        flashChar = if (tappedChar?.first == idx) {
+                            tappedChar!!.second
+                        } else -1,
+                        onCharTap = { charIdx, targetMs ->
+                            tappedChar = idx to charIdx
+                            onSeek(targetMs)
+                        }
                     )
                     if (subtitleMode ==
                         com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL &&
@@ -3275,6 +3297,153 @@ private fun SubtitleCueList(
             }
         }
     }
+}
+
+/**
+ * One cue's main text with per-character tap-to-seek
+ * (2026-12-21): tapping a character seeks to that character's
+ * interpolated moment inside the cue. The tap detector only
+ * fires on a clean tap (no drag), so list scrolling is
+ * unaffected; taps outside the glyphs fall through to the
+ * row's whole-line seek. On the active line the character
+ * currently being spoken carries a karaoke marker so the
+ * user can see the seek land where they tapped.
+ */
+@Composable
+private fun CueCharText(
+    text: String,
+    cue: com.cjy.gallery.subtitle.SubtitleCue,
+    active: Boolean,
+    positionState: androidx.compose.runtime.MutableLongState,
+    subOffsetMs: Long,
+    flashChar: Int,
+    onCharTap: (charIdx: Int, targetMs: Long) -> Unit
+) {
+    val weights = remember(text) { charWeights(text) }
+    val totalWeight = remember(weights) {
+        weights.sum().coerceAtLeast(0.001f)
+    }
+    val speakingChar by remember(cue, weights, subOffsetMs, active) {
+        derivedStateOf {
+            if (!active) -1 else charIndexAtMs(
+                cue, weights, totalWeight,
+                positionState.longValue - subOffsetMs
+            )
+        }
+    }
+    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val accent = MaterialTheme.colorScheme.primary
+    val annotated = remember(text, speakingChar, flashChar, accent) {
+        buildAnnotatedString {
+            append(text)
+            if (speakingChar in text.indices) {
+                addStyle(
+                    SpanStyle(background = accent.copy(alpha = 0.35f)),
+                    speakingChar,
+                    speakingChar + charSpanLen(text, speakingChar)
+                )
+            }
+            if (flashChar in text.indices) {
+                addStyle(
+                    SpanStyle(
+                        background = accent.copy(alpha = 0.8f),
+                        color = Color.White
+                    ),
+                    flashChar,
+                    flashChar + charSpanLen(text, flashChar)
+                )
+            }
+        }
+    }
+    Text(
+        annotated,
+        color = if (active) Color.White
+        else Color.White.copy(alpha = 0.88f),
+        fontWeight = if (active) FontWeight.SemiBold
+        else FontWeight.Normal,
+        style = MaterialTheme.typography.bodySmall,
+        maxLines = 2,
+        onTextLayout = { layoutResult = it },
+        modifier = Modifier.pointerInput(text) {
+            detectTapGestures { offset ->
+                val lr = layoutResult ?: return@detectTapGestures
+                if (text.isEmpty()) return@detectTapGestures
+                val raw = lr.getOffsetForPosition(offset)
+                    .coerceIn(0, text.length - 1)
+                val idx = snapToCodePointStart(text, raw)
+                onCharTap(
+                    idx,
+                    charSeekMs(cue, weights, totalWeight, idx)
+                )
+            }
+        }
+    )
+}
+
+/** UTF-16 length of the code point starting at [idx]. */
+private fun charSpanLen(text: String, idx: Int): Int =
+    Character.charCount(text.codePointAt(idx))
+
+/** Moves a tap landing on a low surrogate back to its pair start. */
+private fun snapToCodePointStart(text: String, idx: Int): Int =
+    if (idx > 0 && Character.isLowSurrogate(text[idx])) idx - 1 else idx
+
+/**
+ * Spoken-duration weight per UTF-16 char: CJK/kana/hangul
+ * syllables count full, Latin letters and digits about half
+ * (words are spoken faster per character), sentence-final
+ * punctuation carries a short pause. Used to interpolate a
+ * character's moment inside its cue.
+ */
+private fun charWeights(text: String): FloatArray {
+    val w = FloatArray(text.length)
+    for (i in text.indices) {
+        val ch = text[i]
+        w[i] = when {
+            ch == '\n' || ch == ' ' || ch == '　' -> 0.3f
+            ch in "。！？；…" -> 0.8f
+            ch in "，、：,.!?;:" -> 0.5f
+            ch.code in 0x3400..0x9FFF ||
+                ch.code in 0x3040..0x30FF ||
+                ch.code in 0xAC00..0xD7AF -> 1.0f
+            else -> 0.5f
+        }
+    }
+    return w
+}
+
+/** Start moment of character [charIdx] inside [cue]. */
+private fun charSeekMs(
+    cue: com.cjy.gallery.subtitle.SubtitleCue,
+    weights: FloatArray,
+    totalWeight: Float,
+    charIdx: Int
+): Long {
+    val span = (cue.endMs - cue.startMs).coerceAtLeast(0)
+    var before = 0f
+    for (i in 0 until charIdx.coerceIn(0, weights.size)) {
+        before += weights[i]
+    }
+    return (cue.startMs + (span * before / totalWeight).toLong())
+        .coerceIn(cue.startMs, cue.endMs)
+}
+
+/** Character being spoken at [ms] inside [cue], or -1 before it. */
+private fun charIndexAtMs(
+    cue: com.cjy.gallery.subtitle.SubtitleCue,
+    weights: FloatArray,
+    totalWeight: Float,
+    ms: Long
+): Int {
+    val span = (cue.endMs - cue.startMs).coerceAtLeast(0)
+    if (span == 0L || weights.isEmpty() || ms < cue.startMs) return -1
+    val target = (ms - cue.startMs).toFloat() / span * totalWeight
+    var acc = 0f
+    for (i in weights.indices) {
+        acc += weights[i]
+        if (target < acc) return i
+    }
+    return weights.lastIndex
 }
 
 private data class SubtitleLine(val text: String, val main: Boolean)
