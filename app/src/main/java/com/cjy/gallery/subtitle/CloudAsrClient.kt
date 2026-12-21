@@ -48,6 +48,35 @@ object CloudAsrClient {
         .writeTimeout(20, TimeUnit.MINUTES)
         .build()
 
+    /** Polls get a longer read window: under relay CPU load a
+     *  status response can legitimately take tens of seconds. */
+    private val pollClient = client.newBuilder()
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    /** Continuous poll-failure stretch tolerated inside one
+     *  attempt before the queue's retry budget is touched. */
+    private const val POLL_OUTAGE_LIMIT_MS = 10 * 60 * 1000L
+
+    /** Polls succeeding but progress frozen this long means the
+     *  server job is wedged; hand back to the queue retry. */
+    private const val PROGRESS_STALL_LIMIT_MS = 60 * 60 * 1000L
+
+    /** Result fetch at the finish line: absorb brief blips here
+     *  instead of spending a queue retry on them. */
+    private suspend fun resultWithRetry(jobId: String): List<SubtitleCue> {
+        var lastError: RetryableAsrException? = null
+        repeat(3) {
+            try {
+                return result(jobId)
+            } catch (e: RetryableAsrException) {
+                lastError = e
+                delay(5_000)
+            }
+        }
+        throw lastError ?: RetryableAsrException("取回字幕失败")
+    }
+
     private fun unreachable(e: Exception): RetryableAsrException =
         RetryableAsrException(
             "连不上上海服务器（请确认 Tailscale 已连接），可改用本地模型：${e.message}",
@@ -146,7 +175,7 @@ object CloudAsrClient {
     private suspend fun poll(jobId: String): JobState = withContext(Dispatchers.IO) {
         val req = Request.Builder().url("$BASE/jobs/$jobId").build()
         val resp = try {
-            client.newCall(req).execute()
+            pollClient.newCall(req).execute()
         } catch (e: IOException) {
             throw unreachable(e)
         }
@@ -261,17 +290,37 @@ object CloudAsrClient {
             existingJobId
         }
         var resubmitted = false
+        // Poll patience (2026-12-22 field report): a healthy
+        // 40-minute server job failed with "timeout" because
+        // every slow poll (relay CPU-saturated by concurrent
+        // jobs, responses over the 30s read timeout) ended the
+        // attempt and burned one of the queue's 5 retries; the
+        // backoff ladder totals ~5 minutes, far shorter than a
+        // queued long job. Poll failures are therefore absorbed
+        // inside this loop: only a continuous 10-minute stretch
+        // without one successful poll surfaces to the queue, and
+        // a job whose progress has not moved for 60 minutes is
+        // handed back as retryable (the checkpointed job id
+        // resumes the same server job either way).
+        var lastPollOkAt = System.currentTimeMillis()
+        var lastProgress = -1f
+        var lastProgressAt = lastPollOkAt
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
                 pauseGate?.invoke()
-                // Transient poll/submit/result failures surface as
-                // RetryableAsrException: the queue owns the backoff
-                // schedule (and lets other batch items run meanwhile),
-                // while the checkpointed job id resumes this same
-                // server job on the next attempt.
                 val st = try {
-                    poll(jobId)
+                    poll(jobId).also {
+                        lastPollOkAt = System.currentTimeMillis()
+                    }
+                } catch (e: RetryableAsrException) {
+                    if (System.currentTimeMillis() - lastPollOkAt >
+                        POLL_OUTAGE_LIMIT_MS
+                    ) {
+                        throw e
+                    }
+                    delay(5_000)
+                    continue
                 } catch (e: JobGoneException) {
                     // Server lost the job (restart/cleanup): resubmit
                     // once per attempt instead of failing outright.
@@ -290,7 +339,7 @@ object CloudAsrClient {
                     "done" -> {
                         onProgress(1f)
                         val cues = try {
-                            result(jobId)
+                            resultWithRetry(jobId)
                         } catch (e: JobGoneException) {
                             if (resubmitted) {
                                 throw RetryableAsrException("服务器任务已丢失，等待自动重试")
@@ -303,7 +352,19 @@ object CloudAsrClient {
                         return cues
                     }
                     "error" -> throw jobFailure(st.error, st.stage)
-                    else -> onProgress(st.progress)
+                    else -> {
+                        if (st.progress != lastProgress) {
+                            lastProgress = st.progress
+                            lastProgressAt = System.currentTimeMillis()
+                        } else if (System.currentTimeMillis() - lastProgressAt >
+                            PROGRESS_STALL_LIMIT_MS
+                        ) {
+                            throw RetryableAsrException(
+                                "服务器任务长时间无进展，等待自动重试"
+                            )
+                        }
+                        onProgress(st.progress)
+                    }
                 }
                 delay(5_000)
             }
