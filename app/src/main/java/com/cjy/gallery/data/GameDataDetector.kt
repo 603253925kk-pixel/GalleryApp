@@ -21,8 +21,11 @@ import java.io.File
  * Two recognition routes:
  *  A. Package path: <storage>/Android/data/<pkg>/… and
  *     <storage>/Android/obb/<pkg>/… — the package name is checked
- *     against PackageManager directly. Installed → hide; missing →
- *     orphan residue.
+ *     against PackageManager directly. Missing → orphan residue.
+ *     Installed → hide only when the dir also carries game-engine
+ *     features (route B's qualification): plain app media
+ *     (downloader vaults, chat images) and user-download subtrees
+ *     (…/files/Download) are user content and stay visible.
  *  B. Engine features: a directory tree full of game-engine resource
  *     files is a game data dir even in a non-standard location.
  *     Feature signals (see [DirStats]):
@@ -452,6 +455,7 @@ object GameDataDetector {
 
         // ---- Route A ------------------------------------------------
         val routeARoots = HashMap<String, String>() // rootPath -> pkg
+        val routeAItemRoot = HashMap<Long, String>()
         for (item in items) {
             val path = item.filePath ?: continue
             if (ownDataPrefix != null && path.startsWith(ownDataPrefix)) continue
@@ -468,23 +472,36 @@ object GameDataDetector {
                 }
             ) continue
             routeARoots[rootPath] = pkg
-            itemRoot[item.id] = rootPath
+            routeAItemRoot[item.id] = rootPath
         }
         for ((rootPath, pkg) in routeARoots) {
             val installed = pkg in pkgSet
             val stats = statsOf(context, File(rootPath), forceFreshStats)
+            // Hiding is conservative: an installed package's data
+            // dir is hidden only when it actually looks like game
+            // data (engine features). Plain app media (downloader
+            // vaults, chat images) stays visible — hiding user
+            // content would be worse than showing app junk.
+            // Uninstalled packages are residue either way.
+            val verdict = when {
+                !installed -> Verdict.ORPHAN
+                qualifies(stats) -> Verdict.INSTALLED_HIDDEN
+                else -> null
+            } ?: continue
             rootByPath[rootPath] = GameDir(
                 path = rootPath,
                 displayName = labelByPkg[pkg] ?: pkg,
-                verdict = if (installed) Verdict.INSTALLED_HIDDEN
-                else Verdict.ORPHAN,
+                verdict = verdict,
                 matchedApp = if (installed) (labelByPkg[pkg] ?: pkg) else null,
                 totalBytes = stats.totalBytes,
                 fileCount = stats.totalFiles,
                 mediaCount = stats.mediaFiles,
-                reason = if (installed) "已安装应用的数据目录"
+                reason = if (installed) "已安装游戏的数据目录"
                 else "应用已卸载，数据残留"
             )
+        }
+        for ((id, rootPath) in routeAItemRoot) {
+            if (rootPath in rootByPath) itemRoot[id] = rootPath
         }
 
         // ---- Route B ------------------------------------------------
