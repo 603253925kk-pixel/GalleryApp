@@ -556,17 +556,34 @@ object GameDataDetector {
             // container (its own game content outside the children
             // is thin) — e.g. 解压成品/KingdomRush roots at
             // KingdomRush, not at 解压成品.
+            fun statsOfPath(p: String): DirStats =
+                statsByPath[p] ?: statsOf(context, File(p), forceFreshStats)
+                    .also { statsByPath[p] = it }
             fun rootsOf(dir: String): List<String> {
-                val s = statsByPath[dir] ?: return emptyList()
-                val qChildren = (childrenOf[dir] ?: emptyList())
-                    .filter { qualifies(statsByPath[it] ?: DirStats()) }
+                val s = statsOfPath(dir)
+                // Qualifying children from the candidate tree AND
+                // from disk: a game subdir whose media has not
+                // entered the library yet (indexing lag) is not a
+                // candidate, but rooting at its container would
+                // tag — and offer to delete — unrelated files.
+                val diskChildren = runCatching {
+                    File(dir).listFiles()
+                        ?.filter {
+                            it.isDirectory &&
+                                !FormatSupport.isExcludedDirName(it.name)
+                        }
+                        ?.map { it.absolutePath }
+                }.getOrNull() ?: emptyList()
+                val qChildren = ((childrenOf[dir] ?: emptyList()) +
+                    diskChildren).distinct()
+                    .filter { qualifies(statsOfPath(it)) }
                 if (qChildren.isEmpty()) {
                     return if (qualifies(s)) listOf(dir) else emptyList()
                 }
                 var childFeatures = 0
                 var childMedia = 0
                 for (c in qChildren) {
-                    val cs = statsByPath[c] ?: DirStats()
+                    val cs = statsOfPath(c)
                     childFeatures += cs.featureFiles
                     childMedia += cs.mediaFiles
                 }
