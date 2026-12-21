@@ -24,6 +24,21 @@ import java.util.concurrent.TimeUnit
  * The job id is checkpointed by the caller so a process death
  * resumes polling the same server job instead of re-uploading.
  */
+/**
+ * A relay failure that is worth retrying automatically: HTTP
+ * 5xx/408/429, connection resets/timeouts, malformed success
+ * bodies, and a server job lost to a relay restart. The queue
+ * backs off and retries these; every other failure (4xx,
+ * no-speech, explicit job errors) stays a plain
+ * [IllegalStateException] and fails immediately.
+ */
+class RetryableAsrException(
+    message: String,
+    cause: Throwable? = null,
+    /** Server-provided Retry-After floor, when present. */
+    val retryAfterMs: Long = 0L
+) : IllegalStateException(message, cause)
+
 object CloudAsrClient {
     private const val BASE = "http://100.108.196.78:8790"
 
@@ -33,11 +48,61 @@ object CloudAsrClient {
         .writeTimeout(20, TimeUnit.MINUTES)
         .build()
 
-    private fun unreachable(e: Exception): IllegalStateException =
-        IllegalStateException(
+    private fun unreachable(e: Exception): RetryableAsrException =
+        RetryableAsrException(
             "连不上上海服务器（请确认 Tailscale 已连接），可改用本地模型：${e.message}",
             e
         )
+
+    /** HTTP statuses that mean "try again shortly", not "bad request". */
+    private fun isRetryableHttp(code: Int): Boolean =
+        code == 408 || code == 429 || code >= 500
+
+    private fun retryAfterMs(headers: okhttp3.Headers): Long {
+        val raw = headers["Retry-After"]?.trim()?.toLongOrNull() ?: return 0L
+        // Delta-seconds form only; HTTP-date form is ignored (the
+        // queue's own backoff still applies).
+        return (raw * 1000L).coerceIn(0L, 300_000L)
+    }
+
+    private fun httpFailure(
+        action: String,
+        code: Int,
+        body: String,
+        headers: okhttp3.Headers
+    ): IllegalStateException {
+        val detail = body.replace(Regex("\\s+"), " ").trim().take(160)
+        val message = "$action（HTTP $code）" +
+            if (detail.isEmpty()) "" else "：$detail"
+        return if (isRetryableHttp(code)) {
+            RetryableAsrException(message, retryAfterMs = retryAfterMs(headers))
+        } else {
+            IllegalStateException(message)
+        }
+    }
+
+    /**
+     * Classify a relay job-level error. The relay reports job
+     * errors as free text (no error codes), so only clearly
+     * transient signatures retry; everything else is treated as
+     * an explicit business failure and fails at once.
+     */
+    private fun jobFailure(error: String?, stage: String): IllegalStateException {
+        val text = (error ?: "未知错误").trim()
+        val lower = text.lowercase()
+        val transientHttp = Regex("http\\s*(408|429|5\\d\\d)").containsMatchIn(lower)
+        val transientText = listOf(
+            "timeout", "timed out", "connection", "temporarily",
+            "unavailable", "rate limit", "overloaded", "try again",
+            "超时", "连接", "暂时", "限流", "过载"
+        ).any { it in lower }
+        val message = "服务器转写失败：$text"
+        return if (stage != "cancelled" && (transientHttp || transientText)) {
+            RetryableAsrException(message)
+        } else {
+            IllegalStateException(message)
+        }
+    }
 
     suspend fun health(): Boolean = withContext(Dispatchers.IO) {
         runCatching {
@@ -59,10 +124,14 @@ object CloudAsrClient {
             resp.use {
                 val text = it.body?.string().orEmpty()
                 if (!it.isSuccessful) {
-                    throw IllegalStateException("服务器拒绝任务（HTTP ${it.code}）：$text")
+                    throw httpFailure("服务器拒绝任务", it.code, text, it.headers)
                 }
                 val id = runCatching { JSONObject(text).optString("jobId") }.getOrDefault("")
-                if (id.isEmpty()) throw IllegalStateException("服务器未返回任务编号：$text")
+                if (id.isEmpty()) {
+                    // A 2xx without a job id is a relay/proxy glitch,
+                    // not a bad request: let the queue retry it.
+                    throw RetryableAsrException("服务器未返回任务编号：${text.take(160)}")
+                }
                 id
             }
         }
@@ -85,9 +154,13 @@ object CloudAsrClient {
             val text = it.body?.string().orEmpty()
             if (it.code == 404) throw JobGoneException()
             if (!it.isSuccessful) {
-                throw IllegalStateException("查询任务失败（HTTP ${it.code}）：$text")
+                throw httpFailure("查询任务失败", it.code, text, it.headers)
             }
-            val o = JSONObject(text)
+            val o = try {
+                JSONObject(text)
+            } catch (e: Exception) {
+                throw RetryableAsrException("服务器返回的任务状态无法解析", e)
+            }
             JobState(
                 status = o.optString("status", "running"),
                 progress = o.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
@@ -108,34 +181,49 @@ object CloudAsrClient {
         }
         resp.use {
             val text = it.body?.string().orEmpty()
-            if (!it.isSuccessful) {
-                throw IllegalStateException("取回字幕失败（HTTP ${it.code}）：$text")
+            if (it.code == 404) throw JobGoneException()
+            if (it.code == 409) {
+                // Result raced the job state (or the relay is mid
+                // restart): re-poll on the next queue retry.
+                throw RetryableAsrException("字幕结果尚未就绪（HTTP 409）")
             }
-            val root = JSONObject(text)
+            if (!it.isSuccessful) {
+                throw httpFailure("取回字幕失败", it.code, text, it.headers)
+            }
+            val root = try {
+                JSONObject(text)
+            } catch (e: Exception) {
+                throw RetryableAsrException("服务器返回的字幕无法解析", e)
+            }
             // Build-87: the relay flags a genuinely speechless
             // result; surface it as a clear message instead of
             // an empty success the player silently swallows.
+            // This is an explicit business result: never retried.
             if (root.optBoolean("noSpeech")) {
                 throw IllegalStateException(
                     "没识别到语音：这条视频可能没有说话，或声音太小。可以换个模型再试"
                 )
             }
             val arr = root.optJSONArray("cues")
-                ?: throw IllegalStateException("服务器返回的字幕为空")
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val t = o.optString("text").trim()
-                    if (t.isEmpty()) continue
-                    add(
-                        SubtitleCue(
-                            o.optLong("startMs"),
-                            o.optLong("endMs"),
-                            t,
-                            o.optString("translated").ifEmpty { null }
+                ?: throw RetryableAsrException("服务器返回的字幕为空")
+            try {
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val t = o.optString("text").trim()
+                        if (t.isEmpty()) continue
+                        add(
+                            SubtitleCue(
+                                o.optLong("startMs"),
+                                o.optLong("endMs"),
+                                t,
+                                o.optString("translated").ifEmpty { null }
+                            )
                         )
-                    )
+                    }
                 }
+            } catch (e: Exception) {
+                throw RetryableAsrException("服务器返回的字幕无法解析", e)
             }
         }
     }
@@ -173,24 +261,26 @@ object CloudAsrClient {
             existingJobId
         }
         var resubmitted = false
-        var pollFailures = 0
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
                 pauseGate?.invoke()
+                // Transient poll/submit/result failures surface as
+                // RetryableAsrException: the queue owns the backoff
+                // schedule (and lets other batch items run meanwhile),
+                // while the checkpointed job id resumes this same
+                // server job on the next attempt.
                 val st = try {
-                    poll(jobId).also { pollFailures = 0 }
-                } catch (e: IllegalStateException) {
-                    // Transient tailnet blips during a long server
-                    // job must not fail the whole generation: ride
-                    // out a few failed polls before giving up.
-                    if (++pollFailures > 5) throw e
-                    delay(10_000)
-                    continue
+                    poll(jobId)
                 } catch (e: JobGoneException) {
                     // Server lost the job (restart/cleanup): resubmit
-                    // once instead of failing the whole generation.
-                    if (resubmitted) throw IllegalStateException("服务器任务已丢失，请重新生成")
+                    // once per attempt instead of failing outright.
+                    // A second loss in the same attempt defers to the
+                    // queue's backoff; the fresh job id checkpointed
+                    // below is what the next attempt resumes from.
+                    if (resubmitted) {
+                        throw RetryableAsrException("服务器任务已丢失，等待自动重试")
+                    }
                     resubmitted = true
                     jobId = submit(wav, engine, translate)
                     onJobId?.invoke(jobId)
@@ -199,11 +289,20 @@ object CloudAsrClient {
                 when (st.status) {
                     "done" -> {
                         onProgress(1f)
-                        return result(jobId)
+                        val cues = try {
+                            result(jobId)
+                        } catch (e: JobGoneException) {
+                            if (resubmitted) {
+                                throw RetryableAsrException("服务器任务已丢失，等待自动重试")
+                            }
+                            resubmitted = true
+                            jobId = submit(wav, engine, translate)
+                            onJobId?.invoke(jobId)
+                            continue
+                        }
+                        return cues
                     }
-                    "error" -> throw IllegalStateException(
-                        "服务器转写失败：${st.error ?: "未知错误"}"
-                    )
+                    "error" -> throw jobFailure(st.error, st.stage)
                     else -> onProgress(st.progress)
                 }
                 delay(5_000)

@@ -1276,7 +1276,7 @@ fun SettingsScreen(
                                         Text(
                                             when {
                                                 st.error != null -> "失败：${st.error}"
-                                                st.active ->
+                                                st.active || st.retrying ->
                                                     "${st.stage} · ${(st.fraction * 100).toInt()}%"
                                                 else -> "排队中"
                                             },
@@ -1288,7 +1288,7 @@ fun SettingsScreen(
                                             .cancel(context, st.item.cacheKey)
                                     }) { Text("取消") }
                                 }
-                                if (st.active) {
+                                if (st.active || st.retrying) {
                                     Spacer(Modifier.height(6.dp))
                                     LinearProgressIndicator(
                                         progress = { st.fraction.coerceIn(0f, 1f) },

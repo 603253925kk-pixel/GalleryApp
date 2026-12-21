@@ -53,7 +53,11 @@ object SubtitleGenQueue {
         val translate: Boolean,
         val durationMs: Long = 0L,
         val batchId: String? = null,
-        val batchName: String? = null
+        val batchName: String? = null,
+        /** Automatic retries already spent on transient relay failures. */
+        val retryCount: Int = 0,
+        /** Wall-clock time the next automatic retry becomes due (0 = due now). */
+        val nextRetryAtMs: Long = 0L
     )
 
     data class ItemState(
@@ -63,8 +67,21 @@ object SubtitleGenQueue {
         val active: Boolean = false,
         val paused: Boolean = false,
         val error: String? = null,
-        val done: Boolean = false
+        val done: Boolean = false,
+        /** Waiting out an automatic-retry backoff (not failed). */
+        val retrying: Boolean = false
     )
+
+    /** Automatic retries per item before a transient failure turns terminal. */
+    const val MAX_AUTO_RETRIES = 5
+
+    /** Backoff before retry [retryCount] (1-based): 5s → 15s → 45s → 2min. */
+    fun retryDelayMs(retryCount: Int): Long = when (retryCount) {
+        1 -> 5_000L
+        2 -> 15_000L
+        3 -> 45_000L
+        else -> 120_000L
+    }
 
     private val _state = MutableStateFlow<List<ItemState>>(emptyList())
     val state: StateFlow<List<ItemState>> = _state
@@ -155,6 +172,8 @@ object SubtitleGenQueue {
         .put("durationMs", item.durationMs)
         .put("batchId", item.batchId ?: "")
         .put("batchName", item.batchName ?: "")
+        .put("retryCount", item.retryCount)
+        .put("nextRetryAtMs", item.nextRetryAtMs)
 
     private fun genItemFromJson(o: JSONObject): GenItem = GenItem(
         cacheKey = o.getString("cacheKey"),
@@ -166,7 +185,10 @@ object SubtitleGenQueue {
         // Old persisted queues have no batch fields: optString
         // yields "" and ifEmpty maps it back to null.
         batchId = o.optString("batchId").ifEmpty { null },
-        batchName = o.optString("batchName").ifEmpty { null }
+        batchName = o.optString("batchName").ifEmpty { null },
+        // Pre-retry persisted queues default to a fresh budget.
+        retryCount = o.optInt("retryCount").coerceAtLeast(0),
+        nextRetryAtMs = o.optLong("nextRetryAtMs").coerceAtLeast(0L)
     )
 
     // ---- Batch (album-level) generation bookkeeping ----
@@ -671,13 +693,23 @@ object SubtitleGenQueue {
                 if (old.batchId != null && old.batchId != batchId) {
                     transferOutLocked(context, old)
                 }
-                queue[existingIdx] = old.copy(batchId = batchId, batchName = batch.batchName)
+                // A manual retry restarts the automatic-retry
+                // budget from zero.
+                queue[existingIdx] = old.copy(
+                    batchId = batchId, batchName = batch.batchName,
+                    retryCount = 0, nextRetryAtMs = 0L
+                )
                 queueChanged = true
             } else {
                 val stored = batch.failedItems.firstOrNull { it.cacheKey == key }?.item
                     ?: continue
                 clearCancelFlagLocked(context, key)
-                queue.add(stored.copy(batchId = batchId, batchName = batch.batchName))
+                queue.add(
+                    stored.copy(
+                        batchId = batchId, batchName = batch.batchName,
+                        retryCount = 0, nextRetryAtMs = 0L
+                    )
+                )
                 queueChanged = true
             }
             batch.outcomes.remove(key)
@@ -817,6 +849,14 @@ object SubtitleGenQueue {
             // "排队中" until the next progress tick, making a
             // running generation look queued.
             val keepPrev = activeKey == null && prev?.active == true
+            // Waiting out an automatic-retry backoff: say so (with
+            // the attempt count) instead of looking queued or
+            // failed. The worker clears nextRetryAtMs when the
+            // retry actually starts, so this only shows while
+            // the item is parked at the back of the queue.
+            val retrying = item.cacheKey != activeKey &&
+                item.retryCount > 0 && item.nextRetryAtMs > 0L &&
+                item.cacheKey !in cancelled
             ItemState(
                 item = item,
                 stage = when {
@@ -826,6 +866,7 @@ object SubtitleGenQueue {
                     // observes the flag.
                     item.cacheKey in cancelled -> "正在取消"
                     item.cacheKey == activeKey -> stage
+                    retrying -> "重试中 · 第 ${item.retryCount}/$MAX_AUTO_RETRIES 次"
                     keepPrev -> prev!!.stage
                     prev?.done == true -> "完成"
                     else -> "排队中"
@@ -833,14 +874,22 @@ object SubtitleGenQueue {
                 fraction = when {
                     item.cacheKey == doneKey -> 1f
                     item.cacheKey == activeKey -> fraction
+                    retrying -> maxOf(prev?.fraction ?: 0f, resumeFraction(context, item))
                     keepPrev -> prev!!.fraction
                     prev?.done == true -> 1f
                     else -> 0f
                 },
-                active = item.cacheKey == activeKey || keepPrev,
+                // A parked retry is not actively generating, even
+                // though its previous state was: keepPrev must not
+                // resurrect it as the active item.
+                active = (item.cacheKey == activeKey || keepPrev) && !retrying,
                 paused = paused && (item.cacheKey == activeKey || keepPrev),
-                error = if (item.cacheKey == activeKey) error else prev?.error,
-                done = item.cacheKey == doneKey || prev?.done == true
+                // A retrying item is not failed: never surface the
+                // transient error as a terminal one.
+                error = if (retrying) null
+                    else if (item.cacheKey == activeKey) error else prev?.error,
+                done = item.cacheKey == doneKey || prev?.done == true,
+                retrying = retrying
             )
         } + finished.filter { it.item.cacheKey != doneKey } +
             listOfNotNull(
@@ -902,6 +951,52 @@ object SubtitleGenQueue {
             } else it
         }
         publish(context, activeKey = cacheKey, stage = "失败", error = message)
+    }
+
+    /**
+     * Park [cacheKey] for an automatic retry after a transient
+     * relay failure: bump the persisted retry count, stamp the
+     * next due time (exponential backoff, honoring a longer
+     * server Retry-After), and move the item to the back of the
+     * queue so other batch members run during the wait.
+     * Checkpoints (WAV + relay job id) are kept, so the retry
+     * resumes the same server job. Returns the delay applied,
+     * or null when the item is no longer queued.
+     */
+    @Synchronized
+    internal fun scheduleRetry(
+        context: Context,
+        cacheKey: String,
+        retryAfterMs: Long = 0L
+    ): Long? {
+        val queue = loadQueue(context).toMutableList()
+        val idx = queue.indexOfFirst { it.cacheKey == cacheKey }
+        if (idx < 0) return null
+        val item = queue.removeAt(idx)
+        val nextCount = item.retryCount + 1
+        val delayMs = maxOf(retryDelayMs(nextCount), retryAfterMs)
+        queue.add(
+            item.copy(
+                retryCount = nextCount,
+                nextRetryAtMs = System.currentTimeMillis() + delayMs
+            )
+        )
+        saveQueue(context, queue)
+        publish(context)
+        return delayMs
+    }
+
+    /** Mark a due retry as starting: clears its parked due time. */
+    @Synchronized
+    internal fun clearRetryDue(context: Context, cacheKey: String) {
+        val queue = loadQueue(context)
+        if (queue.none { it.cacheKey == cacheKey && it.nextRetryAtMs != 0L }) return
+        saveQueue(
+            context,
+            queue.map {
+                if (it.cacheKey == cacheKey) it.copy(nextRetryAtMs = 0L) else it
+            }
+        )
     }
 
     fun checkpointDir(context: Context): File =
@@ -981,19 +1076,43 @@ class SubtitleGenWorker(
                 com.cjy.gallery.data.AnalysisWorker.UNIQUE_NAME
             )
         }
+        var retryWaitAnnounced = false
         while (true) {
-            val item = SubtitleGenQueue.loadQueue(context).firstOrNull()
-                ?: run {
-                    runCatching {
-                        com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
-                    }
-                    return Result.success()
+            val queueNow = SubtitleGenQueue.loadQueue(context)
+            if (queueNow.isEmpty()) {
+                runCatching {
+                    com.cjy.gallery.data.AnalysisWorker.enqueueIncremental(context)
                 }
+                return Result.success()
+            }
+            // Pick the first DUE item: one parked in retry backoff
+            // must not block the batch members behind it.
+            val nowMs = System.currentTimeMillis()
+            val item = queueNow.firstOrNull { it.nextRetryAtMs <= nowMs }
+            if (item == null) {
+                // Everything left is waiting out a retry backoff.
+                // Sleep in short slices so a cancel or a fresh
+                // enqueue is picked up within a second; the due
+                // times are persisted, so a process death here
+                // still resumes on schedule via ensureWorker.
+                if (!retryWaitAnnounced) {
+                    SubtitleGenQueue.publish(context)
+                    retryWaitAnnounced = true
+                }
+                val waitMs = (queueNow.minOf { it.nextRetryAtMs } - nowMs)
+                    .coerceIn(200L, 1_000L)
+                delay(waitMs)
+                continue
+            }
+            retryWaitAnnounced = false
             if (SubtitleGenQueue.isCancelled(context, item.cacheKey)) {
                 SubtitleGenQueue.deleteCheckpoints(context, item.cacheKey)
                 SubtitleGenQueue.markCancelled(context, item.cacheKey)
                 continue
             }
+            // A due retry starts now: unpark it so publishes show
+            // live progress instead of the retry-waiting stage.
+            SubtitleGenQueue.clearRetryDue(context, item.cacheKey)
             // Announce activity before any slow startup work
             // (model/storage checks, checkpoint reads): a stray
             // bookkeeping publish in this gap used to wash the
@@ -1001,7 +1120,11 @@ class SubtitleGenWorker(
             SubtitleGenQueue.publish(
                 context,
                 activeKey = item.cacheKey,
-                stage = "正在准备",
+                stage = if (item.retryCount > 0) {
+                    "重试中 · 第 ${item.retryCount}/${SubtitleGenQueue.MAX_AUTO_RETRIES} 次"
+                } else {
+                    "正在准备"
+                },
                 fraction = SubtitleGenQueue.resumeFraction(context, item)
             )
             val outcome = runCatching { processItem(context, item) }
@@ -1043,6 +1166,37 @@ class SubtitleGenWorker(
                         return Result.success()
                     }
                     return Result.retry()
+                }
+                outcome.exceptionOrNull() is RetryableAsrException -> {
+                    // Transient relay failure (5xx / timeout /
+                    // connection reset / lost job): retry with
+                    // backoff instead of failing the item. The
+                    // item parks at the back of the queue with a
+                    // persisted due time, so the rest of the batch
+                    // proceeds and a process death still resumes.
+                    val err = outcome.exceptionOrNull() as RetryableAsrException
+                    if (item.retryCount >= SubtitleGenQueue.MAX_AUTO_RETRIES) {
+                        val msg = "自动重试 ${SubtitleGenQueue.MAX_AUTO_RETRIES} 次仍失败：" +
+                            (err.message ?: "服务器暂时不可用")
+                        SubtitleGenQueue.failItem(context, item.cacheKey, msg)
+                        notifyFailed(context, item, msg)
+                    } else {
+                        val delayMs = SubtitleGenQueue.scheduleRetry(
+                            context, item.cacheKey, err.retryAfterMs
+                        )
+                        if (delayMs == null) {
+                            // Item vanished (cancelled concurrently):
+                            // nothing to retry.
+                            continue
+                        }
+                        updateProgress(
+                            context, item,
+                            "重试中 · 第 ${item.retryCount + 1}/" +
+                                "${SubtitleGenQueue.MAX_AUTO_RETRIES} 次 · " +
+                                "约 ${delayMs / 1000} 秒后",
+                            lastFraction
+                        )
+                    }
                 }
                 else -> {
                     val msg = outcome.exceptionOrNull()?.message ?: "生成失败"
@@ -1168,7 +1322,13 @@ class SubtitleGenWorker(
                     val sec = (System.currentTimeMillis() - startedAt) / 1000
                     updateProgress(
                         context, item,
-                        "生成中 · 已用时 ${sec / 60}:${"%02d".format(sec % 60)}",
+                        if (item.retryCount > 0) {
+                            "重试中 · 第 ${item.retryCount}/" +
+                                "${SubtitleGenQueue.MAX_AUTO_RETRIES} 次 · " +
+                                "已用时 ${sec / 60}:${"%02d".format(sec % 60)}"
+                        } else {
+                            "生成中 · 已用时 ${sec / 60}:${"%02d".format(sec % 60)}"
+                        },
                         lastFraction
                     )
                 }
@@ -1205,7 +1365,15 @@ class SubtitleGenWorker(
                     // When translation follows, ASR owns 0..95%: never
                     // flash "完成 100%" then fall back to translating.
                     val capped = if (item.translate) minOf(fraction, 0.95f) else fraction
-                    val shownStage = if (item.translate && stage == "完成") "识别字幕" else stage
+                    val baseStage = if (item.translate && stage == "完成") "识别字幕" else stage
+                    // Keep the retry visible while a retry attempt
+                    // runs, not just while it waits out the backoff.
+                    val shownStage = if (item.retryCount > 0) {
+                        "重试中 · 第 ${item.retryCount}/" +
+                            "${SubtitleGenQueue.MAX_AUTO_RETRIES} 次 · $baseStage"
+                    } else {
+                        baseStage
+                    }
                     lastFraction = capped
                     updateProgress(context, item, shownStage, capped)
                 }
