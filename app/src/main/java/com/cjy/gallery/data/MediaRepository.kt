@@ -11,6 +11,14 @@ import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/**
+ * @Immutable: every field is a val and Uri is effectively
+ * immutable, so Compose can skip recomposing grid tiles whose
+ * item did not change. Without it the Uri field makes the class
+ * unstable and every parent recomposition redraws every visible
+ * tile (scroll jank, 2026-12-21 perf pass).
+ */
+@androidx.compose.runtime.Immutable
 data class MediaItem(
     val id: Long,
     val uri: Uri,
@@ -34,8 +42,14 @@ data class MediaItem(
     val displayDateMs: Long get() = if (dateTakenMs > 0) dateTakenMs else dateAddedSec * 1000
     val size: Long get() = sizeBytes
     val dateAdded: Long get() = dateAddedSec
+
+    // Body vals (not constructor props, so equals/copy semantics
+    // are unchanged): computed once per item instead of on every
+    // grid key lookup / dedupe pass — the getters allocated a
+    // fresh string (incl. name.lowercase()) per call, thousands
+    // of times per reload (2026-12-21 perf pass).
     /** Stable key for subtitle cache: id + size + date. */
-    val cacheKey: String get() = "$id-$sizeBytes-$dateAddedSec-${filePath ?: uri}"
+    val cacheKey: String = "$id-$sizeBytes-$dateAddedSec-${filePath ?: uri}"
 
     /**
      * Fast content fingerprint for display de-duplication: name +
@@ -44,15 +58,14 @@ data class MediaItem(
      * grid (the user's top complaint). Items without reliable
      * metadata get a unique key so they are never collapsed.
      */
-    val contentKey: String
-        get() = when {
-            sizeBytes <= 0 -> "u|$id"
-            isVideo && durationMs > 0 ->
-                "v|${name.lowercase()}|$sizeBytes|$durationMs"
-            !isVideo && width > 0 && height > 0 ->
-                "i|${name.lowercase()}|$sizeBytes|${width}x$height"
-            else -> "u|$id"
-        }
+    val contentKey: String = when {
+        sizeBytes <= 0 -> "u|$id"
+        isVideo && durationMs > 0 ->
+            "v|${name.lowercase()}|$sizeBytes|$durationMs"
+        !isVideo && width > 0 && height > 0 ->
+            "i|${name.lowercase()}|$sizeBytes|${width}x$height"
+        else -> "u|$id"
+    }
 }
 
 /**
@@ -68,6 +81,7 @@ fun List<MediaItem>.dedupedForDisplay(): List<MediaItem> {
     return filter { seen.add(it.contentKey) }
 }
 
+@androidx.compose.runtime.Immutable
 data class Album(
     val bucketId: Long,
     val name: String,

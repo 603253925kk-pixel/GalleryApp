@@ -25,12 +25,14 @@ import java.security.MessageDigest
 object ThumbLoader {
     private const val THUMB_PX = 360
     private const val COVER_PX = 720
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(4))
-    // maxMemory/16 (~32MB on a 512MB heap): this cache stacks on
-    // top of Coil's memory cache, and thumbnails also live in the
-    // disk cache, so a smaller memory tier costs little.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(6))
+    // maxMemory/8 (~64MB on a 512MB heap): at /16 only ~60 grid
+    // thumbnails stayed resident, so flinging through thousands
+    // of items constantly evicted and re-decoded from disk
+    // mid-scroll. Thumbnails are 360px (~0.5MB), so /8 holds
+    // ~120 — a full fling window (2026-12-21 perf pass).
     private val memCache = object : LruCache<String, Bitmap>(
-        ((Runtime.getRuntime().maxMemory() / 1024) / 16).toInt().coerceAtLeast(8 * 1024)
+        ((Runtime.getRuntime().maxMemory() / 1024) / 8).toInt().coerceAtLeast(16 * 1024)
     ) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
@@ -61,8 +63,13 @@ object ThumbLoader {
     private fun key(item: MediaItem, px: Int = THUMB_PX): String =
         "v2_${item.id}_${item.sizeBytes}_${item.dateAddedSec}_${item.filePath?.hashCode() ?: 0}_$px"
 
+    @Volatile private var thumbsDir: File? = null
+
     private fun diskFile(context: Context, key: String): File {
-        val dir = File(context.cacheDir, "thumbs").apply { mkdirs() }
+        // Cache the dir: mkdirs() stats the filesystem on every
+        // thumbnail load (2026-12-21 perf pass).
+        val dir = thumbsDir ?: File(context.cacheDir, "thumbs").apply { mkdirs() }
+            .also { thumbsDir = it }
         val hash = MessageDigest.getInstance("MD5")
             .digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
         return File(dir, "$hash.jpg")

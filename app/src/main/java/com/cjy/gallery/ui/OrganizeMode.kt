@@ -481,7 +481,7 @@ fun OrganizeMode(
                 .padding(12.dp)
                 // Inner screen: long-press drag the card onto an album
                 // target. Quick swipes still win (drag needs long-press).
-                .mediaDragSource(expanded, cur.id, emptySet())
+                .mediaDragSource(expanded, cur.id) { emptySet() }
                 .pointerInput(cur.id, thresholdPx) {
                     detectDragGestures(
                         onDragStart = {

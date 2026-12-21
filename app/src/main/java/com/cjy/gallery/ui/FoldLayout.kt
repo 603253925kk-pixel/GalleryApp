@@ -152,12 +152,17 @@ fun DragAndDropEvent.mediaIds(): List<Long> {
 fun Modifier.mediaDragSource(
     enabled: Boolean,
     itemId: Long,
-    selection: Set<Long>
+    // Provider read at drag start, not captured at composition:
+    // passing the whole selection set into every grid tile made
+    // each selection toggle recompose every visible tile
+    // (2026-12-21 perf pass).
+    selectionProvider: () -> Set<Long>
 ): Modifier {
     if (!enabled) return this
     return dragAndDropSource(
         drawDragDecoration = {},
         transferData = {
+            val selection = selectionProvider()
             val ids = if (itemId in selection) selection else selection + itemId
             DragAndDropTransferData(mediaDragClip(ids))
         }

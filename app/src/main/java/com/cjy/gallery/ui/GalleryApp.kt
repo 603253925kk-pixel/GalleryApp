@@ -18,7 +18,6 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
@@ -167,6 +166,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -452,37 +453,56 @@ fun GalleryApp(intentTick: Int = 0) {
         run {
             MediaRepository.loadMediaResult(context, trashedOnly = false)
                 .onSuccess { loaded ->
-                    // Keep scanned-only items (files MediaStore does
-                    // not know) across reloads: replacing the list
-                    // wholesale made them vanish on every reopen and
-                    // forced a full rescan to bring them back.
-                    val loadedPaths = loaded.mapNotNull { it.filePath }.toHashSet()
-                    val loadedIds = loaded.mapTo(HashSet()) { it.id }
-                    val scannedOnly = items.filter { item ->
-                        // Scanned (unindexed) items carry file://
-                        // uris; secondary-volume MediaStore items
-                        // have negative ids too, so id sign cannot
-                        // tell them apart. A scanned copy whose path
-                        // is now indexed must drop out — keeping it
-                        // duplicates the photo and pins stale state
-                        // (e.g. a favorite heart that never clears).
-                        val scanned = item.uri.scheme == "file"
-                        scanned && item.id !in loadedIds &&
-                            item.filePath !in loadedPaths &&
-                            (item.filePath == null || java.io.File(item.filePath).exists())
+                    // Merge math (several O(n) passes + File.exists
+                    // stats over thousands of items) runs on
+                    // Default, not the main thread: it used to
+                    // execute inside onSuccess on the UI thread and
+                    // stall frames after every reload/delete
+                    // (2026-12-21 perf pass). Only the final state
+                    // assignment happens here.
+                    val prevItems = items
+                    val prevSelection = selection
+                    val mergedResult = withContext(Dispatchers.Default) {
+                        // Keep scanned-only items (files MediaStore
+                        // does not know) across reloads: replacing
+                        // the list wholesale made them vanish on
+                        // every reopen and forced a full rescan.
+                        val loadedPaths = loaded.mapNotNull { it.filePath }.toHashSet()
+                        val loadedIds = loaded.mapTo(HashSet()) { it.id }
+                        val scannedOnly = prevItems.filter { item ->
+                            // Scanned (unindexed) items carry
+                            // file:// uris; secondary-volume
+                            // MediaStore items have negative ids
+                            // too, so id sign cannot tell them
+                            // apart. A scanned copy whose path is
+                            // now indexed must drop out — keeping
+                            // it duplicates the photo and pins
+                            // stale state.
+                            val scanned = item.uri.scheme == "file"
+                            scanned && item.id !in loadedIds &&
+                                item.filePath !in loadedPaths &&
+                                (item.filePath == null ||
+                                    java.io.File(item.filePath).exists())
+                        }
+                        val merged = if (scannedOnly.isEmpty()) loaded
+                        else (loaded + scannedOnly)
+                            .sortedByDescending { it.displayDateMs }
+                        // App-local favorites overlay for
+                        // unindexed files.
+                        val localFavs = GalleryPrefs.localFavoritePaths(context)
+                        val newItems = merged.map { item ->
+                            if (item.uri.scheme == "file" && item.filePath != null) {
+                                item.copy(isFavorite = item.filePath in localFavs)
+                            } else item
+                        }
+                        val ids = merged.mapTo(HashSet()) { it.id }
+                        val changedNow =
+                            ids != prevItems.mapTo(HashSet()) { it.id }
+                        Triple(merged, newItems, changedNow) to ids
                     }
-                    val merged = if (scannedOnly.isEmpty()) loaded
-                    else (loaded + scannedOnly)
-                        .sortedByDescending { it.displayDateMs }
-                    // App-local favorites overlay for unindexed files.
-                    val localFavs = GalleryPrefs.localFavoritePaths(context)
-                    val newItems = merged.map { item ->
-                        if (item.uri.scheme == "file" && item.filePath != null) {
-                            item.copy(isFavorite = item.filePath in localFavs)
-                        } else item
-                    }
-                    changed = newItems.mapTo(HashSet()) { it.id } !=
-                        items.mapTo(HashSet()) { it.id }
+                    val (merged, newItems, changedNow) = mergedResult.first
+                    val ids = mergedResult.second
+                    changed = changedNow
                     items = newItems
                     loadError = null
                     // Persist for instant next cold start — only
@@ -495,8 +515,7 @@ fun GalleryApp(intentTick: Int = 0) {
                         }
                     }
                     // H9: prune selection to ids that still exist.
-                    val ids = merged.mapTo(HashSet()) { it.id }
-                    selection = selection intersect ids
+                    selection = prevSelection intersect ids
                 }
                 .onFailure { loadError = it.message ?: "加载失败" }
             trashStale = true
@@ -858,8 +877,26 @@ fun GalleryApp(intentTick: Int = 0) {
                         Toast.LENGTH_LONG
                     ).show()
                 }
+                // Optimistic local update: the verified engine
+                // already confirmed these ids changed state, so
+                // drop them from the visible list NOW instead of
+                // making the user wait for two full MediaStore
+                // re-queries (reload + reloadTrash) before the
+                // tile disappears — that wait was the delete lag
+                // (2026-12-21 perf pass). The background reload
+                // reconciles anything the optimistic pass missed.
+                val doneIds = outcome.doneIds.toHashSet()
+                if (doneIds.isNotEmpty()) {
+                    if (trash) {
+                        items = items.filterNot { it.id in doneIds }
+                        selection = selection - doneIds
+                    } else {
+                        trashed = trashed.filterNot { it.id in doneIds }
+                    }
+                }
+                trashStale = true
                 reload()
-                reloadTrash()
+                if (tab == Tab.TRASH) reloadTrash()
             }
         }
     }
@@ -882,6 +919,11 @@ fun GalleryApp(intentTick: Int = 0) {
                         "有 ${outcome.failedNames.size} 项没能彻底删除",
                         Toast.LENGTH_LONG
                     ).show()
+                }
+                // Optimistic removal (see trashWithFeedback).
+                val doneIds = outcome.doneIds.toHashSet()
+                if (doneIds.isNotEmpty()) {
+                    trashed = trashed.filterNot { it.id in doneIds }
                 }
                 reloadTrash()
             }
@@ -3096,6 +3138,39 @@ private fun PhotoGrid(
     // Hard floor/ceiling: a transient bad column count (stale
     // pref, fold transition) must never collapse the grid.
     val safeColumns = columns.coerceIn(2, 8)
+    val context = LocalContext.current
+    // Stable drag-selection provider: tiles read the current
+    // selection only when a drag starts, so selection toggles no
+    // longer recompose every visible tile.
+    val selectionState = rememberUpdatedState(selection)
+    val dragSelection: () -> Set<Long> = remember { { selectionState.value } }
+    // Stable per-item click lambdas: a fresh `{ onOpen(item) }`
+    // per recomposition defeats tile skipping even with an
+    // @Immutable item, so route through updated-state holders
+    // and remember one lambda per item.
+    val onOpenState = rememberUpdatedState(onOpen)
+    val onLongPressState = rememberUpdatedState(onLongPress)
+    // Prefetch thumbnails ahead of the scroll position so tiles
+    // bind with a bitmap already in memory instead of decoding
+    // mid-fling (2026-12-21 perf pass).
+    val flatItems = remember(grouped) { grouped.flatMap { it.second } }
+    LaunchedEffect(gridState, flatItems) {
+        var lastPrefetchFrom = -1
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .collect { lastVisible ->
+                val from = (lastVisible + 1).coerceAtMost(flatItems.size)
+                // Throttle: only re-prefetch once the window has
+                // advanced a couple of rows.
+                if (from - lastPrefetchFrom < safeColumns * 2 && lastPrefetchFrom >= 0) {
+                    return@collect
+                }
+                lastPrefetchFrom = from
+                val to = (from + 48).coerceAtMost(flatItems.size)
+                if (to > from) {
+                    ThumbLoader.prefetch(context, flatItems.subList(from, to))
+                }
+            }
+    }
     LazyVerticalGrid(
         columns = GridCells.Fixed(safeColumns),
         state = gridState,
@@ -3130,16 +3205,26 @@ private fun PhotoGrid(
             // date+path, so a recycled tile can never show another
             // file's bitmap.
             items(group, key = { it.cacheKey }) { item ->
+                // Updated-state holder so the remembered lambdas
+                // always act on the freshest item (e.g. favorite
+                // flag) without changing identity.
+                val itemState = rememberUpdatedState(item)
+                val click = remember(item.cacheKey) {
+                    { onOpenState.value(itemState.value) }
+                }
+                val longClick = remember(item.cacheKey) {
+                    { onLongPressState.value(itemState.value) }
+                }
                 GridThumb(
                     item = item,
                     selected = item.id in selection,
                     exiting = item.id in exitingIds,
-                    selection = selection,
+                    dragSelection = dragSelection,
                     dragEnabled = dragEnabled,
                     sharedScope = sharedScope,
                     animatedScope = animatedScope,
-                    onClick = { onOpen(item) },
-                    onLongClick = { onLongPress(item) },
+                    onClick = click,
+                    onLongClick = longClick,
                     modifier = Modifier.animateItem(
                         // During scan churn every spec is off:
                         // fade/placement animations restarting on
@@ -3167,7 +3252,8 @@ private fun GridThumb(
     selected: Boolean,
     /** True while this tile plays the move exit animation. */
     exiting: Boolean = false,
-    selection: Set<Long> = emptySet(),
+    /** Read at drag start only; keeps tiles skippable. */
+    dragSelection: () -> Set<Long> = { emptySet() },
     dragEnabled: Boolean = false,
     sharedScope: SharedTransitionScope,
     animatedScope: androidx.compose.animation.AnimatedVisibilityScope,
@@ -3209,11 +3295,15 @@ private fun GridThumb(
             .background(placeholder)
             // Inner screen: long-press drag onto an album rail entry
             // moves the item (or the whole selection).
-            .mediaDragSource(dragEnabled, item.id, selection)
+            .mediaDragSource(dragEnabled, item.id, dragSelection)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
-        Crossfade(targetState = bmp, animationSpec = tween(220), label = "thumb") { b ->
-            if (b != null) {
+        // Direct swap, no per-tile Crossfade: during a fling dozens
+        // of 220ms crossfades ran concurrently and churned the
+        // frame budget; animateItem's fadeIn already softens tile
+        // appearance (2026-12-21 perf pass).
+        val b = bmp
+        if (b != null) {
                 with(sharedScope) {
                     Image(
                         bitmap = b.asImageBitmap(),
@@ -3254,7 +3344,6 @@ private fun GridThumb(
                     }
                 }
             }
-        }
         if (item.isVideo) {
             Row(
                 Modifier.align(Alignment.BottomEnd).padding(4.dp)
@@ -4903,7 +4992,10 @@ internal fun ViewerScreen(
     // H7: the item list is live — after a delete it shrinks under the
     // pager. Keep the page in range (the next photo slides into the
     // deleted slot; deleting the last one steps back), close when empty.
-    LaunchedEffect(items.map { it.id }) {
+    // Keyed on size + boundary ids, NOT items.map{it.id}: building a
+    // fresh id list on every viewer recomposition allocated O(n)
+    // per frame (2026-12-21 perf pass). Any add/remove changes size.
+    LaunchedEffect(items.size, items.firstOrNull()?.id, items.lastOrNull()?.id) {
         if (items.isEmpty()) {
             onClose()
         } else if (pagerState.currentPage > items.size - 1) {
@@ -5030,7 +5122,15 @@ internal fun ViewerScreen(
                 }
             }
     ) {
-        HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+        HorizontalPager(
+            state = pagerState,
+            // Pre-compose one neighbor page so swiping to the next
+            // photo/video does not pay composition + decode cost
+            // mid-gesture. Video neighbors render thumbnail-only,
+            // so this stays cheap (2026-12-21 perf pass).
+            beyondViewportPageCount = 1,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
             // H7: getOrNull + safe fallback instead of items[page].
             val item = items.getOrNull(page)
             if (item == null) {
@@ -5990,12 +6090,24 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit = {}) {
             },
         contentAlignment = Alignment.Center
     ) {
-        AsyncImage(
-            // M17: explicit decode size instead of full-resolution.
+        // Instant-open placeholder: the grid thumbnail is already
+        // in memory, so show it immediately and let Coil swap in
+        // the 2048px decode when ready — opening a photo used to
+        // sit on black until the big decode landed
+        // (2026-12-21 perf pass).
+        val thumbBmp = remember(item.cacheKey) { ThumbLoader.peek(item) }
+        val photoPainter = coil.compose.rememberAsyncImagePainter(
             model = ImageRequest.Builder(context)
                 .data(item.uri)
+                // M17: explicit decode size instead of full-resolution.
                 .size(2048)
                 .build(),
+            placeholder = thumbBmp?.let {
+                androidx.compose.ui.graphics.painter.BitmapPainter(it.asImageBitmap())
+            }
+        )
+        Image(
+            painter = photoPainter,
             contentDescription = item.name,
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -6444,18 +6556,33 @@ private fun monthsOf(items: List<MediaItem>): List<String> =
 private fun monthLabel(ms: Long): String = monthFmt.format(ms)
 
 private fun groupByDate(items: List<MediaItem>): List<Pair<String, List<MediaItem>>> {
+    // One reused Calendar + per-day label cache: the old version
+    // allocated a Calendar per item (thousands per regroup on the
+    // main thread). Items arrive date-sorted, so labels repeat
+    // consecutively and the cache hits almost always.
     val fmt = SimpleDateFormat("yyyy年M月d日", Locale.CHINA)
-    val today = Calendar.getInstance()
-    val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val cal = Calendar.getInstance()
+    val todayKey = dayKey(cal.timeInMillis, cal)
+    cal.add(Calendar.DAY_OF_YEAR, -1)
+    val yesterdayKey = dayKey(cal.timeInMillis, cal)
+    val labelCache = HashMap<Long, String>()
     fun label(ms: Long): String {
-        val cal = Calendar.getInstance().apply { timeInMillis = ms }
-        return when {
-            sameDay(cal, today) -> "今天"
-            sameDay(cal, yesterday) -> "昨天"
-            else -> fmt.format(ms)
+        val key = dayKey(ms, cal)
+        return labelCache.getOrPut(key) {
+            when (key) {
+                todayKey -> "今天"
+                yesterdayKey -> "昨天"
+                else -> fmt.format(ms)
+            }
         }
     }
     return items.groupBy { label(it.displayDateMs) }.entries.map { it.key to it.value }
+}
+
+/** Local calendar-day number (year * 1000 + day-of-year). */
+private fun dayKey(ms: Long, cal: Calendar): Long {
+    cal.timeInMillis = ms
+    return cal.get(Calendar.YEAR) * 1000L + cal.get(Calendar.DAY_OF_YEAR)
 }
 
 private fun sameDay(a: Calendar, b: Calendar): Boolean =
