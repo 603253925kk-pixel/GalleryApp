@@ -165,6 +165,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
@@ -901,6 +902,36 @@ fun GalleryApp(intentTick: Int = 0) {
         }
     }
 
+    // Orphan game residue: trash the whole folder as one entry
+    // (media + engine files together, restorable from the trash
+    // tab). The organize queue skips the vanished cards itself.
+    fun trashGameFolder(item: MediaItem) {
+        val root = item.gameResidueRoot ?: return
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                com.cjy.gallery.data.AppTrash.trashFolder(context, root)
+            }
+            if (ok) {
+                withContext(Dispatchers.IO) {
+                    com.cjy.gallery.data.GameDataDetector
+                        .forgetOrphan(context, root)
+                }
+                items = items.filterNot { it.gameResidueRoot == root }
+                Toast.makeText(
+                    context,
+                    "「${item.gameResidueDir ?: root}」已移入回收站",
+                    Toast.LENGTH_SHORT
+                ).show()
+                trashStale = true
+                reload()
+            } else {
+                Toast.makeText(
+                    context, "文件夹没能移到回收站，请重试", Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
     // Build-45: permanent delete goes through the verified engine
     // (direct delete + verify, consent staging with retry after
     // approval, orphan cleanup). Used for single trash deletes and
@@ -994,6 +1025,18 @@ fun GalleryApp(intentTick: Int = 0) {
                     ) { batch -> absorb(batch, fromSaf = true) }
                 }
                 absorb(emptyList(), fromSaf = false, force = true)
+                // Game-data recognition over the merged library
+                // (scanned items included): hide installed games'
+                // media, tag orphan residue. Fresh stats — the
+                // walk just touched these dirs anyway.
+                val gameResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        com.cjy.gallery.data.GameDataDetector.classify(
+                            context, items, forceFreshStats = true
+                        )
+                    }.getOrNull()
+                }
+                if (gameResult != null) items = gameResult.items
                 com.cjy.gallery.data.LibrarySnapshot.markWalked(context, items)
                 // Persist the merged library (incl. scanned items) so
                 // the next cold start shows them immediately.
@@ -1010,6 +1053,10 @@ fun GalleryApp(intentTick: Int = 0) {
                         mediaStoreCount = MediaRepository.lastMediaStoreCount,
                         noneRecovered = MediaRepository.lastNoneRecovered,
                         typeRejected = MediaRepository.lastTypeRejected,
+                        gameHidden = gameResult?.hiddenCount ?: 0,
+                        gameResidueDirs = gameResult?.orphanDirs?.size ?: 0,
+                        gameResidueBytes = gameResult?.orphanDirs
+                            ?.sumOf { it.totalBytes } ?: 0L,
                         walkCount = walkFound,
                         safCount = safFound,
                         total = items.size,
@@ -1537,6 +1584,18 @@ fun GalleryApp(intentTick: Int = 0) {
                         liveViewerItems.indexOfFirst { it.id == viewerStartId }
                             .coerceAtLeast(0)
                     }
+                    // Key by the open request's start id:
+                    // AnimatedContent keeps saveable state per
+                    // targetState, so without a key the saveable
+                    // PagerState restored the PREVIOUS open's page
+                    // and showed whatever item sat at that index in
+                    // the new list (2026-12-21: organize card
+                    // 猫猫碎冰冰 opened 桔梗). A new start id now
+                    // gets a fresh pager at vStart. Keyed on
+                    // viewerStartId (not the resolved item) so
+                    // deleting the start item mid-session does not
+                    // recreate the viewer.
+                    key(singleItem?.id ?: externalItems.firstOrNull()?.id ?: viewerStartId) {
                     ViewerScreen(
                         items = vItems,
                         startIndex = vStart,
@@ -1653,6 +1712,7 @@ fun GalleryApp(intentTick: Int = 0) {
                         albums = albums.map { it.name to it.relativePath } +
                             GalleryPrefs.customAlbums(context).map { it.name to it.relativePath }
                     )
+                    } // key(startItemId)
                 } else {
         Scaffold(
             topBar = {
@@ -2246,6 +2306,7 @@ fun GalleryApp(intentTick: Int = 0) {
                                 },
                                 albumPaths = albums.map { it.name to it.relativePath },
                                 onTrash = { item -> trashWithFeedback(listOf(item), true) },
+                                onTrashGameFolder = { item -> trashGameFolder(item) },
                                 onFavorite = { item ->
                                     items = items.map {
                                         if (it.id == item.id) it.copy(isFavorite = true) else it
@@ -2828,6 +2889,9 @@ fun GalleryApp(intentTick: Int = 0) {
                     onOpenDuplicates = {
                         showSettings = false
                         showDuplicates = true
+                    },
+                    onGameResidueChanged = {
+                        scope.launch { reload() }
                     },
                     onOpenNetworkVideo = { url ->
                         showSettings = false
@@ -4936,7 +5000,62 @@ internal fun ViewerScreen(
     // H7: never start (or stay) out of range.
     val safeStart = if (items.isEmpty()) 0 else startIndex.coerceIn(0, items.size - 1)
     val pagerState = rememberPagerState(initialPage = safeStart) { items.size }
-    val current = items.getOrNull(pagerState.currentPage)
+    // Page anchoring (2026-12-21 wrong-video bug): the saveable
+    // PagerState can restore a previous open's page, and in-session
+    // list changes (delete/move/reload) shift indices under the
+    // numeric page. Anchor to an item id instead: on open, scroll
+    // to the start item; on list changes, re-scroll to the same
+    // item if it still exists; user swipes move the anchor.
+    // `anchored` gates the pager so a restored wrong page never
+    // renders (or starts playing) for even one frame.
+    val itemsState = rememberUpdatedState(items)
+    var anchoredId by remember { mutableStateOf<Long?>(null) }
+    var anchored by remember { mutableStateOf(false) }
+    LaunchedEffect(items) {
+        if (items.isEmpty()) return@LaunchedEffect
+        val targetId = items.getOrNull(safeStart)?.id
+        val curId = items.getOrNull(pagerState.currentPage)?.id
+        when {
+            anchoredId == null -> {
+                anchoredId = targetId
+                if (pagerState.currentPage != safeStart) {
+                    pagerState.scrollToPage(safeStart)
+                }
+                anchored = true
+            }
+            curId == anchoredId -> anchored = true
+            curId == null -> {
+                // Page out of range after a shrink: the H7 clamp
+                // below scrolls into range and the page collector
+                // re-anchors to whatever lands there.
+                anchored = true
+            }
+            else -> {
+                val idx = items.indexOfFirst { it.id == anchoredId }
+                if (idx >= 0) {
+                    if (idx != pagerState.currentPage) {
+                        pagerState.scrollToPage(idx)
+                    }
+                } else {
+                    // Anchored item deleted: stay on the numeric
+                    // page (next item slides in), re-anchor.
+                    anchoredId = curId
+                }
+                anchored = true
+            }
+        }
+    }
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.currentPage }.collect { page ->
+            if (anchored) {
+                anchoredId = itemsState.value.getOrNull(page)?.id ?: anchoredId
+            }
+        }
+    }
+    // Before anchoring lands, chrome/actions target the start
+    // item, never a restored stale page's item.
+    val current = if (anchored) items.getOrNull(pagerState.currentPage)
+    else items.getOrNull(safeStart)
     var isFullscreen by remember { mutableStateOf(false) }
     var chromeVisible by remember { mutableStateOf(true) }
     var showDetails by remember { mutableStateOf(false) }
@@ -5122,7 +5241,11 @@ internal fun ViewerScreen(
                 }
             }
     ) {
-        HorizontalPager(
+        // Until the anchor scroll lands, render black instead of
+        // a restored stale page (wrong-video flash guard).
+        if (!anchored) {
+            Box(Modifier.fillMaxSize().background(Color.Black))
+        } else HorizontalPager(
             state = pagerState,
             // Pre-compose one neighbor page so swiping to the next
             // photo/video does not pay composition + decode cost
@@ -6180,15 +6303,55 @@ private fun formatTrashSize(bytes: Long): String {
 @Composable
 private fun TrashThumb(item: MediaItem, onOpen: (MediaItem) -> Unit = {}) {
     val context = LocalContext.current
-    var bmp by remember(item.cacheKey) { mutableStateOf(ThumbLoader.peek(item)) }
+    // Folder trash entries (orphan game residue trashed whole)
+    // have no thumbnail: render a folder tile instead, and never
+    // open the viewer for them.
+    val isFolder = item.badge == "文件夹"
+    var bmp by remember(item.cacheKey) {
+        mutableStateOf(if (isFolder) null else ThumbLoader.peek(item))
+    }
     LaunchedEffect(item.cacheKey) {
-        if (bmp == null) bmp = ThumbLoader.load(context, item)
+        if (!isFolder && bmp == null) bmp = ThumbLoader.load(context, item)
     }
     Box(
         Modifier.fillMaxWidth().aspectRatio(1f)
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable { onOpen(item) }
+            .clickable {
+                if (isFolder) {
+                    Toast.makeText(
+                        context,
+                        "游戏残留文件夹「${item.name}」· ${formatTrashSize(item.sizeBytes)}，恢复后可在相册查看",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else onOpen(item)
+            }
     ) {
+        if (isFolder) {
+            Column(
+                Modifier.fillMaxSize().padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    Icons.Filled.Folder,
+                    contentDescription = "文件夹",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(40.dp)
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    item.name,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1
+                )
+                Text(
+                    formatTrashSize(item.sizeBytes),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+        }
         bmp?.let {
             Image(
                 bitmap = it.asImageBitmap(),
@@ -6262,11 +6425,14 @@ private fun TrashList(
         }
         // How much is sitting in the trash: item count + space it
         // still occupies until permanently deleted.
-        val photoCount = items.count { !it.isVideo }
-        val videoCount = items.size - photoCount
+        val folderCount = items.count { it.badge == "文件夹" }
+        val photoCount = items.count { !it.isVideo && it.badge != "文件夹" }
+        val videoCount = items.size - photoCount - folderCount
         val totalBytes = items.sumOf { it.sizeBytes }
         Text(
-            "共 ${items.size} 项未彻底删除（照片 $photoCount · 视频 $videoCount）· 占用 ${formatTrashSize(totalBytes)}",
+            "共 ${items.size} 项未彻底删除（照片 $photoCount · 视频 $videoCount" +
+                (if (folderCount > 0) " · 文件夹 $folderCount" else "") +
+                "）· 占用 ${formatTrashSize(totalBytes)}",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
@@ -6308,7 +6474,13 @@ private fun TrashList(
             onDismissRequest = { pendingDelete = null },
             title = { Text("彻底删除", style = MaterialTheme.typography.titleMedium) },
             text = {
-                Text("「${item.name}」彻底删除后无法恢复，确定删除吗？")
+                Text(
+                    if (item.badge == "文件夹") {
+                        "文件夹「${item.name}」里的全部文件将彻底删除，删除后无法恢复，确定删除吗？"
+                    } else {
+                        "「${item.name}」彻底删除后无法恢复，确定删除吗？"
+                    }
+                )
             },
             confirmButton = {
                 TextButton(onClick = {
