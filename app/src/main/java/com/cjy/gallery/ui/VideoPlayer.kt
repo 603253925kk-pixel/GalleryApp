@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -2936,7 +2937,7 @@ private fun SubtitleCueList(
         }
     }
     androidx.compose.foundation.lazy.LazyColumn(modifier) {
-        androidx.compose.foundation.lazy.itemsIndexed(
+        itemsIndexed(
             cues, key = { idx, cue -> "$idx-${cue.startMs}" }
         ) { idx, cue ->
             val active = idx == currentIndex
