@@ -51,12 +51,12 @@ object FormatSupport {
         "dex", "odex", "oat", "vdex", "art", "bin", "dat", "cache", "bak",
         "mp3", "aac", "ogg", "flac", "wav", "m4a", "opus", "amr", "mid",
         "srt", "ass", "ssa", "vtt", "lrc", "ttf", "otf", "woff", "woff2",
-        // Game/engine resource files. Samsung MediaStore mistypes
-        // these as MEDIA_TYPE_IMAGE, so an unpacked game data dir
-        // (e.g. KingdomRush .plist/.atlas/.skel) floods the library
-        // with unrenderable tiles (2026-12-21 field report: 2,256
-        // such files in organize mode). No image/video format uses
-        // these extensions, so skipping them cannot hurt real media.
+        // Game/engine resource files. An unpacked game data dir
+        // (e.g. KingdomRush .plist/.atlas/.skel) flooded organize
+        // mode with unrenderable tiles (2026-12-21 field report:
+        // 2,256 such files; XML-based .plist/.fnt sniffed as svg).
+        // No image/video format uses these extensions, so skipping
+        // them cannot hurt real media.
         "plist", "atlas", "skel", "pvr", "ccz", "fnt", "tmx", "tsx",
         "unity3d", "assetbundle", "bundle", "pak", "obb", "wad", "bsp",
         "res"
@@ -138,10 +138,21 @@ object FormatSupport {
     /** Sniff container by header when extension is missing/wrong. Returns ext or null. */
     fun sniffExt(file: File): String? {
         return try {
-            val head = ByteArray(16)
-            file.inputStream().use { it.read(head) }
+            // 512 bytes: SVG prolog search and MPEG-TS sync-byte
+            // checks need more than the first 16 bytes.
+            val head = ByteArray(512)
+            var n = 0
+            file.inputStream().use { input ->
+                while (n < head.size) {
+                    val r = input.read(head, n, head.size - n)
+                    if (r < 0) break
+                    n += r
+                }
+            }
+            if (n < 2) return null
             val h = head
             fun ascii(from: Int, len: Int) = String(h, from, len, Charsets.US_ASCII)
+            val headText = String(h, 0, n, Charsets.US_ASCII)
             when {
                 // ISO-BMFF brands: stills (HEIF/AVIF/JXL) vs video.
                 ascii(4, 4) == "ftyp" -> when (ascii(8, 4)) {
@@ -163,7 +174,13 @@ object FormatSupport {
                 h[0] == 0.toByte() && h[1] == 0.toByte() &&
                     h[2] == 1.toByte() && h[3] == 0.toByte() -> "ico"
                 ascii(0, 2) == "BM" -> "bmp"
-                ascii(0, 5) == "<?xml" || ascii(0, 4) == "<svg" -> "svg"
+                // An XML prolog alone is not an SVG: game .plist/.fnt
+                // files start with <?xml and were sniffed as svg,
+                // flooding the library (2026-12-21 report). Require
+                // an actual <svg tag near the top.
+                ascii(0, 4) == "<svg" ||
+                    (ascii(0, 5) == "<?xml" &&
+                        headText.contains("<svg", ignoreCase = true)) -> "svg"
                 ascii(0, 10) == "#?RADIANCE" || ascii(0, 6) == "#?RGBE" -> "hdr"
                 h[0] == 0x1A.toByte() && h[1] == 0x45.toByte() &&
                     h[2] == 0xDF.toByte() && h[3] == 0xA3.toByte() -> "mkv"
@@ -180,7 +197,11 @@ object FormatSupport {
                 // MXF run-in / partition pack key starts 06 0E 2B 34
                 h[0] == 0x06.toByte() && h[1] == 0x0E.toByte() &&
                     h[2] == 0x2B.toByte() && h[3] == 0x34.toByte() -> "mxf"
-                h[0] == 0x47.toByte() -> "ts"
+                // MPEG-TS: sync byte 0x47 every 188 bytes. A lone
+                // leading 0x47 ('G') is not evidence of TS.
+                h[0] == 0x47.toByte() && n >= 189 &&
+                    h[188] == 0x47.toByte() &&
+                    (n < 377 || h[376] == 0x47.toByte()) -> "ts"
                 ascii(0, 7) == "#EXTM3U" -> "m3u8"
                 h[0] == 0xFF.toByte() && h[1] == 0xD8.toByte() -> "jpg"
                 h[0] == 0x89.toByte() && ascii(1, 3) == "PNG" -> "png"
