@@ -833,37 +833,6 @@ fun GalleryApp(intentTick: Int = 0) {
         return true
     }
 
-    /**
-     * Single move entry point for every UI path (picker, recent
-     * row, viewer, rail drop, organize): runs the move, chains
-     * consent when needed, then finishes with animation + toast
-     * via [finishMove]. Keeping one path guarantees the recent-row
-     * shortcut behaves exactly like the main picker.
-     */
-    fun moveWithFeedback(
-        moving: List<MediaItem>,
-        path: String,
-        targetName: String,
-        animateExit: Boolean = true,
-        successToast: Boolean = true,
-        recordRecent: Boolean = true
-    ) {
-        if (moving.isEmpty()) return
-        // Collection protection: moving a protected file out of
-        // its collection needs one explicit confirmation.
-        if (guardProtected(moving, "移动") {
-                moveWithFeedbackUnchecked(
-                    moving, path, targetName, animateExit, successToast,
-                    recordRecent
-                )
-            }
-        ) return
-        moveWithFeedbackUnchecked(
-            moving, path, targetName, animateExit, successToast,
-            recordRecent
-        )
-    }
-
     fun moveWithFeedbackUnchecked(
         moving: List<MediaItem>,
         path: String,
@@ -908,25 +877,44 @@ fun GalleryApp(intentTick: Int = 0) {
         }
     }
 
+
+    /**
+     * Single move entry point for every UI path (picker, recent
+     * row, viewer, rail drop, organize): runs the move, chains
+     * consent when needed, then finishes with animation + toast
+     * via [finishMove]. Keeping one path guarantees the recent-row
+     * shortcut behaves exactly like the main picker.
+     */
+    fun moveWithFeedback(
+        moving: List<MediaItem>,
+        path: String,
+        targetName: String,
+        animateExit: Boolean = true,
+        successToast: Boolean = true,
+        recordRecent: Boolean = true
+    ) {
+        if (moving.isEmpty()) return
+        // Collection protection: moving a protected file out of
+        // its collection needs one explicit confirmation.
+        if (guardProtected(moving, "移动") {
+                moveWithFeedbackUnchecked(
+                    moving, path, targetName, animateExit, successToast,
+                    recordRecent
+                )
+            }
+        ) return
+        moveWithFeedbackUnchecked(
+            moving, path, targetName, animateExit, successToast,
+            recordRecent
+        )
+    }
+
     // Build-45: launch a chained consent round staged by the
     // permanent-delete retry (next row needing approval).
     LaunchedEffect(chainedConsent) {
         val next = chainedConsent ?: return@LaunchedEffect
         chainedConsent = null
         launchConsent(next)
-    }
-
-    // Build-44: every trash/restore action goes through the
-    // verified engine; failures toast instead of vanishing silently.
-    fun trashWithFeedback(toTrash: List<MediaItem>, trash: Boolean = true) {
-        if (toTrash.isEmpty()) return
-        // Deleting a protected file out of its collection needs
-        // one explicit confirmation (restoring never does).
-        if (trash && guardProtected(toTrash, "删除") {
-                doTrashWithFeedback(toTrash, trash)
-            }
-        ) return
-        doTrashWithFeedback(toTrash, trash)
     }
 
     fun doTrashWithFeedback(toTrash: List<MediaItem>, trash: Boolean = true) {
@@ -1154,6 +1142,20 @@ fun GalleryApp(intentTick: Int = 0) {
                 com.cjy.gallery.data.ScanReport.setProgress(false, 0, scannedCount)
             }
         }
+    }
+
+
+    // Build-44: every trash/restore action goes through the
+    // verified engine; failures toast instead of vanishing silently.
+    fun trashWithFeedback(toTrash: List<MediaItem>, trash: Boolean = true) {
+        if (toTrash.isEmpty()) return
+        // Deleting a protected file out of its collection needs
+        // one explicit confirmation (restoring never does).
+        if (trash && guardProtected(toTrash, "删除") {
+                doTrashWithFeedback(toTrash, trash)
+            }
+        ) return
+        doTrashWithFeedback(toTrash, trash)
     }
 
     // Incremental refresh: MediaStore changes (new downloads, other
