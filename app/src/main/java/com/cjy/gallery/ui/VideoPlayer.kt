@@ -58,6 +58,10 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
@@ -588,6 +592,15 @@ fun VideoPlayer(
         activeTrack in subtitleTracks.indices -> activeTrack
         subtitleTracks.isNotEmpty() -> 0
         else -> -1
+    }
+    // Fine-sentence cues for the tap-to-seek list (2026-12-21):
+    // long ASR cues are split at punctuation so list jumps land
+    // on the sentence the user tapped, not 30s earlier.
+    val listCuesRaw = subtitleTracks.getOrNull(listTrackIdx)?.second
+    val fineListCues = remember(listCuesRaw) {
+        listCuesRaw?.let {
+            com.cjy.gallery.subtitle.SubtitleParser.splitFineCues(it)
+        }
     }
 
     fun deleteGeneratedSubtitles() {
@@ -1987,7 +2000,32 @@ fun VideoPlayer(
         }
         // Local capture: smart cast does not apply to delegated properties.
         val cue = currentCue
-        if (embeddedActive && embeddedCueTexts.isNotEmpty()) {
+        // Fine sentences of the displayed track, for prev/next
+        // stepping without opening the list (2026-12-21).
+        val activeFineCues = remember(activeCues) {
+            activeCues?.let {
+                com.cjy.gallery.subtitle.SubtitleParser.splitFineCues(it)
+            }
+        }
+        fun stepSubtitle(dir: Int) {
+            val fines = activeFineCues ?: return
+            if (fines.isEmpty()) return
+            val pos = positionState.longValue - subOffsetMs
+            val target = if (dir > 0) {
+                fines.firstOrNull { it.startMs > pos + 250 } ?: fines.last()
+            } else {
+                val cur = fines.lastOrNull { pos >= it.startMs }
+                if (cur != null && pos - cur.startMs > 1200) cur
+                else fines.lastOrNull { it.startMs < (cur?.startMs ?: pos) }
+                    ?: fines.first()
+            }
+            player.seekTo((target.startMs + subOffsetMs).coerceAtLeast(0))
+            player.play()
+        }
+        // Tapping the subtitle line opens the cue list overlay;
+        // the menu entry stays as a second way in.
+        val canOpenCueList = subtitleTracks.isNotEmpty()
+        if (embeddedActive && embeddedCueTexts.isNotEmpty() && !showCueSheet) {
             Crossfade(
                 targetState = embeddedCueTexts,
                 animationSpec = tween(120),
@@ -2001,32 +2039,54 @@ fun VideoPlayer(
                         SubtitleLine(line, main = i == 0)
                     },
                     fontSize = subFontSize,
-                    bgAlpha = subBgAlpha
+                    bgAlpha = subBgAlpha,
+                    onClick = if (canOpenCueList) {
+                        { showCueSheet = true }
+                    } else null
                 )
             }
-        } else if (cue != null) {
-            Crossfade(
-                targetState = cue,
-                animationSpec = tween(120),
-                label = "cue",
+        } else if (cue != null && !showCueSheet) {
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = subBottom, start = 16.dp, end = 16.dp)
-            ) { c ->
-                val lines = when (subtitleMode) {
-                    com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL ->
-                        listOf(SubtitleLine(c.text, main = true))
-                    com.cjy.gallery.subtitle.SubtitleMode.CHINESE ->
-                        listOf(SubtitleLine(c.translated ?: c.text, main = true))
-                    com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL ->
-                        c.translated?.let { tr ->
-                            listOf(
-                                SubtitleLine(tr, main = true),
-                                SubtitleLine(c.text, main = false)
-                            )
-                        } ?: listOf(SubtitleLine(c.text, main = true))
+                    .padding(bottom = subBottom, start = 8.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (canOpenCueList) {
+                    SubtitleStepButton(prev = true) { stepSubtitle(-1) }
                 }
-                SubtitleBlock(lines = lines, fontSize = subFontSize, bgAlpha = subBgAlpha)
+                Crossfade(
+                    targetState = cue,
+                    animationSpec = tween(120),
+                    label = "cue",
+                    modifier = Modifier.weight(1f, fill = false)
+                ) { c ->
+                    val lines = when (subtitleMode) {
+                        com.cjy.gallery.subtitle.SubtitleMode.ORIGINAL ->
+                            listOf(SubtitleLine(c.text, main = true))
+                        com.cjy.gallery.subtitle.SubtitleMode.CHINESE ->
+                            listOf(SubtitleLine(c.translated ?: c.text, main = true))
+                        com.cjy.gallery.subtitle.SubtitleMode.BILINGUAL ->
+                            c.translated?.let { tr ->
+                                listOf(
+                                    SubtitleLine(tr, main = true),
+                                    SubtitleLine(c.text, main = false)
+                                )
+                            } ?: listOf(SubtitleLine(c.text, main = true))
+                    }
+                    SubtitleBlock(
+                        lines = lines,
+                        fontSize = subFontSize,
+                        bgAlpha = subBgAlpha,
+                        onClick = if (canOpenCueList) {
+                            { showCueSheet = true }
+                        } else null
+                    )
+                }
+                if (canOpenCueList) {
+                    SubtitleStepButton(prev = false) { stepSubtitle(1) }
+                }
             }
         }
 
@@ -2044,56 +2104,103 @@ fun VideoPlayer(
             )
         }
 
-        // Tap-to-seek cue list, opened from the 字幕 dropdown menu
-        // (same list as the side panel's 字幕 tab).
+        // Tap-to-seek cue list as a translucent overlay
+        // (2026-12-21, replaces the modal bottom sheet that hid
+        // most of the video): the video keeps playing visibly
+        // behind it, tapping a line seeks without closing, and
+        // tapping outside or the ✕ dismisses. Portrait docks to
+        // the bottom ~42%, landscape to the right edge.
         if (showCueSheet) {
-            val sheetCues = subtitleTracks.getOrNull(listTrackIdx)?.second
-            androidx.compose.material3.ModalBottomSheet(
-                onDismissRequest = { showCueSheet = false },
-                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            val config =
+                androidx.compose.ui.platform.LocalConfiguration.current
+            val landscape = config.screenWidthDp > config.screenHeightDp
+            Box(
+                Modifier.fillMaxSize()
+                    .clickable(
+                        interactionSource = remember {
+                            MutableInteractionSource()
+                        },
+                        indication = null
+                    ) { showCueSheet = false }
+            )
+            Column(
+                Modifier
+                    .align(
+                        if (landscape) Alignment.CenterEnd
+                        else Alignment.BottomCenter
+                    )
+                    .then(
+                        if (landscape) {
+                            Modifier.fillMaxHeight().width(340.dp)
+                        } else {
+                            Modifier.fillMaxWidth()
+                                .height((config.screenHeightDp * 0.42f).dp)
+                        }
+                    )
+                    .background(
+                        Color.Black.copy(alpha = 0.74f),
+                        if (landscape) {
+                            RoundedCornerShape(
+                                topStart = 20.dp, bottomStart = 20.dp
+                            )
+                        } else {
+                            RoundedCornerShape(
+                                topStart = 20.dp, topEnd = 20.dp
+                            )
+                        }
+                    )
+                    .clickable(
+                        interactionSource = remember {
+                            MutableInteractionSource()
+                        },
+                        indication = null
+                    ) { /* consume: taps on the panel keep it open */ }
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 560.dp)
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 16.dp)
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "字幕列表（点一句跳播）",
-                        style = MaterialTheme.typography.titleMedium
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
                     )
-                    Spacer(Modifier.height(8.dp))
-                    if (sheetCues.isNullOrEmpty()) {
-                        Text(
-                            "暂无字幕：生成或选择字幕文件后，这里会出现可点跳播的字幕列表",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        SubtitleCueList(
-                            cues = sheetCues,
-                            positionState = positionState,
-                            subOffsetMs = subOffsetMs,
-                            subtitleMode = subtitleMode,
-                            modifier = Modifier.weight(1f, fill = false),
-                            onSeek = { cue ->
-                                if (listTrackIdx >= 0) {
-                                    activeTrack = listTrackIdx
-                                    embeddedActive = false
-                                    player.trackSelectionParameters =
-                                        player.trackSelectionParameters.buildUpon()
-                                            .setTrackTypeDisabled(
-                                                androidx.media3.common.C.TRACK_TYPE_TEXT, true
-                                            ).build()
-                                }
-                                player.seekTo(
-                                    (cue.startMs + subOffsetMs).coerceAtLeast(0)
-                                )
-                                player.play()
-                            }
+                    IconButton(onClick = { showCueSheet = false }) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭字幕列表",
+                            tint = Color.White
                         )
                     }
+                }
+                if (fineListCues.isNullOrEmpty()) {
+                    Text(
+                        "暂无字幕：生成或选择字幕文件后，这里会出现可点跳播的字幕列表",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.7f)
+                    )
+                } else {
+                    SubtitleCueList(
+                        cues = fineListCues,
+                        positionState = positionState,
+                        subOffsetMs = subOffsetMs,
+                        subtitleMode = subtitleMode,
+                        modifier = Modifier.weight(1f),
+                        onSeek = { cue ->
+                            if (listTrackIdx >= 0) {
+                                activeTrack = listTrackIdx
+                                embeddedActive = false
+                                player.trackSelectionParameters =
+                                    player.trackSelectionParameters.buildUpon()
+                                        .setTrackTypeDisabled(
+                                            androidx.media3.common.C.TRACK_TYPE_TEXT, true
+                                        ).build()
+                            }
+                            player.seekTo(
+                                (cue.startMs + subOffsetMs).coerceAtLeast(0)
+                            )
+                            player.play()
+                        }
+                    )
                 }
             }
         }
@@ -2828,20 +2935,19 @@ fun VideoPlayer(
                             "字幕列表（点一句跳播）", color = Color.White,
                             style = MaterialTheme.typography.titleMedium
                         )
-                        val listCues = subtitleTracks.getOrNull(listTrackIdx)?.second
                         when {
                             embeddedActive -> Text(
                                 "内嵌字幕暂不支持列表跳播",
                                 color = Color.Gray,
                                 style = MaterialTheme.typography.bodySmall
                             )
-                            listCues.isNullOrEmpty() -> Text(
+                            fineListCues.isNullOrEmpty() -> Text(
                                 "暂无字幕：生成或选择字幕文件后，这里会出现可点跳播的字幕列表",
                                 color = Color.Gray,
                                 style = MaterialTheme.typography.bodySmall
                             )
                             else -> SubtitleCueList(
-                                cues = listCues,
+                                cues = fineListCues,
                                 positionState = positionState,
                                 subOffsetMs = subOffsetMs,
                                 subtitleMode = subtitleMode,
@@ -3079,7 +3185,10 @@ private fun SubtitleCueList(
     val currentIndex by remember(cues, subOffsetMs) {
         derivedStateOf {
             val pos = positionState.longValue - subOffsetMs
-            cues.indexOfFirst { pos in it.startMs..it.endMs }
+            val exact = cues.indexOfFirst { pos in it.startMs..it.endMs }
+            // Between cues (silence gaps) keep the last started
+            // line highlighted instead of dropping to none.
+            if (exact >= 0) exact else cues.indexOfLast { pos >= it.startMs }
         }
     }
     var followPausedUntil by remember { mutableLongStateOf(0L) }
@@ -3090,15 +3199,28 @@ private fun SubtitleCueList(
         }
     }
     LaunchedEffect(currentIndex) {
-        if (currentIndex >= 0 &&
-            System.currentTimeMillis() >= followPausedUntil
-        ) {
-            autoScrolling = true
-            try {
-                listState.animateScrollToItem(currentIndex)
-            } finally {
-                autoScrolling = false
-            }
+        if (currentIndex < 0) return@LaunchedEffect
+        if (System.currentTimeMillis() < followPausedUntil) {
+            return@LaunchedEffect
+        }
+        // Wait for the first layout so the centering offset uses
+        // a real viewport height (on open it is still 0).
+        snapshotFlow { listState.layoutInfo.viewportSize.height }
+            .first { it > 0 }
+        if (System.currentTimeMillis() < followPausedUntil) {
+            return@LaunchedEffect
+        }
+        autoScrolling = true
+        try {
+            val vp = listState.layoutInfo.viewportSize.height
+            val itemH = listState.layoutInfo.visibleItemsInfo
+                .firstOrNull { it.index == currentIndex }?.size ?: 0
+            // Negative offset scrolls past the item start so the
+            // current line sits mid-viewport, not pinned to top.
+            val offset = if (vp > 0) -(vp / 2 - itemH / 2) else 0
+            listState.animateScrollToItem(currentIndex, offset)
+        } finally {
+            autoScrolling = false
         }
     }
     androidx.compose.foundation.lazy.LazyColumn(modifier) {
@@ -3110,7 +3232,7 @@ private fun SubtitleCueList(
                 Modifier.fillMaxWidth()
                     .heightIn(min = 44.dp)
                     .background(
-                        if (active) Color.White.copy(alpha = 0.12f)
+                        if (active) Color.White.copy(alpha = 0.18f)
                         else Color.Transparent
                     )
                     .clickable { onSeek(cue) }
@@ -3120,7 +3242,7 @@ private fun SubtitleCueList(
                 Text(
                     formatTime(cue.startMs),
                     color = if (active) MaterialTheme.colorScheme.primary
-                    else Color.Gray,
+                    else Color.White.copy(alpha = 0.55f),
                     style = MaterialTheme.typography.labelMedium
                 )
                 Spacer(Modifier.width(10.dp))
@@ -3131,7 +3253,10 @@ private fun SubtitleCueList(
                     }
                     Text(
                         mainText,
-                        color = if (active) Color.White else Color.LightGray,
+                        color = if (active) Color.White
+                        else Color.White.copy(alpha = 0.88f),
+                        fontWeight = if (active) FontWeight.SemiBold
+                        else FontWeight.Normal,
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 2
                     )
@@ -3141,7 +3266,7 @@ private fun SubtitleCueList(
                     ) {
                         Text(
                             cue.text,
-                            color = Color.Gray,
+                            color = Color.White.copy(alpha = 0.6f),
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1
                         )
@@ -3155,12 +3280,39 @@ private fun SubtitleCueList(
 private data class SubtitleLine(val text: String, val main: Boolean)
 
 /**
+ * Round prev/next-sentence button flanking the subtitle line
+ * (2026-12-21): step one fine sentence without opening the list.
+ */
+@Composable
+private fun SubtitleStepButton(prev: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(40.dp)
+            .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            if (prev) Icons.Filled.SkipPrevious else Icons.Filled.SkipNext,
+            contentDescription = if (prev) "上一句" else "下一句",
+            tint = Color.White,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+/**
  * Subtitle block: one rounded backing for the whole cue (not a
  * black strip per line), main line semibold at the user's size,
  * secondary (original-language) lines smaller and dimmer.
  */
 @Composable
-private fun SubtitleBlock(lines: List<SubtitleLine>, fontSize: Float, bgAlpha: Float) {
+private fun SubtitleBlock(
+    lines: List<SubtitleLine>,
+    fontSize: Float,
+    bgAlpha: Float,
+    onClick: (() -> Unit)? = null
+) {
     // Display caps (2026-12-20 field report): a degenerate cue with
     // hundreds of repeated characters covered half the screen. Each
     // line shows at most 2 wrapped rows with ellipsis, at most 2
@@ -3172,7 +3324,13 @@ private fun SubtitleBlock(lines: List<SubtitleLine>, fontSize: Float, bgAlpha: F
     Column(
         Modifier
             .heightIn(max = (screenHeightDp * 0.18f).dp)
+            .clip(RoundedCornerShape(12.dp))
             .background(Color.Black.copy(alpha = bgAlpha), RoundedCornerShape(12.dp))
+            // Tap the subtitle line to open the cue list overlay.
+            .then(
+                if (onClick != null) Modifier.clickable { onClick() }
+                else Modifier
+            )
             .padding(horizontal = 12.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)

@@ -191,4 +191,130 @@ object SubtitleParser {
         }
         return sb.toString()
     }
+
+    /**
+     * Splits long cues into fine sentences for the tap-to-seek list
+     * and prev/next stepping (2026-12-21): generated cues run ~30s
+     * with several sentences merged, so list jumps landed coarsely.
+     * Fine-cue times are interpolated by character proportion
+     * inside the parent cue. On-screen display keeps the original
+     * cues; only the list and stepping use these. The subtitle
+     * cache files are never rewritten.
+     */
+    fun splitFineCues(cues: List<SubtitleCue>): List<SubtitleCue> {
+        if (cues.isEmpty()) return cues
+        val out = ArrayList<SubtitleCue>(cues.size * 2)
+        for (cue in cues) {
+            val segs = splitSegments(cue.text)
+            if (segs.size <= 1) {
+                out.add(cue)
+                continue
+            }
+            val transSegs = cue.translated?.let {
+                alignSegments(segs, splitSegments(it))
+            }
+            val totalChars = segs.sumOf { it.length }.coerceAtLeast(1)
+            val span = (cue.endMs - cue.startMs).coerceAtLeast(0)
+            var acc = 0
+            segs.forEachIndexed { i, seg ->
+                val start = cue.startMs + span * acc / totalChars
+                acc += seg.length
+                val end = if (i == segs.lastIndex) cue.endMs
+                else cue.startMs + span * acc / totalChars
+                out.add(
+                    SubtitleCue(
+                        start,
+                        end.coerceAtLeast(start),
+                        seg,
+                        transSegs?.getOrNull(i)?.ifEmpty { null }
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun splitSegments(text: String): List<String> {
+        val primary = splitAfter(
+            text,
+            charArrayOf('。', '！', '？', '；', '…', '!', '?', ';', '\n')
+        )
+        val out = ArrayList<String>()
+        for (seg in primary) {
+            // Still-long runs (no sentence punctuation) split at
+            // clause commas so jumps stay reasonably fine.
+            if (seg.length > 40) {
+                out.addAll(splitAfter(seg, charArrayOf('，', '、', ',')))
+            } else {
+                out.add(seg)
+            }
+        }
+        // Merge punctuation-only fragments (e.g. the second … of
+        // "……") into the previous segment.
+        val merged = ArrayList<String>()
+        for (raw in out) {
+            val seg = raw.trim()
+            if (seg.isEmpty()) continue
+            if (merged.isNotEmpty() && seg.none { it.isLetterOrDigit() }) {
+                merged[merged.lastIndex] = merged[merged.lastIndex] + seg
+            } else {
+                merged.add(seg)
+            }
+        }
+        return merged
+    }
+
+    private fun splitAfter(text: String, delims: CharArray): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        for (ch in text) {
+            sb.append(ch)
+            if (ch in delims) {
+                out.add(sb.toString())
+                sb.clear()
+            }
+        }
+        if (sb.isNotEmpty()) out.add(sb.toString())
+        return out
+    }
+
+    /**
+     * Pairs translation segments with text segments. Equal counts
+     * pair by index; otherwise segments are grouped so each text
+     * segment gets the translation covering the same character
+     * fraction of the cue.
+     */
+    private fun alignSegments(
+        textSegs: List<String>,
+        transSegs: List<String>
+    ): List<String> {
+        if (transSegs.isEmpty()) return List(textSegs.size) { "" }
+        if (transSegs.size == textSegs.size) return transSegs
+        val textTotal = textSegs.sumOf { it.length }.coerceAtLeast(1)
+        val transTotal = transSegs.sumOf { it.length }.coerceAtLeast(1)
+        // Cumulative end fraction of each text segment; a
+        // translation segment joins the text segment whose span
+        // contains the translation segment's midpoint, which
+        // spreads translations evenly instead of bunching them
+        // at the start when counts differ.
+        val textEnds = ArrayList<Double>(textSegs.size)
+        var acc = 0
+        for (seg in textSegs) {
+            acc += seg.length
+            textEnds.add(acc.toDouble() / textTotal)
+        }
+        val out = MutableList(textSegs.size) { StringBuilder() }
+        var transStart = 0.0
+        var transAcc = 0
+        for (seg in transSegs) {
+            transAcc += seg.length
+            val transEnd = transAcc.toDouble() / transTotal
+            val mid = (transStart + transEnd) / 2
+            val idx = textEnds.indexOfFirst { mid <= it }
+                .let { if (it < 0) textSegs.lastIndex else it }
+            out[idx].append(seg)
+            transStart = transEnd
+        }
+        return out.map { it.toString() }
+    }
 }
