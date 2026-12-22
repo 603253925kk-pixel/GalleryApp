@@ -26,6 +26,12 @@ object ThumbLoader {
     private const val THUMB_PX = 360
     private const val COVER_PX = 720
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(6))
+    // Prefetch runs on its own narrow pool: sharing the visible
+    // pool meant 48 speculative decodes queued ahead of the tiles
+    // actually on screen during a fling, so visible tiles waited
+    // behind off-screen work (2026-12-23 perf round).
+    private val prefetchScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
     // maxMemory/8 (~64MB on a 512MB heap): at /16 only ~60 grid
     // thumbnails stayed resident, so flinging through thousands
     // of items constantly evicted and re-decoded from disk
@@ -93,7 +99,8 @@ object ThumbLoader {
         context: Context,
         item: MediaItem,
         px: Int,
-        retryFailedNow: Boolean
+        retryFailedNow: Boolean,
+        pool: CoroutineScope = scope
     ): Bitmap? {
         val k = key(item, px)
         memCache.get(k)?.let { return it }
@@ -103,7 +110,7 @@ object ThumbLoader {
         ) return null
         val deferred = synchronized(inFlight) {
             inFlight.getOrPut(k) {
-                scope.async { loadInternal(context, item, k, px) }
+                pool.async { loadInternal(context, item, k, px) }
             }
         }
         return try {
@@ -261,8 +268,15 @@ object ThumbLoader {
 
     /** Warm the cache for a batch (e.g. first screen after load), in parallel. */
     fun prefetch(context: Context, items: List<MediaItem>) {
-        scope.async {
-            items.take(60).map { async { load(context, it) } }
+        // Skip anything already resident; only warm what's missing.
+        val missing = items.filter { peek(it) == null }.take(48)
+        if (missing.isEmpty()) return
+        prefetchScope.async {
+            missing.map {
+                async {
+                    loadPx(context, it, THUMB_PX, false, prefetchScope)
+                }
+            }
                 .forEach { it.await() }
         }
     }

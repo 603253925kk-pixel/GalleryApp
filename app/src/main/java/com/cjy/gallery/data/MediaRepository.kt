@@ -1461,6 +1461,7 @@ object MediaRepository {
         val knownSigs = current.mapTo(HashSet()) { signatureOf(it) }
         val usedIds = current.mapTo(HashSet()) { it.id }
         val out = current.toMutableList()
+        var added = 0
         val seenInBatch = HashSet<String>()
         for (s in batch) {
             // Cache-dir files must never enter the library, even
@@ -1505,8 +1506,14 @@ object MediaRepository {
                 if (out[mid].displayDateMs > item.displayDateMs) lo = mid + 1 else hi = mid
             }
             out.add(lo, item)
+            added++
         }
-        return out
+        // Nothing new: return the SAME list reference so callers
+        // skip reassigning state — a fresh-but-equal list forced
+        // albums/filter/group recomputation + grid recomposition
+        // on every 300ms scan flush even when the walk only
+        // re-found known files (2026-12-23 perf round).
+        return if (added == 0) current else out
     }
 }
 

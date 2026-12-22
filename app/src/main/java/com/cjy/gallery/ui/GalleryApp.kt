@@ -1048,12 +1048,37 @@ fun GalleryApp(intentTick: Int = 0) {
                         val toMerge = pending.toList()
                         pending.clear()
                         if (toMerge.isNotEmpty()) {
+                            // Merge off the main thread: dedupe sets
+                            // over the whole library + favorite
+                            // remap ran on Main every 300ms flush
+                            // and dropped scroll frames while the
+                            // walk streamed (2026-12-23 perf round).
+                            // Re-merge if items changed meanwhile
+                            // (move/trash during scan); dedupe makes
+                            // the retry safe.
                             val localFavs = GalleryPrefs.localFavoritePaths(context)
-                            val mergedBatch = MediaRepository.mergeScannedBatch(items, toMerge)
-                            items = mergedBatch.map { item ->
-                                if (item.uri.scheme == "file" && item.filePath != null) {
-                                    item.copy(isFavorite = item.filePath in localFavs)
-                                } else item
+                            var attempts = 0
+                            while (attempts < 5) {
+                                attempts++
+                                val base = items
+                                val merged = withContext(Dispatchers.Default) {
+                                    val m = MediaRepository
+                                        .mergeScannedBatch(base, toMerge)
+                                    if (m === base) m else m.map { item ->
+                                        if (item.uri.scheme == "file" &&
+                                            item.filePath != null
+                                        ) {
+                                            item.copy(
+                                                isFavorite =
+                                                    item.filePath in localFavs
+                                            )
+                                        } else item
+                                    }
+                                }
+                                if (items === base) {
+                                    if (merged !== base) items = merged
+                                    break
+                                }
                             }
                         }
                     }
@@ -1605,7 +1630,12 @@ fun GalleryApp(intentTick: Int = 0) {
                         selection = selection,
                         exitingIds = exitingIds,
                         dragEnabled = twoPane,
-                        animatePlacement = !scanning,
+                        // Placement springs on every tile are only
+                        // needed while a move exit is playing;
+                        // running them for every list change
+                        // (scan merges, favorite toggles) churned
+                        // frames during scroll (2026-12-23).
+                        animatePlacement = !scanning && exitingIds.isNotEmpty(),
                         sharedScope = sharedScope,
                         animatedScope = animatedScope,
                         onColumnsChange = { c ->
