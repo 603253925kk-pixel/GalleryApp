@@ -1100,6 +1100,32 @@ fun VideoPlayer(
         }
     }
 
+    // Background pre-extraction (scheme 4): after opening, walk the
+    // whole film in 60s chunks filling the fine-frame disk cache, so
+    // scrub previews hit cache instead of extracting live. Pauses
+    // while scrubbing (the live window job owns the decoder then)
+    // and paces itself inside loadFineWindow(diskOnly).
+    LaunchedEffect(uri) {
+        val dur = snapshotFlow { durationMs }.first { it > 0 }
+        if (dur < 30_000L) return@LaunchedEffect
+        kotlinx.coroutines.delay(2_000)
+        prunePreviewCache(context, cacheKey)
+        var center = 30_000L
+        while (center < dur + 30_000L) {
+            while (scrubbing) kotlinx.coroutines.delay(500)
+            extractionCount++
+            try {
+                loadFineWindow(
+                    context, uri, headers, cacheKey, dur, center,
+                    diskOnly = true
+                ) { }
+            } finally {
+                extractionCount--
+            }
+            center += 60_000L
+        }
+    }
+
     // Nearest extracted frame shown in the main view while scrubbing:
     // nearest fine (1s) frame when available, else the nearest non-null
     // coarse strip frame by index distance (L2 — never the first frame
@@ -1114,6 +1140,9 @@ fun VideoPlayer(
                 val idx = ((scrubTimeMs.toFloat() / durationMs) * (filmFrames.size - 1))
                     .roundToInt().coerceIn(0, filmFrames.size - 1)
                 filmFrames[idx] ?: run {
+                    // Distance-limited fallback: a far-away frame (e.g.
+                    // the black REC head frame while scrubbing minute
+                    // 5) is worse than no preview at all.
                     var best: Bitmap? = null
                     var bestDist = Int.MAX_VALUE
                     filmFrames.forEachIndexed { i, bmp ->
@@ -1125,7 +1154,11 @@ fun VideoPlayer(
                             }
                         }
                     }
-                    best
+                    val cellMs = if (filmFrames.size > 1)
+                        durationMs / (filmFrames.size - 1) else durationMs
+                    if (bestDist != Int.MAX_VALUE &&
+                        bestDist * cellMs <= 15_000L
+                    ) best else null
                 }
             } else null
     } else null
@@ -1496,8 +1529,13 @@ fun VideoPlayer(
                                 scrubbing = true
                             },
                             onScrub = { t ->
+                                // Preview only while dragging: seeking the
+                                // player on every scrub tick makes long-GOP
+                                // video (8s+ keyframes) pile up exact seeks
+                                // that fight each other and fling the
+                                // position back to the head. One exact
+                                // seek on release (onScrubEnd) instead.
                                 scrubTimeMs = t
-                                player.seekTo(t)
                             },
                             onScrubEnd = { t ->
                                 scrubbing = false
@@ -4003,6 +4041,7 @@ private suspend fun loadFineWindow(
     cacheKey: String,
     durationMs: Long,
     centerMs: Long,
+    diskOnly: Boolean = false,
     onLoaded: (Map<Int, Bitmap>) -> Unit
 ) {
     val centerSec = (centerMs / 1000).toInt()
@@ -4028,9 +4067,16 @@ private suspend fun loadFineWindow(
             return scaled
         }
         val result = mutableMapOf<Int, Bitmap>()
+        val cachedSecs = mutableSetOf<Int>()
         for (s in from..to) {
             currentCoroutineContext().ensureActive()
             val f = java.io.File(dir, "s$s.jpg")
+            if (diskOnly && f.exists() && f.length() > 0) {
+                // Background pre-extraction only fills the disk cache;
+                // decoding cached frames into memory would be waste.
+                cachedSecs += s
+                continue
+            }
             if (f.exists() && f.length() > 0) {
                 val decoded =
                     android.graphics.BitmapFactory.decodeFile(f.absolutePath)
@@ -4042,8 +4088,8 @@ private suspend fun loadFineWindow(
                 }
             }
         }
-        if (result.isNotEmpty()) onLoaded(result.toMap())
-        val missing = (from..to).filter { it !in result }
+        if (result.isNotEmpty() && !diskOnly) onLoaded(result.toMap())
+        val missing = (from..to).filter { it !in result && it !in cachedSecs }
         if (missing.isEmpty()) return@withContext
 
         val retriever = MediaMetadataRetriever()
@@ -4056,24 +4102,25 @@ private suspend fun loadFineWindow(
             for (s in missing) {
                 // Cooperative cancellation every iteration (H3).
                 currentCoroutineContext().ensureActive()
-                // OPTION_CLOSEST (not CLOSEST_SYNC): fine frames must
-                // land on the requested second, not snap to a keyframe
-                // 5-10s away on long-GOP video (L3). Each attempt is
-                // runCatching-wrapped: getScaledFrameAtTime throws on
-                // some aspect ratios, and the throw must not skip
-                // the full-frame fallback.
+                // OPTION_CLOSEST_SYNC: preview frames snap to the
+                // nearest keyframe instead of exact-decoding from up
+                // to 8s back per frame, which starved the player
+                // decoder during scrubbing on long-GOP video.
+                // Each attempt is runCatching-wrapped:
+                // getScaledFrameAtTime throws on some aspect ratios,
+                // and the throw must not skip the full-frame fallback.
                 fun grabFine(): Bitmap? {
                     runCatching {
                         retriever.getScaledFrameAtTime(
                             s * 1_000_000L,
-                            MediaMetadataRetriever.OPTION_CLOSEST,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                             320, 320
                         )
                     }.getOrNull()?.let { return it }
                     val raw = runCatching {
                         retriever.getFrameAtTime(
                             s * 1_000_000L,
-                            MediaMetadataRetriever.OPTION_CLOSEST
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                         )
                     }.getOrNull() ?: return null
                     return scaleDown(raw)
@@ -4088,7 +4135,6 @@ private suspend fun loadFineWindow(
                 }
                 currentCoroutineContext().ensureActive()
                 if (bmp != null) {
-                    result[s] = bmp
                     runCatching {
                         val target = java.io.File(dir, "s$s.jpg")
                         val tmp = java.io.File(dir, "s$s.jpg.tmp")
@@ -4100,16 +4146,57 @@ private suspend fun loadFineWindow(
                             tmp.delete()
                         }
                     }
-                    if (result.size % 10 == 0) onLoaded(result.toMap())
+                    if (diskOnly) {
+                        bmp.recycle()
+                        // Pace background extraction so it never
+                        // starves playback decoding.
+                        kotlinx.coroutines.delay(30)
+                    } else {
+                        result[s] = bmp
+                        if (result.size % 10 == 0) onLoaded(result.toMap())
+                    }
                 }
             }
-            onLoaded(result.toMap())
+            if (!diskOnly) onLoaded(result.toMap())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // Fine frames are best-effort
         } finally {
             runCatching { retriever.release() }
+        }
+    }
+}
+
+/**
+ * Cap the scrub-preview disk caches (filmstrip + finefilm) at ~300MB
+ * total: delete oldest per-video directories first, never the current
+ * video's. Runs on IO before background pre-extraction starts.
+ */
+private suspend fun prunePreviewCache(
+    context: android.content.Context,
+    keepCacheKey: String
+) {
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val keepHash = keepCacheKey.hashCode().toString(16)
+            val dirs = listOf("filmstrip", "finefilm").flatMap { name ->
+                java.io.File(context.cacheDir, name)
+                    .listFiles()?.filter { it.isDirectory } ?: emptyList()
+            }
+            fun dirBytes(d: java.io.File): Long =
+                d.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            var total = dirs.sumOf { dirBytes(it) }
+            val cap = 300L * 1024 * 1024
+            if (total <= cap) return@runCatching
+            val oldestFirst = dirs
+                .filter { !it.name.startsWith(keepHash) }
+                .sortedBy { it.lastModified() }
+            for (d in oldestFirst) {
+                if (total <= cap) break
+                val bytes = dirBytes(d)
+                if (d.deleteRecursively()) total -= bytes
+            }
         }
     }
 }
