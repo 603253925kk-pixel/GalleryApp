@@ -590,19 +590,19 @@ private enum class FailedStage { NONE, PROBE, DOWNLOAD, RUN }
 /** 警告黄：深浅主题下都可读的琥珀色（状态色，不进 Material You 动态配色）。 */
 private val WarningAmber = Color(0xFFEF6C00)
 
-private fun srModelFor(scale: Int, quality4: Boolean): SrModel = when (scale) {
+internal fun srModelFor(scale: Int, quality4: Boolean): SrModel = when (scale) {
     2 -> SrModel.ANIME_X2
     3 -> SrModel.ANIME_X3
     else -> if (quality4) SrModel.X4PLUS else SrModel.ANIME_X4
 }
 
-private fun summaryText(isVideo: Boolean, videoMode: EnhanceMode, scale: Int): String = when {
+internal fun summaryText(isVideo: Boolean, videoMode: EnhanceMode, scale: Int): String = when {
     !isVideo -> "图片超分 ${scale}x"
     videoMode == EnhanceMode.VIDEO_RIFE -> "补帧 2x"
     else -> "视频超分 ${scale}x"
 }
 
-private fun planDiffers(plan: EnhancePlan, isVideo: Boolean, videoMode: EnhanceMode, scale: Int): Boolean {
+internal fun planDiffers(plan: EnhancePlan, isVideo: Boolean, videoMode: EnhanceMode, scale: Int): Boolean {
     return if (isVideo) {
         when (plan.mode) {
             EnhanceMode.VIDEO_RIFE -> videoMode != EnhanceMode.VIDEO_RIFE
@@ -615,7 +615,7 @@ private fun planDiffers(plan: EnhancePlan, isVideo: Boolean, videoMode: EnhanceM
 }
 
 @Composable
-private fun ProbeCard(probe: MediaProbe, isVideo: Boolean) {
+internal fun ProbeCard(probe: MediaProbe, isVideo: Boolean) {
     val items = mutableListOf<Pair<String, String>>()
     items += "分辨率" to "${probe.width.toInt()} × ${probe.height.toInt()}"
     if (isVideo) {
@@ -661,7 +661,7 @@ private fun ProbeCard(probe: MediaProbe, isVideo: Boolean) {
 }
 
 @Composable
-private fun RecommendCard(
+internal fun RecommendCard(
     plan: EnhancePlan,
     isVideo: Boolean,
     batteryPct: Int,
@@ -743,7 +743,7 @@ private fun RecommendCard(
 }
 
 @Composable
-private fun ImageOptions(
+internal fun ImageOptions(
     probe: MediaProbe?,
     scale: Int,
     onScaleChange: (Int) -> Unit,
@@ -795,7 +795,7 @@ private fun ImageOptions(
 }
 
 @Composable
-private fun VideoOptions(
+internal fun VideoOptions(
     probe: MediaProbe?,
     videoMode: EnhanceMode,
     onModeChange: (EnhanceMode) -> Unit,
@@ -850,7 +850,7 @@ private fun VideoOptions(
 }
 
 @Composable
-private fun ProgressBlock(
+internal fun ProgressBlock(
     title: String,
     stage: String,
     progress: Float,
@@ -920,7 +920,7 @@ private fun Caption(text: String) {
 }
 
 @Composable
-private fun WarningRow(text: String) {
+internal fun WarningRow(text: String) {
     Row(verticalAlignment = Alignment.Top) {
         Icon(
             Icons.Filled.Info,
@@ -933,7 +933,7 @@ private fun WarningRow(text: String) {
     }
 }
 
-private fun readBattery(context: Context): Pair<Int, Boolean> {
+internal fun readBattery(context: Context): Pair<Int, Boolean> {
     val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         ?: return 100 to false
     val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
@@ -945,7 +945,7 @@ private fun readBattery(context: Context): Pair<Int, Boolean> {
     return pct.coerceIn(0, 100) to charging
 }
 
-private fun friendlyError(e: Throwable, fallback: String): String {
+internal fun friendlyError(e: Throwable, fallback: String): String {
     val msg = e.message?.trim().orEmpty()
     return when {
         e is IOException && msg.isNotEmpty() -> "存储或网络异常：$msg"

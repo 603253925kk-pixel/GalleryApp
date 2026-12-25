@@ -217,7 +217,7 @@ import java.util.Calendar
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private enum class Tab { PHOTOS, ALBUMS, ORGANIZE, CLOUD, TRASH }
+private enum class Tab { PHOTOS, ALBUMS, ORGANIZE, ENHANCE, CLOUD, TRASH }
 
 private enum class TypeFilter {
     ALL, PHOTOS, VIDEOS, GIF, SCREENSHOTS, FAVORITES
@@ -1950,6 +1950,7 @@ fun GalleryApp(intentTick: Int = 0) {
                                             Tab.PHOTOS -> "照片"
                                             Tab.ALBUMS -> "相册"
                                             Tab.ORGANIZE -> "整理"
+                                            Tab.ENHANCE -> "AI 增强"
                                             Tab.CLOUD -> "云盘"
                                             Tab.TRASH -> "回收站"
                                         }
@@ -2200,6 +2201,17 @@ fun GalleryApp(intentTick: Int = 0) {
                         label = { Text("整理") }
                     )
                     NavigationBarItem(
+                        selected = tab == Tab.ENHANCE,
+                        onClick = { tab = Tab.ENHANCE },
+                        icon = {
+                            Icon(
+                                Icons.Filled.AutoAwesome,
+                                contentDescription = "AI 增强"
+                            )
+                        },
+                        label = { Text("增强") }
+                    )
+                    NavigationBarItem(
                         selected = tab == Tab.CLOUD,
                         onClick = { tab = Tab.CLOUD },
                         icon = {
@@ -2243,6 +2255,17 @@ fun GalleryApp(intentTick: Int = 0) {
                         onClick = { tab = Tab.ORGANIZE },
                         icon = { Icon(Icons.Filled.Swipe, contentDescription = "整理") },
                         label = { Text("整理") }
+                    )
+                    NavigationRailItem(
+                        selected = tab == Tab.ENHANCE,
+                        onClick = { tab = Tab.ENHANCE },
+                        icon = {
+                            Icon(
+                                Icons.Filled.AutoAwesome,
+                                contentDescription = "AI 增强"
+                            )
+                        },
+                        label = { Text("增强") }
                     )
                     NavigationRailItem(
                         selected = tab == Tab.CLOUD,
@@ -2521,6 +2544,13 @@ fun GalleryApp(intentTick: Int = 0) {
                             )
                         }
                     }
+                    Tab.ENHANCE -> EnhanceTab(
+                        items = items,
+                        onOpenItem = { item ->
+                            viewerIds = items.filter { !it.isTrashed }.map { it.id }
+                            viewerStartId = item.id
+                        }
+                    )
                     Tab.CLOUD -> CloudTab()
                     Tab.TRASH -> TrashList(
                         items = trashed,
