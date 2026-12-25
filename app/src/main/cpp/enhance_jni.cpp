@@ -28,6 +28,24 @@
 #include <vector>
 
 #include "ncnn/platform.h"
+
+// ncnn 20261020 prebuilt was compiled with a newer NDK whose libc++
+// exports std::__ndk1::__hash_memory; NDK r27's libc++ does not.
+// Provide a compatible FNV-1a implementation so the static link
+// resolves (hash quality only affects unordered_map bucket spread).
+namespace std {
+inline namespace __ndk1 {
+__attribute__((visibility("default"))) size_t __hash_memory(const void* p, size_t n) {
+    const unsigned char* bytes = static_cast<const unsigned char*>(p);
+    size_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= bytes[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+}  // namespace __ndk1
+}  // namespace std
 #include "ncnn/mat.h"
 #include "ncnn/net.h"
 #if NCNN_VULKAN
