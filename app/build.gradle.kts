@@ -99,6 +99,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DWHISPER_DIR=${layout.buildDirectory.get().asFile.absolutePath}/whisper-src/whisper.cpp-1.9.6"
+                arguments += "-DNCNN_DIR=${layout.buildDirectory.get().asFile.absolutePath}/ncnn-src/ncnn-20261020-android-vulkan"
                 cppFlags += "-O3"
             }
         }
@@ -257,11 +258,29 @@ val downloadMpv by tasks.registering(Exec::class) {
     )
 }
 
+// ncnn (Vulkan) static libs for Real-ESRGAN SR + RIFE interpolation.
+// Linked into our own libgalleryenhance.so, so the 16 KB link options
+// in CMakeLists.txt govern alignment; verify16k below reports it.
+val ncnnSrcDir = layout.buildDirectory.dir("ncnn-src")
+val downloadNcnn by tasks.registering(Exec::class) {
+    val out = ncnnSrcDir.get().asFile
+    outputs.dir(out)
+    doFirst { out.mkdirs() }
+    commandLine(
+        "bash", "-c",
+        "cd ${out.absolutePath} && " +
+            "if [ ! -f ncnn-20261020-android-vulkan/arm64-v8a/lib/libncnn.a ]; then " +
+            "curl -sL -o ncnn.zip https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-android-vulkan.zip && " +
+            "unzip -oq ncnn.zip; fi; " +
+            "test -f ncnn-20261020-android-vulkan/arm64-v8a/lib/libncnn.a"
+    )
+}
+
 tasks.named("preBuild") {
-    dependsOn(downloadWhisper, downloadSherpa, downloadMpv)
+    dependsOn(downloadWhisper, downloadSherpa, downloadMpv, downloadNcnn)
 }
 tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
-    dependsOn(downloadWhisper, downloadMpv)
+    dependsOn(downloadWhisper, downloadMpv, downloadNcnn)
 }
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("NativeLibs") }
     .configureEach { dependsOn(downloadSherpa, downloadMpv) }

@@ -5222,6 +5222,7 @@ internal fun ViewerScreen(
     var showOverflow by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var showWallpaper by remember { mutableStateOf(false) }
+    var showEnhance by remember { mutableStateOf(false) }
     var moveMode by remember { mutableStateOf<String?>(null) } // "move" | "copy"
     var slideshow by remember { mutableStateOf(false) }
     // Swipe-down-to-close offset. Animatable so release springs
@@ -5561,6 +5562,10 @@ internal fun ViewerScreen(
                                     onClick = { showOverflow = false; showOcr = true }
                                 )
                             }
+                            DropdownMenuItem(
+                                text = { Text(if (current.isVideo) "AI 补帧/超分" else "AI 超分放大") },
+                                onClick = { showOverflow = false; showEnhance = true }
+                            )
                             DropdownMenuItem(
                                 text = { Text("重命名") },
                                 onClick = { showOverflow = false; showRename = true }
@@ -5932,6 +5937,19 @@ internal fun ViewerScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRename = false }) { Text("取消") }
+            }
+        )
+    }
+    if (showEnhance && current != null) {
+        EnhanceSheet(
+            uri = current.uri,
+            path = current.filePath,
+            isVideo = current.isVideo,
+            name = current.name,
+            onDismiss = { showEnhance = false },
+            onDone = {
+                showEnhance = false
+                Toast.makeText(context, "成品已保存到拉画增强相册", Toast.LENGTH_LONG).show()
             }
         )
     }

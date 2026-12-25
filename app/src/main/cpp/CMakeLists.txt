@@ -47,3 +47,37 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
         message(WARNING "libmpv not staged; fallback engine JNI skipped")
     endif()
 endif()
+
+# Real-ESRGAN super-resolution + RIFE interpolation JNI (ncnn).
+# NCNN_DIR points at the extracted ncnn android-vulkan release root,
+# staged by the Gradle download task and passed via -DNCNN_DIR=...;
+# layout: ${NCNN_DIR}/${ANDROID_ABI}/lib/libncnn.a (+ glslang/SPIRV/
+# GenericCodeGen/... static libs) and ${NCNN_DIR}/${ANDROID_ABI}/include.
+# Without it the target is skipped (with a warning) so local builds with
+# no ncnn staged still pass; the Kotlin side must then treat the missing
+# libgalleryenhance.so as "enhance unavailable".
+if(NOT DEFINED NCNN_DIR)
+    set(NCNN_DIR "")
+endif()
+
+set(NCNN_ABI_DIR "${NCNN_DIR}/${ANDROID_ABI}")
+if(NCNN_DIR AND EXISTS "${NCNN_ABI_DIR}/lib/libncnn.a"
+        AND EXISTS "${NCNN_ABI_DIR}/include/ncnn/net.h")
+    add_library(galleryenhance SHARED enhance_jni.cpp)
+    target_compile_features(galleryenhance PRIVATE cxx_std_17)
+    target_include_directories(galleryenhance PRIVATE "${NCNN_ABI_DIR}/include")
+    # ncnn's Vulkan build depends on the glslang/SPIRV static libs shipped
+    # in the same lib dir; link whichever are present. --start-group makes
+    # the static link order between them a non-issue.
+    set(NCNN_STATIC_LIBS "${NCNN_ABI_DIR}/lib/libncnn.a")
+    foreach(_ncnn_dep glslang SPIRV GenericCodeGen MachineIndependent OSDependent)
+        if(EXISTS "${NCNN_ABI_DIR}/lib/lib${_ncnn_dep}.a")
+            list(APPEND NCNN_STATIC_LIBS "${NCNN_ABI_DIR}/lib/lib${_ncnn_dep}.a")
+        endif()
+    endforeach()
+    target_link_libraries(galleryenhance PRIVATE
+        -Wl,--start-group ${NCNN_STATIC_LIBS} -Wl,--end-group
+        vulkan android log dl m)
+else()
+    message(WARNING "ncnn not staged (NCNN_DIR='${NCNN_DIR}'); galleryenhance JNI skipped")
+endif()

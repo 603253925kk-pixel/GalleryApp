@@ -75,3 +75,13 @@ locally on the device; no photo or face data leaves the phone.
   APIs and OAuth. Users connect their own accounts; Baidu requires the user's
   own Baidu Open Platform application credentials. Use is subject to each
   provider's terms.
+
+## AI enhance (super-resolution / frame interpolation)
+
+Offline AI enhance uses ncnn (Tencent, BSD 3-Clause) with Vulkan compute,
+linked into the app's own native library. Model weights are downloaded on
+first use, not bundled: Real-ESRGAN ncnn weights (realesr-animevideov3
+x2/x3/x4, realesrgan-x4plus; Xintao Wang et al., BSD 3-Clause) from the
+official Real-ESRGAN v0.2.5.0 release, and RIFE v4.6 flownet weights
+(HZwer et al., MIT; ncnn conversion by nihui) from the rife-ncnn-vulkan
+repository. The integration code is original to this project.
