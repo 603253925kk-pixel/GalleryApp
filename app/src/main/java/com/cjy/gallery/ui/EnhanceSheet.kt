@@ -625,8 +625,8 @@ private fun ProbeCard(probe: MediaProbe, isVideo: Boolean) {
         items += "运动幅度" to motionLabel(probe.motionScore.toFloat())
     }
     if (probe.sizeBytes.toLong() > 0) items += "文件大小" to formatBytes(probe.sizeBytes.toLong())
-    if (isVideo && probe.keyframeIntervalSec.toDouble() > 0) {
-        items += "关键帧间隔" to "%.1f 秒".format(Locale.US, probe.keyframeIntervalSec.toDouble())
+    if (isVideo && (probe.keyframeIntervalSec ?: 0f) > 0f) {
+        items += "关键帧间隔" to "%.1f 秒".format(Locale.US, (probe.keyframeIntervalSec ?: 0f).toDouble())
     }
 
     Surface(
