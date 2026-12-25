@@ -75,6 +75,10 @@ if(NCNN_DIR AND EXISTS "${NCNN_ABI_DIR}/lib/libncnn.a"
             list(APPEND NCNN_STATIC_LIBS "${NCNN_ABI_DIR}/lib/lib${_ncnn_dep}.a")
         endif()
     endforeach()
+    # ncnn prebuilt is compiled with OpenMP; link libomp statically so
+    # no extra .so ships (and no 16 KB alignment question for it).
+    target_compile_options(galleryenhance PRIVATE -fopenmp)
+    target_link_options(galleryenhance PRIVATE -fopenmp -static-openmp)
     target_link_libraries(galleryenhance PRIVATE
         -Wl,--start-group ${NCNN_STATIC_LIBS} -Wl,--end-group
         vulkan android log dl m)

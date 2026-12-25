@@ -593,7 +593,7 @@ object SmartDetect {
             val extractor = MediaExtractor()
             try {
                 if (path != null) extractor.setDataSource(path)
-                else if (uri != null) extractor.setDataSource(context, uri)
+                else if (uri != null) extractor.setDataSource(context, uri, emptyMap())
                 val track = findVideoTrack(extractor)
                 if (track >= 0) {
                     val format = extractor.getTrackFormat(track)
